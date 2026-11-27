@@ -1,0 +1,27 @@
+# Thaladex Memory Engine example configuration
+vault_root = "./vault"
+state_root = "./state"
+model = "bge-small-en-v1.5"
+# Ordered OpenAI-compatible /v1/embeddings fallback chain:
+# 1. Diffuser router (/v1/embeddings)
+# 2. Local NPU / Ollama / CUDA embedding server
+# 3. Automatic zero-dependency FTS5 BM25 keyword fallback if all endpoints are offline
+endpoints = [
+  "http://127.0.0.1:5820/v1/embeddings",
+  "http://127.0.0.1:11434/v1/embeddings"
+]
+allowed_embedding_hosts = []
+allow_insecure_http_hosts = []
+max_page_bytes = 2097152
+max_index_bytes = 67108864
+max_snapshot_files = 10000
+max_vault_entries = 100000
+# Optional: set api_key_env to the name of an environment variable holding a bearer token.
+timeout_ms = 3000
+hourly_seconds = 3600
+bind = "127.0.0.1:15830"
+max_concurrent_http_requests = 16
+max_http_connections = 128
+http_request_timeout_secs = 30
+max_chunk_tokens = 200
+chunk_overlap_tokens = 20

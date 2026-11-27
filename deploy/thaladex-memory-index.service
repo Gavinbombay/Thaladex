@@ -1,0 +1,14 @@
+# Staged example only. No unit has been installed or enabled.
+[Unit]
+Description=Thaladex Memory Indexer
+After=network-online.target
+
+[Service]
+Type=oneshot
+User=thaladex-memory
+Group=thaladex-memory
+ExecStart=/usr/local/bin/thaladex-memory --config /etc/thaladex-memory/config.toml index
+NoNewPrivileges=yes
+PrivateTmp=yes
+ProtectSystem=strict
+ProtectHome=yes

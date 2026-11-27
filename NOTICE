@@ -1,0 +1,6 @@
+Thaladex Memory
+Copyright (c) 2026 Gavinbombay
+
+Licensed under the MIT License (see LICENSE).
+Single-binary Rust hybrid semantic + episodic memory engine with pluggable
+OpenAI-compatible /v1/embeddings fallback chains.

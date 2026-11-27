@@ -1,0 +1,6 @@
+/target/
+/state/
+/.build-cache/
+/.handoff-git/
+/handoff/*.bundle
+/handoff/COMMIT.txt

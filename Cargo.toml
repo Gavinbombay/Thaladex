@@ -1,0 +1,3 @@
+[workspace]
+members = ["crates/thaladex-memory"]
+resolver = "2"
