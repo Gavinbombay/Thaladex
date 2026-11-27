@@ -32,7 +32,7 @@ pub fn rerank_documents(
     top_n: usize,
 ) -> Option<Vec<RerankCandidate>> {
     let ep = endpoint.filter(|s| !s.trim().is_empty())?;
-    if documents.is_empty() || config.validate_endpoint(ep).is_err() {
+    if documents.is_empty() || config.validate_rerank_endpoint(ep).is_err() {
         return None;
     }
     let client = reqwest::blocking::Client::builder()

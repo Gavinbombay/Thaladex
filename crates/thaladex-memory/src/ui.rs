@@ -69,6 +69,15 @@ pub const VIEWER_HTML: &str = r##"<!doctype html>
   </section>
 </main>
 <script>
+function esc(s) {
+  if (s == null) return "";
+  return String(s)
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;")
+    .replace(/'/g, "&#39;");
+}
 async function loadGraph() {
   const r = await fetch('/v1/memory/graph');
   const g = await r.json();
@@ -114,12 +123,12 @@ async function runSearch() {
   const r = await fetch('/v1/search', { method: 'POST', headers: {'Content-Type':'application/json'}, body: JSON.stringify(body) });
   const d = await r.json();
   const why = document.getElementById('why');
-  why.innerHTML = d.why_empty ? `<div class="banner warn">why_empty: <b>${d.why_empty}</b> (mode: ${d.mode || 'n/a'})</div>` : `<div class="banner ok">mode: ${d.mode || 'hybrid'} | hits: ${(d.results||[]).length} + ${(d.memory_records||[]).length}</div>`;
+  why.innerHTML = d.why_empty ? `<div class="banner warn">why_empty: <b>${esc(d.why_empty)}</b> (mode: ${esc(d.mode || 'n/a')})</div>` : `<div class="banner ok">mode: ${esc(d.mode || 'hybrid')} | hits: ${(d.results||[]).length} + ${(d.memory_records||[]).length}</div>`;
   const chips = document.getElementById('chips');
-  chips.innerHTML = (d.cite_chips || []).map(x => `<span class="chip">${x.citation}</span>`).join('');
+  chips.innerHTML = (d.cite_chips || []).map(x => `<span class="chip">${esc(x.citation)}</span>`).join('');
   const hits = document.getElementById('hits');
   const all = [...(d.memory_records || []), ...(d.results || [])];
-  hits.innerHTML = all.slice(0, 10).map(h => `<div class="hit"><small>${h.citation || h.path}</small>${(h.excerpt || '').slice(0, 180)}</div>`).join('');
+  hits.innerHTML = all.slice(0, 10).map(h => `<div class="hit"><small>${esc(h.citation || h.path)}</small>${esc((h.excerpt || '').slice(0, 180))}</div>`).join('');
 }
 async function addEpisode() {
   const body = {
@@ -132,9 +141,9 @@ async function addEpisode() {
   const d = await r.json();
   const box = document.getElementById('epMsg');
   if (!r.ok) {
-    box.innerHTML = `<div class="banner err">HTTP ${r.status}: ${d.code || d.error} (${d.rule || ''})</div>`;
+    box.innerHTML = `<div class="banner err">HTTP ${r.status}: ${esc(d.code || d.error)} (${esc(d.rule || '')})</div>`;
   } else {
-    box.innerHTML = `<div class="banner ok">Saved episode:${d.id} in ${d.layer}/${d.corpus}</div>`;
+    box.innerHTML = `<div class="banner ok">Saved episode:${esc(d.id)} in ${esc(d.layer)}/${esc(d.corpus)}</div>`;
     loadGraph();
   }
 }
@@ -174,11 +183,20 @@ pub const FOLIO_HTML: &str = r##"<!doctype html>
   </table>
 </main>
 <script>
+function esc(s) {
+  if (s == null) return "";
+  return String(s)
+    .replace(/&/g, "&amp;")
+    .replace(/</g, "&lt;")
+    .replace(/>/g, "&gt;")
+    .replace(/"/g, "&quot;")
+    .replace(/'/g, "&#39;");
+}
 fetch('/v1/folio').then(r => r.json()).then(d => {
   const tb = document.getElementById('rows');
   const entries = d.entries || [];
   if (!entries.length) { tb.innerHTML = '<tr><td colspan="6">No audit entries yet.</td></tr>'; return; }
-  tb.innerHTML = entries.map(e => `<tr><td>${e.id}</td><td>${e.ts}</td><td><span class="tag ${e.action==='redaction_blocked'?'blocked':''}">${e.action}</span></td><td>${e.layer}/${e.corpus}</td><td>${e.entity_id}</td><td>${e.summary}</td></tr>`).join('');
+  tb.innerHTML = entries.map(e => `<tr><td>${esc(e.id)}</td><td>${esc(e.ts)}</td><td><span class="tag ${e.action==='redaction_blocked'?'blocked':''}">${esc(e.action)}</span></td><td>${esc(e.layer)}/${esc(e.corpus)}</td><td>${esc(e.entity_id)}</td><td>${esc(e.summary)}</td></tr>`).join('');
 });
 </script>
 </body>

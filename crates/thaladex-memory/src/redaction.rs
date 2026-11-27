@@ -22,7 +22,7 @@ pub fn check_secrets(text: &str) -> Result<(), RedactionBlocked> {
         });
     }
 
-    let prefixes: [(&str, &'static str, usize); 9] = [
+    let prefixes: [(&str, &'static str, usize); 11] = [
         ("sk-", "openai_or_stripe_key", 20),
         ("ghp_", "github_pat", 20),
         ("gho_", "github_oauth", 20),
@@ -32,9 +32,11 @@ pub fn check_secrets(text: &str) -> Result<(), RedactionBlocked> {
         ("xoxp-", "slack_user_token", 16),
         ("AIza", "google_api_key", 24),
         ("thx_", "memory_api_token", 16),
+        ("hf_", "huggingface_token", 20),
+        ("pypi-", "pypi_token", 20),
     ];
 
-    for token in text.split(|c: char| c.is_whitespace() || matches!(c, '"' | '\'' | ',' | ';' | ')' | '(' | '[' | ']' | '{' | '}' | '=' | ':')) {
+    for token in text.split(|c: char| c.is_whitespace() || matches!(c, '"' | '\'' | ',' | ';' | ')' | '(' | '[' | ']' | '{' | '}' | '=' | ':' | '?' | '&' | '/' | '\\' | '|' | '@' | '`')) {
         let trimmed = token.trim_matches(|c: char| matches!(c, ':' | '='));
         for (pfx, rule, min_len) in prefixes {
             if let Some(rest) = trimmed.strip_prefix(pfx)
@@ -114,5 +116,11 @@ mod tests {
 
         let br = format!("Authorization: {} {}", "Bearer", "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9_abcdef");
         assert_eq!(check_secrets(&br).unwrap_err().rule, "bearer_token");
+
+        let in_url = format!("https://api.example.com/v1?token={}{}", "sk-", "1234567890abcdefghijklmno");
+        assert_eq!(check_secrets(&in_url).unwrap_err().rule, "openai_or_stripe_key");
+
+        let in_path = format!("/var/keys/{}{}", "hf_", "0123456789abcdef0123456789abcdef");
+        assert_eq!(check_secrets(&in_path).unwrap_err().rule, "huggingface_token");
     }
 }

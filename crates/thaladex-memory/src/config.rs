@@ -115,10 +115,18 @@ impl Config {
     }
 
     pub fn validate_endpoint(&self, endpoint: &str) -> Result<()> {
+        self.validate_service_endpoint(endpoint, "/v1/embeddings")
+    }
+
+    pub fn validate_rerank_endpoint(&self, endpoint: &str) -> Result<()> {
+        self.validate_service_endpoint(endpoint, "/v1/rerank")
+    }
+
+    fn validate_service_endpoint(&self, endpoint: &str, expected_path: &str) -> Result<()> {
         let url = reqwest::Url::parse(endpoint)?;
         ensure!(
-            matches!(url.scheme(), "http" | "https") && url.path() == "/v1/embeddings",
-            "invalid embeddings endpoint"
+            matches!(url.scheme(), "http" | "https") && url.path() == expected_path,
+            "invalid service endpoint path"
         );
         ensure!(
             url.username().is_empty()
@@ -128,6 +136,13 @@ impl Config {
             "endpoint credentials, query and fragment forbidden"
         );
         let host = url.host_str().context("endpoint host required")?;
+        ensure!(
+            !host.starts_with("169.254.")
+                && !host.eq_ignore_ascii_case("metadata.google.internal")
+                && !host.eq_ignore_ascii_case("instance-data")
+                && !host.contains("169.254.169.254"),
+            "cloud metadata endpoints forbidden"
+        );
         let loopback = matches!(host, "localhost" | "127.0.0.1" | "[::1]");
         ensure!(
             loopback
@@ -135,7 +150,7 @@ impl Config {
                     .allowed_embedding_hosts
                     .iter()
                     .any(|h| h.eq_ignore_ascii_case(host)),
-            "embedding host not allowed"
+            "service host not allowed"
         );
         ensure!(
             loopback

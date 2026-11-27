@@ -3,7 +3,7 @@
 A single-binary, `#![forbid(unsafe_code)]` Rust memory engine for AI agents and local knowledge bases. It combines Markdown + code hybrid search (SQLite FTS5 BM25 + vector cosine RRF `k=60`), a structured **Layers -> Episodes -> Facts** memory graph with episode citations, pre-write secret redaction (`422 REDACTION_BLOCKED`), explicit `why_empty` recall diagnostics, and an embedded zero-CDN web UI (`/viewer` and `/folio`).
 
 ## Key Features
-- **Pluggable `/v1/embeddings` Contract**: Ordered OpenAI-compatible fallback chain (Diffuser -> local NPU/Ollama/CUDA -> OpenAI -> zero-dependency FTS5 BM25 lexical fallback) with automatic model/dimension mismatch reindexing.
+- **Pluggable `/v1/embeddings` Contract**: Ordered OpenAI-compatible fallback chain (Diffuser -> local Ollama/llama.cpp/vLLM/OpenAI -> zero-dependency FTS5 BM25 lexical fallback) with automatic model/dimension mismatch reindexing.
 - **Zero Hard Cosine-Floor Cutoff on Lexical Matches**: Reciprocal Rank Fusion (`k=60`) preserves exact entity/identifier hits even when semantic similarity is low.
 - **Structured Episodic & Semantic Layers**: `agent_memory` and `knowledge_base` layers storing cited `Episodes -> Facts` with strict `layer` / `corpus` boundary filtering and `cite_chips`.
 - **Non-Silent `why_empty` Diagnostics**: Empty search responses report why (`empty_corpus`, `filter_mismatch`, `embedding_backend_offline`, `lexical_only_no_match`, or `no_match`).

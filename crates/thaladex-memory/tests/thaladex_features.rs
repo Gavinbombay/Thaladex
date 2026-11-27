@@ -173,3 +173,32 @@ fn viewer_folio_bitemporal_redaction_and_why_empty_end_to_end() {
     let bc = chunk::contextual_breadcrumb("docs/guide.md", "Setup > GPU", "body text");
     assert!(bc.starts_with("[source: docs/guide.md | section: Setup > GPU]\n"));
 }
+
+#[test]
+fn security_audit_headers_xss_protection_and_ssrf_guards() {
+    let cfg = Config::default();
+
+    // 1. SSRF guards: cloud metadata must be rejected
+    assert!(cfg.validate_endpoint("http://169.254.169.254/v1/embeddings").is_err());
+    assert!(cfg.validate_rerank_endpoint("http://169.254.169.254/v1/rerank").is_err());
+    assert!(cfg.validate_rerank_endpoint("http://metadata.google.internal/v1/rerank").is_err());
+    assert!(cfg.validate_rerank_endpoint("http://127.0.0.1:5820/v1/rerank").is_ok());
+    assert!(cfg.validate_endpoint("http://127.0.0.1:5820/v1/embeddings").is_ok());
+
+    // 2. Secret in query parameter is rejected
+    let secret_url = format!("https://service.local/callback?api_key={}{}", "sk-", "1234567890abcdefghijklmno");
+    assert!(thaladex_memory::redaction::check_secrets(&secret_url).is_err());
+
+    // 3. UI serves security headers
+    let (_dir, base) = spawn_server();
+    let client = reqwest::blocking::Client::builder().no_proxy().build().unwrap();
+
+    let resp = client.get(format!("{base}/viewer")).send().unwrap();
+    assert_eq!(resp.status(), reqwest::StatusCode::OK);
+    assert_eq!(resp.headers().get("x-frame-options").unwrap(), "DENY");
+    assert_eq!(resp.headers().get("x-content-type-options").unwrap(), "nosniff");
+    let csp = resp.headers().get("content-security-policy").unwrap().to_str().unwrap();
+    assert!(csp.contains("default-src") && csp.contains("self"));
+    let body = resp.text().unwrap();
+    assert!(body.contains("function esc(s)"));
+}

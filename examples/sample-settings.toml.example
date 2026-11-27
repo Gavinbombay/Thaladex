@@ -4,7 +4,7 @@ state_root = "./state"
 model = "bge-small-en-v1.5"
 # Ordered OpenAI-compatible /v1/embeddings fallback chain:
 # 1. Diffuser router (/v1/embeddings)
-# 2. Local NPU / Ollama / CUDA embedding server
+# 2. Local Ollama / llama.cpp / vLLM embedding server
 # 3. Automatic zero-dependency FTS5 BM25 keyword fallback if all endpoints are offline
 endpoints = [
   "http://127.0.0.1:5820/v1/embeddings",

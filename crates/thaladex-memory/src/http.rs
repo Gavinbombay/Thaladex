@@ -4,7 +4,7 @@ use axum::{
     body::to_bytes,
     extract::{Query, Request, State},
     http::StatusCode,
-    response::{Html, IntoResponse, Response},
+    response::{IntoResponse, Response},
     routing::{get, post},
 };
 use hyper::server::conn::http1;
@@ -145,12 +145,32 @@ async fn search(
     }
 }
 
-async fn viewer_ui() -> Html<&'static str> {
-    Html(ui::VIEWER_HTML)
+async fn viewer_ui() -> Response {
+    (
+        StatusCode::OK,
+        [
+            (axum::http::header::CONTENT_TYPE, "text/html; charset=utf-8"),
+            (axum::http::header::CONTENT_SECURITY_POLICY, "default-src 'self' 'unsafe-inline'; object-src 'none'; base-uri 'none'; frame-ancestors 'none';"),
+            (axum::http::header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
+            (axum::http::header::X_FRAME_OPTIONS, "DENY"),
+        ],
+        ui::VIEWER_HTML,
+    )
+        .into_response()
 }
 
-async fn folio_ui() -> Html<&'static str> {
-    Html(ui::FOLIO_HTML)
+async fn folio_ui() -> Response {
+    (
+        StatusCode::OK,
+        [
+            (axum::http::header::CONTENT_TYPE, "text/html; charset=utf-8"),
+            (axum::http::header::CONTENT_SECURITY_POLICY, "default-src 'self' 'unsafe-inline'; object-src 'none'; base-uri 'none'; frame-ancestors 'none';"),
+            (axum::http::header::X_CONTENT_TYPE_OPTIONS, "nosniff"),
+            (axum::http::header::X_FRAME_OPTIONS, "DENY"),
+        ],
+        ui::FOLIO_HTML,
+    )
+        .into_response()
 }
 
 async fn memory_layers(State(config): State<Shared>, Extension(permit): Extension<WorkPermit>) -> Response {
