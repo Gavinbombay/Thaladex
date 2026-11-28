@@ -1,20 +1,20 @@
-<svg xmlns="http://www.w3.org/2000/svg" width="151.5" height="20">
+<svg xmlns="http://www.w3.org/2000/svg" width="176" height="20">
   <linearGradient id="b" x2="0" y2="100%">
     <stop offset="0" stop-color="#bbb" stop-opacity=".1"/>
     <stop offset="1" stop-opacity=".1"/>
   </linearGradient>
   <mask id="a">
-    <rect width="151.5" height="20" rx="3" fill="#fff"/>
+    <rect width="176" height="20" rx="3" fill="#fff"/>
   </mask>
   <g mask="url(#a)">
-    <path fill="#555" d="M0 0h46.5v20H0z"/>
-    <path fill="#4c1" d="M46.5 0h105.0v20H46.5z"/>
-    <path fill="url(#b)" d="M0 0h151.5v20H0z"/>
+    <path fill="#555" d="M0 0h46v20H0z"/>
+    <path fill="#4c1" d="M46 0h130v20H46z"/>
+    <path fill="url(#b)" d="M0 0h176v20H0z"/>
   </g>
   <g fill="#fff" text-anchor="middle" font-family="DejaVu Sans,Verdana,Geneva,sans-serif" font-size="11">
-    <text x="23.2" y="15" fill="#010101" fill-opacity=".3">build</text>
-    <text x="23.2" y="14">build</text>
-    <text x="99.0" y="15" fill="#010101" fill-opacity=".3">79 Rust passed</text>
-    <text x="99.0" y="14">79 Rust passed</text>
+    <text x="23" y="15" fill="#010101" fill-opacity=".3">build</text>
+    <text x="23" y="14">build</text>
+    <text x="111" y="15" fill="#010101" fill-opacity=".3">Rust · forbid(unsafe)</text>
+    <text x="111" y="14">Rust · forbid(unsafe)</text>
   </g>
 </svg>

@@ -1,0 +1,552 @@
+{
+  "track": "track3_lexical_erasure",
+  "description": "Lexical-erasure stress test mixing exact identifiers, semantic paraphrases, and Stage-2 reranker disambiguation.",
+  "vault_pages": [
+    {
+      "path": "lex/exact_01_uuid.md",
+      "content": "# Record 01 (uuid)\n\nSnapshot manifest 7f4c9a12-8b3d-4e91-a6c0-9d2f5b1e8a43 tracks nightly archive integrity.\n"
+    },
+    {
+      "path": "lex/exact_02_uuid.md",
+      "content": "# Record 02 (uuid)\n\nLease correlation id b31e08d4-5c2a-49f7-81de-3a6c90e4b712 belongs to worker pool west.\n"
+    },
+    {
+      "path": "lex/exact_03_uuid.md",
+      "content": "# Record 03 (uuid)\n\nAudit receipt e82a7c19-1d4b-4a03-9f61-5c0e8b2d4a90 verified clean after schema migration.\n"
+    },
+    {
+      "path": "lex/exact_04_uuid.md",
+      "content": "# Record 04 (uuid)\n\nReplication checkpoint 3d90f4a1-6e72-4c88-b215-7e1a4c9f0d63 completed with zero drift.\n"
+    },
+    {
+      "path": "lex/exact_05_uuid.md",
+      "content": "# Record 05 (uuid)\n\nArtifact bundle 9a54c1e8-2b6f-4d30-a847-1f3b6e8c2d51 passed SHA-256 verification.\n"
+    },
+    {
+      "path": "lex/exact_06_uuid.md",
+      "content": "# Record 06 (uuid)\n\nJob dispatch token 6c18b3f5-9a40-4e27-8d52-4b9a7c0e3f18 ran on GPU slot zero.\n"
+    },
+    {
+      "path": "lex/exact_07_commit_sha.md",
+      "content": "# Record 07 (commit_sha)\n\nCommit c91a4f7e2d0b fixed deadlock in cross-process query permit acquisition.\n"
+    },
+    {
+      "path": "lex/exact_08_commit_sha.md",
+      "content": "# Record 08 (commit_sha)\n\nCommit 8e31b7d4a59c added directory-relative open semantics for path traversal defense.\n"
+    },
+    {
+      "path": "lex/exact_09_commit_sha.md",
+      "content": "# Record 09 (commit_sha)\n\nCommit 4b7d20e9f13a enabled WAL checkpoint batching on SQLite memory store.\n"
+    },
+    {
+      "path": "lex/exact_10_kernel_flag.md",
+      "content": "# Record 10 (kernel_flag)\n\nBoot parameter amd_iommu=on is required alongside passthrough mode for stable PCIe DMA.\n"
+    },
+    {
+      "path": "lex/exact_11_kernel_flag.md",
+      "content": "# Record 11 (kernel_flag)\n\nBoot parameter pcie_aspm=off eliminates NVMe link drop events on dual-GPU risers.\n"
+    },
+    {
+      "path": "lex/exact_12_kernel_flag.md",
+      "content": "# Record 12 (kernel_flag)\n\nSetting nvme_core.default_ps_max_latency_us=0 prevents autonomous NVMe sleep timeouts.\n"
+    },
+    {
+      "path": "lex/exact_13_error_code.md",
+      "content": "# Record 13 (error_code)\n\nError code ERR_CUDA_OOM_0x8007000E indicates device allocator fragmentation during batch inference.\n"
+    },
+    {
+      "path": "lex/exact_14_error_code.md",
+      "content": "# Record 14 (error_code)\n\nError code E_RAFT_QUORUM_SPLIT_409 triggers read-only fencing until leader election converges.\n"
+    },
+    {
+      "path": "lex/exact_15_error_code.md",
+      "content": "# Record 15 (error_code)\n\nError code ERR_NVME_RESET_TIMEOUT_504 requires link retrain and queue flush recovery.\n"
+    },
+    {
+      "path": "lex/semantic_01.md",
+      "content": "# Operational Note 01\n\nExcessive junction temperatures above 92 Celsius forced automatic clock throttling on the secondary compute accelerator.\n"
+    },
+    {
+      "path": "lex/semantic_02.md",
+      "content": "# Operational Note 02\n\nVolume exhaustion halted compressed tarball creation when available storage fell below two gigabytes.\n"
+    },
+    {
+      "path": "lex/semantic_03.md",
+      "content": "# Operational Note 03\n\nInter-node Ethernet frames dropped intermittently across the copper switch link under heavy transfer load.\n"
+    },
+    {
+      "path": "lex/semantic_04.md",
+      "content": "# Operational Note 04\n\nUnindexed sequential row scanning degraded query response time once stored entries surpassed fifty thousand.\n"
+    },
+    {
+      "path": "lex/semantic_05.md",
+      "content": "# Operational Note 05\n\nPre-write inspection blocked an inbound payload carrying sensitive authentication material and logged a sanitized refusal.\n"
+    },
+    {
+      "path": "lex/semantic_06.md",
+      "content": "# Operational Note 06\n\nResident heap allocation climbed continuously across multi-day execution because stale buffers were never reclaimed.\n"
+    },
+    {
+      "path": "lex/semantic_07.md",
+      "content": "# Operational Note 07\n\nBrowser connections failed cryptographic handshake validation after the domain leaf credential passed its renewal window.\n"
+    },
+    {
+      "path": "lex/semantic_08.md",
+      "content": "# Operational Note 08\n\nActive fullscreen 3D rendering triggered automatic slot drainage until desktop inactivity exceeded three minutes.\n"
+    },
+    {
+      "path": "lex/semantic_09.md",
+      "content": "# Operational Note 09\n\nHistorical calibration readings were closed non-destructively when fresh telemetry established an updated operating bound.\n"
+    },
+    {
+      "path": "rerank/rr1_distractor.md",
+      "content": "# Scratch rr1\n\nquorum recovery checklist quorum recovery checklist draft notes pending review\n"
+    },
+    {
+      "path": "rerank/rr1_authoritative.md",
+      "content": "# Runbook rr1\n\nAuthoritative procedure for quorum recovery checklist: fence minority partition, verify WAL LSN, re-join follower.\n"
+    },
+    {
+      "path": "rerank/rr2_distractor.md",
+      "content": "# Scratch rr2\n\ncold backup encryption key rotation mentioned briefly in meeting agenda\n"
+    },
+    {
+      "path": "rerank/rr2_authoritative.md",
+      "content": "# Runbook rr2\n\nRunbook for cold backup encryption key rotation: generate new age recipient, re-wrap manifest, archive old key offline.\n"
+    },
+    {
+      "path": "rerank/rr3_distractor.md",
+      "content": "# Scratch rr3\n\ngpu fan curve floor override gpu fan curve floor override old scratchpad\n"
+    },
+    {
+      "path": "rerank/rr3_authoritative.md",
+      "content": "# Runbook rr3\n\nVerified gpu fan curve floor override: apply 44 percent minimum duty cycle via persistent systemd tuning unit.\n"
+    },
+    {
+      "path": "rerank/rr4_distractor.md",
+      "content": "# Scratch rr4\n\nsqlite wal checkpoint starvation brainstorming thread without resolution\n"
+    },
+    {
+      "path": "rerank/rr4_authoritative.md",
+      "content": "# Runbook rr4\n\nRoot cause fix for sqlite wal checkpoint starvation: bound reader transaction lifetimes and trigger PASSIVE checkpoint.\n"
+    },
+    {
+      "path": "rerank/rr5_distractor.md",
+      "content": "# Scratch rr5\n\nssrf metadata host blocklist ssrf metadata host blocklist todo placeholder\n"
+    },
+    {
+      "path": "rerank/rr5_authoritative.md",
+      "content": "# Runbook rr5\n\nImplemented ssrf metadata host blocklist: deny 169.254.0.0/16 and metadata.google.internal in service URL validator.\n"
+    },
+    {
+      "path": "rerank/rr6_distractor.md",
+      "content": "# Scratch rr6\n\ncross encoder fail open behavior old brainstorming draft\n"
+    },
+    {
+      "path": "rerank/rr6_authoritative.md",
+      "content": "# Runbook rr6\n\nSpecified cross encoder fail open behavior: preserve Stage-1 RRF ordering and return reranked=false on timeout.\n"
+    }
+  ],
+  "episodes": [
+    {
+      "ref": "ep_lex_exact",
+      "layer": "agent_memory",
+      "corpus": "lex-stress",
+      "title": "Exact identifier incident records",
+      "content": "Diagnostic records containing exact UUIDs, commit SHAs, kernel flags, and error codes.",
+      "source": "lex-bench"
+    },
+    {
+      "ref": "ep_lex_semantic",
+      "layer": "knowledge_base",
+      "corpus": "lex-stress",
+      "title": "Descriptive operational guidance",
+      "content": "Prose guidance describing failure symptoms using distinct terminology from user queries.",
+      "source": "lex-bench"
+    }
+  ],
+  "facts": [
+    {
+      "ref": "lex_exact_01",
+      "episode_ref": "ep_lex_exact",
+      "statement": "Snapshot manifest 7f4c9a12-8b3d-4e91-a6c0-9d2f5b1e8a43 tracks nightly archive integrity.",
+      "confidence": 0.95
+    },
+    {
+      "ref": "lex_exact_02",
+      "episode_ref": "ep_lex_exact",
+      "statement": "Lease correlation id b31e08d4-5c2a-49f7-81de-3a6c90e4b712 belongs to worker pool west.",
+      "confidence": 0.95
+    },
+    {
+      "ref": "lex_exact_03",
+      "episode_ref": "ep_lex_exact",
+      "statement": "Audit receipt e82a7c19-1d4b-4a03-9f61-5c0e8b2d4a90 verified clean after schema migration.",
+      "confidence": 0.95
+    },
+    {
+      "ref": "lex_exact_04",
+      "episode_ref": "ep_lex_exact",
+      "statement": "Replication checkpoint 3d90f4a1-6e72-4c88-b215-7e1a4c9f0d63 completed with zero drift.",
+      "confidence": 0.95
+    },
+    {
+      "ref": "lex_exact_05",
+      "episode_ref": "ep_lex_exact",
+      "statement": "Artifact bundle 9a54c1e8-2b6f-4d30-a847-1f3b6e8c2d51 passed SHA-256 verification.",
+      "confidence": 0.95
+    },
+    {
+      "ref": "lex_exact_06",
+      "episode_ref": "ep_lex_exact",
+      "statement": "Job dispatch token 6c18b3f5-9a40-4e27-8d52-4b9a7c0e3f18 ran on GPU slot zero.",
+      "confidence": 0.95
+    },
+    {
+      "ref": "lex_exact_07",
+      "episode_ref": "ep_lex_exact",
+      "statement": "Commit c91a4f7e2d0b fixed deadlock in cross-process query permit acquisition.",
+      "confidence": 0.95
+    },
+    {
+      "ref": "lex_exact_08",
+      "episode_ref": "ep_lex_exact",
+      "statement": "Commit 8e31b7d4a59c added directory-relative open semantics for path traversal defense.",
+      "confidence": 0.95
+    },
+    {
+      "ref": "lex_exact_09",
+      "episode_ref": "ep_lex_exact",
+      "statement": "Commit 4b7d20e9f13a enabled WAL checkpoint batching on SQLite memory store.",
+      "confidence": 0.95
+    },
+    {
+      "ref": "lex_exact_10",
+      "episode_ref": "ep_lex_exact",
+      "statement": "Boot parameter amd_iommu=on is required alongside passthrough mode for stable PCIe DMA.",
+      "confidence": 0.95
+    },
+    {
+      "ref": "lex_exact_11",
+      "episode_ref": "ep_lex_exact",
+      "statement": "Boot parameter pcie_aspm=off eliminates NVMe link drop events on dual-GPU risers.",
+      "confidence": 0.95
+    },
+    {
+      "ref": "lex_exact_12",
+      "episode_ref": "ep_lex_exact",
+      "statement": "Setting nvme_core.default_ps_max_latency_us=0 prevents autonomous NVMe sleep timeouts.",
+      "confidence": 0.95
+    },
+    {
+      "ref": "lex_exact_13",
+      "episode_ref": "ep_lex_exact",
+      "statement": "Error code ERR_CUDA_OOM_0x8007000E indicates device allocator fragmentation during batch inference.",
+      "confidence": 0.95
+    },
+    {
+      "ref": "lex_exact_14",
+      "episode_ref": "ep_lex_exact",
+      "statement": "Error code E_RAFT_QUORUM_SPLIT_409 triggers read-only fencing until leader election converges.",
+      "confidence": 0.95
+    },
+    {
+      "ref": "lex_exact_15",
+      "episode_ref": "ep_lex_exact",
+      "statement": "Error code ERR_NVME_RESET_TIMEOUT_504 requires link retrain and queue flush recovery.",
+      "confidence": 0.95
+    },
+    {
+      "ref": "lex_sem_01",
+      "episode_ref": "ep_lex_semantic",
+      "statement": "Excessive junction temperatures above 92 Celsius forced automatic clock throttling on the secondary compute accelerator.",
+      "confidence": 0.93
+    },
+    {
+      "ref": "lex_sem_02",
+      "episode_ref": "ep_lex_semantic",
+      "statement": "Volume exhaustion halted compressed tarball creation when available storage fell below two gigabytes.",
+      "confidence": 0.93
+    },
+    {
+      "ref": "lex_sem_03",
+      "episode_ref": "ep_lex_semantic",
+      "statement": "Inter-node Ethernet frames dropped intermittently across the copper switch link under heavy transfer load.",
+      "confidence": 0.93
+    },
+    {
+      "ref": "lex_sem_04",
+      "episode_ref": "ep_lex_semantic",
+      "statement": "Unindexed sequential row scanning degraded query response time once stored entries surpassed fifty thousand.",
+      "confidence": 0.93
+    },
+    {
+      "ref": "lex_sem_05",
+      "episode_ref": "ep_lex_semantic",
+      "statement": "Pre-write inspection blocked an inbound payload carrying sensitive authentication material and logged a sanitized refusal.",
+      "confidence": 0.93
+    },
+    {
+      "ref": "lex_sem_06",
+      "episode_ref": "ep_lex_semantic",
+      "statement": "Resident heap allocation climbed continuously across multi-day execution because stale buffers were never reclaimed.",
+      "confidence": 0.93
+    },
+    {
+      "ref": "lex_sem_07",
+      "episode_ref": "ep_lex_semantic",
+      "statement": "Browser connections failed cryptographic handshake validation after the domain leaf credential passed its renewal window.",
+      "confidence": 0.93
+    },
+    {
+      "ref": "lex_sem_08",
+      "episode_ref": "ep_lex_semantic",
+      "statement": "Active fullscreen 3D rendering triggered automatic slot drainage until desktop inactivity exceeded three minutes.",
+      "confidence": 0.93
+    },
+    {
+      "ref": "lex_sem_09",
+      "episode_ref": "ep_lex_semantic",
+      "statement": "Historical calibration readings were closed non-destructively when fresh telemetry established an updated operating bound.",
+      "confidence": 0.93
+    }
+  ],
+  "queries": [
+    {
+      "id": "lex_exact_q01",
+      "category": "exact_identifier",
+      "subcategory": "uuid",
+      "query": "7f4c9a12-8b3d-4e91-a6c0-9d2f5b1e8a43",
+      "expected_vault_path": "lex/exact_01_uuid.md",
+      "expected_substring": "7f4c9a12-8b3d-4e91-a6c0-9d2f5b1e8a43"
+    },
+    {
+      "id": "lex_exact_q02",
+      "category": "exact_identifier",
+      "subcategory": "uuid",
+      "query": "b31e08d4-5c2a-49f7-81de-3a6c90e4b712",
+      "expected_vault_path": "lex/exact_02_uuid.md",
+      "expected_substring": "b31e08d4-5c2a-49f7-81de-3a6c90e4b712"
+    },
+    {
+      "id": "lex_exact_q03",
+      "category": "exact_identifier",
+      "subcategory": "uuid",
+      "query": "e82a7c19-1d4b-4a03-9f61-5c0e8b2d4a90",
+      "expected_vault_path": "lex/exact_03_uuid.md",
+      "expected_substring": "e82a7c19-1d4b-4a03-9f61-5c0e8b2d4a90"
+    },
+    {
+      "id": "lex_exact_q04",
+      "category": "exact_identifier",
+      "subcategory": "uuid",
+      "query": "3d90f4a1-6e72-4c88-b215-7e1a4c9f0d63",
+      "expected_vault_path": "lex/exact_04_uuid.md",
+      "expected_substring": "3d90f4a1-6e72-4c88-b215-7e1a4c9f0d63"
+    },
+    {
+      "id": "lex_exact_q05",
+      "category": "exact_identifier",
+      "subcategory": "uuid",
+      "query": "9a54c1e8-2b6f-4d30-a847-1f3b6e8c2d51",
+      "expected_vault_path": "lex/exact_05_uuid.md",
+      "expected_substring": "9a54c1e8-2b6f-4d30-a847-1f3b6e8c2d51"
+    },
+    {
+      "id": "lex_exact_q06",
+      "category": "exact_identifier",
+      "subcategory": "uuid",
+      "query": "6c18b3f5-9a40-4e27-8d52-4b9a7c0e3f18",
+      "expected_vault_path": "lex/exact_06_uuid.md",
+      "expected_substring": "6c18b3f5-9a40-4e27-8d52-4b9a7c0e3f18"
+    },
+    {
+      "id": "lex_exact_q07",
+      "category": "exact_identifier",
+      "subcategory": "commit_sha",
+      "query": "c91a4f7e2d0b",
+      "expected_vault_path": "lex/exact_07_commit_sha.md",
+      "expected_substring": "c91a4f7e2d0b"
+    },
+    {
+      "id": "lex_exact_q08",
+      "category": "exact_identifier",
+      "subcategory": "commit_sha",
+      "query": "8e31b7d4a59c",
+      "expected_vault_path": "lex/exact_08_commit_sha.md",
+      "expected_substring": "8e31b7d4a59c"
+    },
+    {
+      "id": "lex_exact_q09",
+      "category": "exact_identifier",
+      "subcategory": "commit_sha",
+      "query": "4b7d20e9f13a",
+      "expected_vault_path": "lex/exact_09_commit_sha.md",
+      "expected_substring": "4b7d20e9f13a"
+    },
+    {
+      "id": "lex_exact_q10",
+      "category": "exact_identifier",
+      "subcategory": "kernel_flag",
+      "query": "amd_iommu=on",
+      "expected_vault_path": "lex/exact_10_kernel_flag.md",
+      "expected_substring": "amd_iommu=on"
+    },
+    {
+      "id": "lex_exact_q11",
+      "category": "exact_identifier",
+      "subcategory": "kernel_flag",
+      "query": "pcie_aspm=off",
+      "expected_vault_path": "lex/exact_11_kernel_flag.md",
+      "expected_substring": "pcie_aspm=off"
+    },
+    {
+      "id": "lex_exact_q12",
+      "category": "exact_identifier",
+      "subcategory": "kernel_flag",
+      "query": "nvme_core.default_ps_max_latency_us=0",
+      "expected_vault_path": "lex/exact_12_kernel_flag.md",
+      "expected_substring": "nvme_core.default_ps_max_latency_us=0"
+    },
+    {
+      "id": "lex_exact_q13",
+      "category": "exact_identifier",
+      "subcategory": "error_code",
+      "query": "ERR_CUDA_OOM_0x8007000E",
+      "expected_vault_path": "lex/exact_13_error_code.md",
+      "expected_substring": "ERR_CUDA_OOM_0x8007000E"
+    },
+    {
+      "id": "lex_exact_q14",
+      "category": "exact_identifier",
+      "subcategory": "error_code",
+      "query": "E_RAFT_QUORUM_SPLIT_409",
+      "expected_vault_path": "lex/exact_14_error_code.md",
+      "expected_substring": "E_RAFT_QUORUM_SPLIT_409"
+    },
+    {
+      "id": "lex_exact_q15",
+      "category": "exact_identifier",
+      "subcategory": "error_code",
+      "query": "ERR_NVME_RESET_TIMEOUT_504",
+      "expected_vault_path": "lex/exact_15_error_code.md",
+      "expected_substring": "ERR_NVME_RESET_TIMEOUT_504"
+    },
+    {
+      "id": "lex_sem_q01",
+      "category": "semantic_paraphrase",
+      "subcategory": "paraphrase",
+      "query": "overheating slowdown on auxiliary graphics card",
+      "expected_vault_path": "lex/semantic_01.md",
+      "expected_substring": "Excessive junction temperatures abov"
+    },
+    {
+      "id": "lex_sem_q02",
+      "category": "semantic_paraphrase",
+      "subcategory": "paraphrase",
+      "query": "disk space full crash during nightly archive",
+      "expected_vault_path": "lex/semantic_02.md",
+      "expected_substring": "Volume exhaustion halted compressed "
+    },
+    {
+      "id": "lex_sem_q03",
+      "category": "semantic_paraphrase",
+      "subcategory": "paraphrase",
+      "query": "network packet loss between worker machines",
+      "expected_vault_path": "lex/semantic_03.md",
+      "expected_substring": "Inter-node Ethernet frames dropped i"
+    },
+    {
+      "id": "lex_sem_q04",
+      "category": "semantic_paraphrase",
+      "subcategory": "paraphrase",
+      "query": "slow database lookup on large table",
+      "expected_vault_path": "lex/semantic_04.md",
+      "expected_substring": "Unindexed sequential row scanning de"
+    },
+    {
+      "id": "lex_sem_q05",
+      "category": "semantic_paraphrase",
+      "subcategory": "paraphrase",
+      "query": "credential leak rejected before saving",
+      "expected_vault_path": "lex/semantic_05.md",
+      "expected_substring": "Pre-write inspection blocked an inbo"
+    },
+    {
+      "id": "lex_sem_q06",
+      "category": "semantic_paraphrase",
+      "subcategory": "paraphrase",
+      "query": "memory leak growing over long uptime",
+      "expected_vault_path": "lex/semantic_06.md",
+      "expected_substring": "Resident heap allocation climbed con"
+    },
+    {
+      "id": "lex_sem_q07",
+      "category": "semantic_paraphrase",
+      "subcategory": "paraphrase",
+      "query": "TLS certificate expired on internal dashboard",
+      "expected_vault_path": "lex/semantic_07.md",
+      "expected_substring": "Browser connections failed cryptogra"
+    },
+    {
+      "id": "lex_sem_q08",
+      "category": "semantic_paraphrase",
+      "subcategory": "paraphrase",
+      "query": "background worker paused while playing video game",
+      "expected_vault_path": "lex/semantic_08.md",
+      "expected_substring": "Active fullscreen 3D rendering trigg"
+    },
+    {
+      "id": "lex_sem_q09",
+      "category": "semantic_paraphrase",
+      "subcategory": "paraphrase",
+      "query": "stale outdated fact replaced by newer measurement",
+      "expected_vault_path": "lex/semantic_09.md",
+      "expected_substring": "Historical calibration readings were"
+    }
+  ],
+  "rerank_queries": [
+    {
+      "id": "rr1",
+      "query": "quorum recovery checklist",
+      "gold_path": "rerank/rr1_authoritative.md",
+      "distractor_path": "rerank/rr1_distractor.md",
+      "gold_marker": "Authoritative procedure for quorum recov"
+    },
+    {
+      "id": "rr2",
+      "query": "cold backup encryption key rotation",
+      "gold_path": "rerank/rr2_authoritative.md",
+      "distractor_path": "rerank/rr2_distractor.md",
+      "gold_marker": "Runbook for cold backup encryption key r"
+    },
+    {
+      "id": "rr3",
+      "query": "gpu fan curve floor override",
+      "gold_path": "rerank/rr3_authoritative.md",
+      "distractor_path": "rerank/rr3_distractor.md",
+      "gold_marker": "Verified gpu fan curve floor override: a"
+    },
+    {
+      "id": "rr4",
+      "query": "sqlite wal checkpoint starvation",
+      "gold_path": "rerank/rr4_authoritative.md",
+      "distractor_path": "rerank/rr4_distractor.md",
+      "gold_marker": "Root cause fix for sqlite wal checkpoint"
+    },
+    {
+      "id": "rr5",
+      "query": "ssrf metadata host blocklist",
+      "gold_path": "rerank/rr5_authoritative.md",
+      "distractor_path": "rerank/rr5_distractor.md",
+      "gold_marker": "Implemented ssrf metadata host blocklist"
+    },
+    {
+      "id": "rr6",
+      "query": "cross encoder fail open behavior",
+      "gold_path": "rerank/rr6_authoritative.md",
+      "distractor_path": "rerank/rr6_distractor.md",
+      "gold_marker": "Specified cross encoder fail open behavi"
+    }
+  ]
+}

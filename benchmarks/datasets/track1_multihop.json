@@ -1,0 +1,1050 @@
+{
+  "track": "track1_multihop",
+  "description": "LoCoMo-style multi-hop Vault PPR (1/2/3-hop) and multi-session entity-linked Memory recall.",
+  "vault_pages": [
+    {
+      "path": "ops/chain_a_seed.md",
+      "content": "# Telemetry Intake Collector Alpha\n\nThe telemetry intake collector alpha ingests structured health frames from edge daemons.\nDownstream routing is documented in [[ops/chain_a_hop1]].\n"
+    },
+    {
+      "path": "ops/chain_a_hop1.md",
+      "content": "# Ring Buffer Staging Relay\n\nStaging relays smooth bursty traffic into fixed 64 MiB ring segments.\nCold compaction settings are kept in [[ops/chain_a_hop2]].\n"
+    },
+    {
+      "path": "ops/chain_a_hop2.md",
+      "content": "# Parquet Compaction Manifest\n\nNightly column compaction rolls closed segments into zstd-compressed archives.\nDisaster recovery verification lives in [[ops/chain_a_hop3]].\n"
+    },
+    {
+      "path": "ops/chain_a_hop3.md",
+      "content": "# Checksum Audit Vault Sentinel\n\nEvery closed archive is verified with SHA-256 digests and recorded on cold storage.\n"
+    },
+    {
+      "path": "ops/chain_b_seed.md",
+      "content": "# NVMe Mirror Resilver Bravo\n\nThe nvme mirror resilver bravo procedure tracks degraded solid-state array rebuilds.\nController queue parameters are detailed in [[ops/chain_b_hop1]].\n"
+    },
+    {
+      "path": "ops/chain_b_hop1.md",
+      "content": "# Submission Queue Depth Governor\n\nThrottle background scrubs to queue depth 16 whenever foreground latency spikes.\nPower-state firmware rules are described in [[ops/chain_b_hop2]].\n"
+    },
+    {
+      "path": "ops/chain_b_hop2.md",
+      "content": "# Autonomous Power State Guard\n\nDisable deep link sleep states on dual-lane riser slots during sustained writes.\nThermal chassis airflow targets are in [[ops/chain_b_hop3]].\n"
+    },
+    {
+      "path": "ops/chain_b_hop3.md",
+      "content": "# Chassis Intake Fan Curve Policy\n\nMaintain minimum 45 percent intake RPM whenever storage bays exceed 58 Celsius.\n"
+    },
+    {
+      "path": "ops/chain_c_seed.md",
+      "content": "# Loopback Edge Ingress Charlie\n\nLoopback edge ingress charlie terminates local TLS routes for internal dashboards.\nCertificate renewal hooks are tracked in [[ops/chain_c_hop1]].\n"
+    },
+    {
+      "path": "ops/chain_c_hop1.md",
+      "content": "# Automated ACME Renewal Daemon\n\nCertificates rotate 30 days before expiry using DNS-01 validation challenges.\nReverse proxy header hardening is listed in [[ops/chain_c_hop2]].\n"
+    },
+    {
+      "path": "ops/chain_c_hop2.md",
+      "content": "# Strict Transport Header Profile\n\nEnforce Content-Security-Policy, nosniff, and DENY framing on all management routes.\nIncident escalation contacts are listed in [[ops/chain_c_hop3]].\n"
+    },
+    {
+      "path": "ops/chain_c_hop3.md",
+      "content": "# On-Call Escalation Roster\n\nPrimary security responder handles certificate or header regression alerts within 15 minutes.\n"
+    },
+    {
+      "path": "ops/chain_d_seed.md",
+      "content": "# Scheduler Quota Arbitrator Delta\n\nThe scheduler quota arbitrator delta caps concurrent GPU jobs per tenant namespace.\nPreemption grace windows are defined in [[ops/chain_d_hop1]].\n"
+    },
+    {
+      "path": "ops/chain_d_hop1.md",
+      "content": "# Graceful Checkpoint Drain Window\n\nWorkers receive a 90-second drain signal before checkpoint flush and slot release.\nArtifact staging quotas are documented in [[ops/chain_d_hop2]].\n"
+    },
+    {
+      "path": "ops/chain_d_hop2.md",
+      "content": "# Ephemeral Scratch Cleanup Policy\n\nTemporary staging tarballs expire after 6 hours and are unlinked atomically.\nLedger reconciliation rules are in [[ops/chain_d_hop3]].\n"
+    },
+    {
+      "path": "ops/chain_d_hop3.md",
+      "content": "# Compute Unit Ledger Audit\n\nReconcile session duration receipts against the daily budget ledger every midnight UTC.\n"
+    },
+    {
+      "path": "ops/legacy_backup_v1.md",
+      "content": "---\nstatus: superseded\nsuperseded_by: ops/modern_backup_v2.md\n---\n# Legacy Backup Procedure V1\n\nManual rsync snapshots run every Sunday over SSH.\n"
+    },
+    {
+      "path": "ops/modern_backup_v2.md",
+      "content": "---\nstatus: active\nsupersedes: ops/legacy_backup_v1.md\n---\n# Modern Incremental Backup V2\n\nEncrypted incremental snapshots run hourly with automated restore verification.\n"
+    },
+    {
+      "path": "docs/distractor_01.md",
+      "content": "# Kitchen Inventory Log\n\nCoffee beans, oat milk, ceramic mugs, and kettle descaling schedule.\n"
+    },
+    {
+      "path": "docs/distractor_02.md",
+      "content": "# Garden Irrigation Notes\n\nDrip line timers run at 06:00 for tomatoes, basil, and rosemary beds.\n"
+    },
+    {
+      "path": "docs/distractor_03.md",
+      "content": "# Bicycle Maintenance Checklist\n\nDegrease chain every 300 km and inspect brake pad wear indicators.\n"
+    },
+    {
+      "path": "docs/distractor_04.md",
+      "content": "# Acoustic Panel Placement\n\nMount broadband foam absorbers at first reflection points in studio.\n"
+    },
+    {
+      "path": "docs/distractor_05.md",
+      "content": "# Sourdough Fermentation Guide\n\nBulk ferment at 24 Celsius for 4 hours with three coil folds.\n"
+    },
+    {
+      "path": "docs/distractor_06.md",
+      "content": "# Astronomy Binocular Targets\n\nPleiades, Orion Nebula, and Andromeda Galaxy are clear in autumn skies.\n"
+    },
+    {
+      "path": "docs/distractor_07.md",
+      "content": "# Woodworking Joinery Notes\n\nCut mortise and tenon joints with 0.2 mm glue clearance.\n"
+    },
+    {
+      "path": "docs/distractor_08.md",
+      "content": "# Hiking Pack Weight List\n\nUltralight tarp, titanium stove, water filter, and merino base layer.\n"
+    },
+    {
+      "path": "docs/distractor_09.md",
+      "content": "# Vinyl Turntable Calibration\n\nSet tracking force to 1.8 grams and align cartridge overhang.\n"
+    },
+    {
+      "path": "docs/distractor_10.md",
+      "content": "# Aquarium Nitrogen Cycle\n\nMonitor ammonia, nitrite, and nitrate weekly before adding tetras.\n"
+    }
+  ],
+  "episodes": [
+    {
+      "ref": "ep_1_s1",
+      "layer": "agent_memory",
+      "corpus": "locomo-ops",
+      "title": "Session 1 planning for Project Helion",
+      "content": "Kickoff notes: Project Helion is scheduled to deploy onto Cluster Borealis.",
+      "source": "session-1"
+    },
+    {
+      "ref": "ep_1_s2",
+      "layer": "agent_memory",
+      "corpus": "locomo-ops",
+      "title": "Session 2 infrastructure tuning for Cluster Borealis",
+      "content": "Hardware tuning confirmed Cluster Borealis requires io_scheduler set to kyber-v2-tuned.",
+      "source": "session-2"
+    },
+    {
+      "ref": "ep_1_s3",
+      "layer": "agent_memory",
+      "corpus": "locomo-ops",
+      "title": "Session 3 ownership handoff for Project Helion",
+      "content": "Operational ownership of Project Helion transitioned to lead engineer Mina Patel.",
+      "source": "session-3"
+    },
+    {
+      "ref": "ep_1_s4",
+      "layer": "agent_memory",
+      "corpus": "locomo-ops",
+      "title": "Session 4 telemetry port allocation for Cluster Borealis",
+      "content": "Metrics exporter on Cluster Borealis listens on loopback port 19401.",
+      "source": "session-4"
+    },
+    {
+      "ref": "ep_2_s1",
+      "layer": "agent_memory",
+      "corpus": "locomo-ops",
+      "title": "Session 1 planning for Project Solis",
+      "content": "Kickoff notes: Project Solis is scheduled to deploy onto Cluster Hyperion.",
+      "source": "session-1"
+    },
+    {
+      "ref": "ep_2_s2",
+      "layer": "agent_memory",
+      "corpus": "locomo-ops",
+      "title": "Session 2 infrastructure tuning for Cluster Hyperion",
+      "content": "Hardware tuning confirmed Cluster Hyperion requires cache_policy set to writeback-crc32.",
+      "source": "session-2"
+    },
+    {
+      "ref": "ep_2_s3",
+      "layer": "agent_memory",
+      "corpus": "locomo-ops",
+      "title": "Session 3 ownership handoff for Project Solis",
+      "content": "Operational ownership of Project Solis transitioned to lead engineer Devon Brooks.",
+      "source": "session-3"
+    },
+    {
+      "ref": "ep_2_s4",
+      "layer": "agent_memory",
+      "corpus": "locomo-ops",
+      "title": "Session 4 telemetry port allocation for Cluster Hyperion",
+      "content": "Metrics exporter on Cluster Hyperion listens on loopback port 19402.",
+      "source": "session-4"
+    },
+    {
+      "ref": "ep_3_s1",
+      "layer": "episodic",
+      "corpus": "locomo-ops",
+      "title": "Session 1 planning for Project Nereid",
+      "content": "Kickoff notes: Project Nereid is scheduled to deploy onto Cluster Calypso.",
+      "source": "session-1"
+    },
+    {
+      "ref": "ep_3_s2",
+      "layer": "episodic",
+      "corpus": "locomo-ops",
+      "title": "Session 2 infrastructure tuning for Cluster Calypso",
+      "content": "Hardware tuning confirmed Cluster Calypso requires compression_codec set to zstd-level-6.",
+      "source": "session-2"
+    },
+    {
+      "ref": "ep_3_s3",
+      "layer": "episodic",
+      "corpus": "locomo-ops",
+      "title": "Session 3 ownership handoff for Project Nereid",
+      "content": "Operational ownership of Project Nereid transitioned to lead engineer Tessa Lind.",
+      "source": "session-3"
+    },
+    {
+      "ref": "ep_3_s4",
+      "layer": "episodic",
+      "corpus": "locomo-ops",
+      "title": "Session 4 telemetry port allocation for Cluster Calypso",
+      "content": "Metrics exporter on Cluster Calypso listens on loopback port 19403.",
+      "source": "session-4"
+    },
+    {
+      "ref": "ep_4_s1",
+      "layer": "semantic",
+      "corpus": "locomo-ops",
+      "title": "Session 1 planning for Project Vesper",
+      "content": "Kickoff notes: Project Vesper is scheduled to deploy onto Cluster Oberon.",
+      "source": "session-1"
+    },
+    {
+      "ref": "ep_4_s2",
+      "layer": "semantic",
+      "corpus": "locomo-ops",
+      "title": "Session 2 infrastructure tuning for Cluster Oberon",
+      "content": "Hardware tuning confirmed Cluster Oberon requires tls_cipher_suite set to chacha20-poly1305.",
+      "source": "session-2"
+    },
+    {
+      "ref": "ep_4_s3",
+      "layer": "semantic",
+      "corpus": "locomo-ops",
+      "title": "Session 3 ownership handoff for Project Vesper",
+      "content": "Operational ownership of Project Vesper transitioned to lead engineer Kenji Sato.",
+      "source": "session-3"
+    },
+    {
+      "ref": "ep_4_s4",
+      "layer": "semantic",
+      "corpus": "locomo-ops",
+      "title": "Session 4 telemetry port allocation for Cluster Oberon",
+      "content": "Metrics exporter on Cluster Oberon listens on loopback port 19404.",
+      "source": "session-4"
+    },
+    {
+      "ref": "ep_5_s1",
+      "layer": "knowledge_base",
+      "corpus": "locomo-ops",
+      "title": "Session 1 planning for Project Thalassa",
+      "content": "Kickoff notes: Project Thalassa is scheduled to deploy onto Cluster Triton.",
+      "source": "session-1"
+    },
+    {
+      "ref": "ep_5_s2",
+      "layer": "knowledge_base",
+      "corpus": "locomo-ops",
+      "title": "Session 2 infrastructure tuning for Cluster Triton",
+      "content": "Hardware tuning confirmed Cluster Triton requires wal_checkpoint_pages set to 4096-pages-sync.",
+      "source": "session-2"
+    },
+    {
+      "ref": "ep_5_s3",
+      "layer": "knowledge_base",
+      "corpus": "locomo-ops",
+      "title": "Session 3 ownership handoff for Project Thalassa",
+      "content": "Operational ownership of Project Thalassa transitioned to lead engineer Nora Alvarez.",
+      "source": "session-3"
+    },
+    {
+      "ref": "ep_5_s4",
+      "layer": "knowledge_base",
+      "corpus": "locomo-ops",
+      "title": "Session 4 telemetry port allocation for Cluster Triton",
+      "content": "Metrics exporter on Cluster Triton listens on loopback port 19405.",
+      "source": "session-4"
+    },
+    {
+      "ref": "ep_6_s1",
+      "layer": "procedural",
+      "corpus": "locomo-ops",
+      "title": "Session 1 planning for Project Kestrel",
+      "content": "Kickoff notes: Project Kestrel is scheduled to deploy onto Cluster Enceladus.",
+      "source": "session-1"
+    },
+    {
+      "ref": "ep_6_s2",
+      "layer": "procedural",
+      "corpus": "locomo-ops",
+      "title": "Session 2 infrastructure tuning for Cluster Enceladus",
+      "content": "Hardware tuning confirmed Cluster Enceladus requires fan_floor_pct set to 48-percent-min.",
+      "source": "session-2"
+    },
+    {
+      "ref": "ep_6_s3",
+      "layer": "procedural",
+      "corpus": "locomo-ops",
+      "title": "Session 3 ownership handoff for Project Kestrel",
+      "content": "Operational ownership of Project Kestrel transitioned to lead engineer Omar Farooq.",
+      "source": "session-3"
+    },
+    {
+      "ref": "ep_6_s4",
+      "layer": "procedural",
+      "corpus": "locomo-ops",
+      "title": "Session 4 telemetry port allocation for Cluster Enceladus",
+      "content": "Metrics exporter on Cluster Enceladus listens on loopback port 19406.",
+      "source": "session-4"
+    }
+  ],
+  "facts": [
+    {
+      "ref": "fact_1_deploy",
+      "episode_ref": "ep_1_s1",
+      "statement": "Project Helion deploys on Cluster Borealis.",
+      "subject": "Project Helion",
+      "predicate": "deploys_on",
+      "object": "Cluster Borealis",
+      "confidence": 0.95
+    },
+    {
+      "ref": "fact_1_setting",
+      "episode_ref": "ep_1_s2",
+      "statement": "Cluster Borealis requires io_scheduler set to kyber-v2-tuned.",
+      "subject": "Cluster Borealis",
+      "predicate": "io_scheduler",
+      "object": "kyber-v2-tuned",
+      "confidence": 0.96
+    },
+    {
+      "ref": "fact_1_owner",
+      "episode_ref": "ep_1_s3",
+      "statement": "Project Helion lead maintainer is Mina Patel.",
+      "subject": "Project Helion",
+      "predicate": "lead_maintainer",
+      "object": "Mina Patel",
+      "confidence": 0.92
+    },
+    {
+      "ref": "fact_1_port",
+      "episode_ref": "ep_1_s4",
+      "statement": "Cluster Borealis metrics endpoint uses port 19401.",
+      "subject": "Cluster Borealis",
+      "predicate": "metrics_port",
+      "object": "19401",
+      "confidence": 0.94
+    },
+    {
+      "ref": "fact_1_audit",
+      "episode_ref": "ep_1_s3",
+      "statement": "Mina Patel approves quarterly compliance reviews for Project Helion.",
+      "subject": "Mina Patel",
+      "predicate": "approves_reviews",
+      "object": "Project Helion",
+      "confidence": 0.9
+    },
+    {
+      "ref": "fact_1_backup",
+      "episode_ref": "ep_1_s2",
+      "statement": "Cluster Borealis snapshots replicate hourly to cold vault.",
+      "subject": "Cluster Borealis",
+      "predicate": "snapshot_schedule",
+      "object": "hourly-cold-vault",
+      "confidence": 0.91
+    },
+    {
+      "ref": "fact_2_deploy",
+      "episode_ref": "ep_2_s1",
+      "statement": "Project Solis deploys on Cluster Hyperion.",
+      "subject": "Project Solis",
+      "predicate": "deploys_on",
+      "object": "Cluster Hyperion",
+      "confidence": 0.95
+    },
+    {
+      "ref": "fact_2_setting",
+      "episode_ref": "ep_2_s2",
+      "statement": "Cluster Hyperion requires cache_policy set to writeback-crc32.",
+      "subject": "Cluster Hyperion",
+      "predicate": "cache_policy",
+      "object": "writeback-crc32",
+      "confidence": 0.96
+    },
+    {
+      "ref": "fact_2_owner",
+      "episode_ref": "ep_2_s3",
+      "statement": "Project Solis lead maintainer is Devon Brooks.",
+      "subject": "Project Solis",
+      "predicate": "lead_maintainer",
+      "object": "Devon Brooks",
+      "confidence": 0.92
+    },
+    {
+      "ref": "fact_2_port",
+      "episode_ref": "ep_2_s4",
+      "statement": "Cluster Hyperion metrics endpoint uses port 19402.",
+      "subject": "Cluster Hyperion",
+      "predicate": "metrics_port",
+      "object": "19402",
+      "confidence": 0.94
+    },
+    {
+      "ref": "fact_2_audit",
+      "episode_ref": "ep_2_s3",
+      "statement": "Devon Brooks approves quarterly compliance reviews for Project Solis.",
+      "subject": "Devon Brooks",
+      "predicate": "approves_reviews",
+      "object": "Project Solis",
+      "confidence": 0.9
+    },
+    {
+      "ref": "fact_2_backup",
+      "episode_ref": "ep_2_s2",
+      "statement": "Cluster Hyperion snapshots replicate hourly to cold vault.",
+      "subject": "Cluster Hyperion",
+      "predicate": "snapshot_schedule",
+      "object": "hourly-cold-vault",
+      "confidence": 0.91
+    },
+    {
+      "ref": "fact_3_deploy",
+      "episode_ref": "ep_3_s1",
+      "statement": "Project Nereid deploys on Cluster Calypso.",
+      "subject": "Project Nereid",
+      "predicate": "deploys_on",
+      "object": "Cluster Calypso",
+      "confidence": 0.95
+    },
+    {
+      "ref": "fact_3_setting",
+      "episode_ref": "ep_3_s2",
+      "statement": "Cluster Calypso requires compression_codec set to zstd-level-6.",
+      "subject": "Cluster Calypso",
+      "predicate": "compression_codec",
+      "object": "zstd-level-6",
+      "confidence": 0.96
+    },
+    {
+      "ref": "fact_3_owner",
+      "episode_ref": "ep_3_s3",
+      "statement": "Project Nereid lead maintainer is Tessa Lind.",
+      "subject": "Project Nereid",
+      "predicate": "lead_maintainer",
+      "object": "Tessa Lind",
+      "confidence": 0.92
+    },
+    {
+      "ref": "fact_3_port",
+      "episode_ref": "ep_3_s4",
+      "statement": "Cluster Calypso metrics endpoint uses port 19403.",
+      "subject": "Cluster Calypso",
+      "predicate": "metrics_port",
+      "object": "19403",
+      "confidence": 0.94
+    },
+    {
+      "ref": "fact_3_audit",
+      "episode_ref": "ep_3_s3",
+      "statement": "Tessa Lind approves quarterly compliance reviews for Project Nereid.",
+      "subject": "Tessa Lind",
+      "predicate": "approves_reviews",
+      "object": "Project Nereid",
+      "confidence": 0.9
+    },
+    {
+      "ref": "fact_3_backup",
+      "episode_ref": "ep_3_s2",
+      "statement": "Cluster Calypso snapshots replicate hourly to cold vault.",
+      "subject": "Cluster Calypso",
+      "predicate": "snapshot_schedule",
+      "object": "hourly-cold-vault",
+      "confidence": 0.91
+    },
+    {
+      "ref": "fact_4_deploy",
+      "episode_ref": "ep_4_s1",
+      "statement": "Project Vesper deploys on Cluster Oberon.",
+      "subject": "Project Vesper",
+      "predicate": "deploys_on",
+      "object": "Cluster Oberon",
+      "confidence": 0.95
+    },
+    {
+      "ref": "fact_4_setting",
+      "episode_ref": "ep_4_s2",
+      "statement": "Cluster Oberon requires tls_cipher_suite set to chacha20-poly1305.",
+      "subject": "Cluster Oberon",
+      "predicate": "tls_cipher_suite",
+      "object": "chacha20-poly1305",
+      "confidence": 0.96
+    },
+    {
+      "ref": "fact_4_owner",
+      "episode_ref": "ep_4_s3",
+      "statement": "Project Vesper lead maintainer is Kenji Sato.",
+      "subject": "Project Vesper",
+      "predicate": "lead_maintainer",
+      "object": "Kenji Sato",
+      "confidence": 0.92
+    },
+    {
+      "ref": "fact_4_port",
+      "episode_ref": "ep_4_s4",
+      "statement": "Cluster Oberon metrics endpoint uses port 19404.",
+      "subject": "Cluster Oberon",
+      "predicate": "metrics_port",
+      "object": "19404",
+      "confidence": 0.94
+    },
+    {
+      "ref": "fact_4_audit",
+      "episode_ref": "ep_4_s3",
+      "statement": "Kenji Sato approves quarterly compliance reviews for Project Vesper.",
+      "subject": "Kenji Sato",
+      "predicate": "approves_reviews",
+      "object": "Project Vesper",
+      "confidence": 0.9
+    },
+    {
+      "ref": "fact_4_backup",
+      "episode_ref": "ep_4_s2",
+      "statement": "Cluster Oberon snapshots replicate hourly to cold vault.",
+      "subject": "Cluster Oberon",
+      "predicate": "snapshot_schedule",
+      "object": "hourly-cold-vault",
+      "confidence": 0.91
+    },
+    {
+      "ref": "fact_5_deploy",
+      "episode_ref": "ep_5_s1",
+      "statement": "Project Thalassa deploys on Cluster Triton.",
+      "subject": "Project Thalassa",
+      "predicate": "deploys_on",
+      "object": "Cluster Triton",
+      "confidence": 0.95
+    },
+    {
+      "ref": "fact_5_setting",
+      "episode_ref": "ep_5_s2",
+      "statement": "Cluster Triton requires wal_checkpoint_pages set to 4096-pages-sync.",
+      "subject": "Cluster Triton",
+      "predicate": "wal_checkpoint_pages",
+      "object": "4096-pages-sync",
+      "confidence": 0.96
+    },
+    {
+      "ref": "fact_5_owner",
+      "episode_ref": "ep_5_s3",
+      "statement": "Project Thalassa lead maintainer is Nora Alvarez.",
+      "subject": "Project Thalassa",
+      "predicate": "lead_maintainer",
+      "object": "Nora Alvarez",
+      "confidence": 0.92
+    },
+    {
+      "ref": "fact_5_port",
+      "episode_ref": "ep_5_s4",
+      "statement": "Cluster Triton metrics endpoint uses port 19405.",
+      "subject": "Cluster Triton",
+      "predicate": "metrics_port",
+      "object": "19405",
+      "confidence": 0.94
+    },
+    {
+      "ref": "fact_5_audit",
+      "episode_ref": "ep_5_s3",
+      "statement": "Nora Alvarez approves quarterly compliance reviews for Project Thalassa.",
+      "subject": "Nora Alvarez",
+      "predicate": "approves_reviews",
+      "object": "Project Thalassa",
+      "confidence": 0.9
+    },
+    {
+      "ref": "fact_5_backup",
+      "episode_ref": "ep_5_s2",
+      "statement": "Cluster Triton snapshots replicate hourly to cold vault.",
+      "subject": "Cluster Triton",
+      "predicate": "snapshot_schedule",
+      "object": "hourly-cold-vault",
+      "confidence": 0.91
+    },
+    {
+      "ref": "fact_6_deploy",
+      "episode_ref": "ep_6_s1",
+      "statement": "Project Kestrel deploys on Cluster Enceladus.",
+      "subject": "Project Kestrel",
+      "predicate": "deploys_on",
+      "object": "Cluster Enceladus",
+      "confidence": 0.95
+    },
+    {
+      "ref": "fact_6_setting",
+      "episode_ref": "ep_6_s2",
+      "statement": "Cluster Enceladus requires fan_floor_pct set to 48-percent-min.",
+      "subject": "Cluster Enceladus",
+      "predicate": "fan_floor_pct",
+      "object": "48-percent-min",
+      "confidence": 0.96
+    },
+    {
+      "ref": "fact_6_owner",
+      "episode_ref": "ep_6_s3",
+      "statement": "Project Kestrel lead maintainer is Omar Farooq.",
+      "subject": "Project Kestrel",
+      "predicate": "lead_maintainer",
+      "object": "Omar Farooq",
+      "confidence": 0.92
+    },
+    {
+      "ref": "fact_6_port",
+      "episode_ref": "ep_6_s4",
+      "statement": "Cluster Enceladus metrics endpoint uses port 19406.",
+      "subject": "Cluster Enceladus",
+      "predicate": "metrics_port",
+      "object": "19406",
+      "confidence": 0.94
+    },
+    {
+      "ref": "fact_6_audit",
+      "episode_ref": "ep_6_s3",
+      "statement": "Omar Farooq approves quarterly compliance reviews for Project Kestrel.",
+      "subject": "Omar Farooq",
+      "predicate": "approves_reviews",
+      "object": "Project Kestrel",
+      "confidence": 0.9
+    },
+    {
+      "ref": "fact_6_backup",
+      "episode_ref": "ep_6_s2",
+      "statement": "Cluster Enceladus snapshots replicate hourly to cold vault.",
+      "subject": "Cluster Enceladus",
+      "predicate": "snapshot_schedule",
+      "object": "hourly-cold-vault",
+      "confidence": 0.91
+    }
+  ],
+  "queries": [
+    {
+      "id": "vault_chain_chain_a",
+      "kind": "vault",
+      "hop_requirement": 3,
+      "category": "vault_full_chain",
+      "query": "telemetry intake collector alpha",
+      "expected_paths": [
+        "ops/chain_a_seed.md",
+        "ops/chain_a_hop1.md",
+        "ops/chain_a_hop2.md",
+        "ops/chain_a_hop3.md"
+      ],
+      "expected_2hop_path": "ops/chain_a_hop2.md",
+      "expected_3hop_path": "ops/chain_a_hop3.md",
+      "relevant_paths": {
+        "ops/chain_a_seed.md": 3,
+        "ops/chain_a_hop1.md": 2,
+        "ops/chain_a_hop2.md": 2,
+        "ops/chain_a_hop3.md": 2
+      }
+    },
+    {
+      "id": "vault_2hop_chain_a",
+      "kind": "vault",
+      "hop_requirement": 2,
+      "category": "vault_2hop_target",
+      "query": "telemetry intake collector alpha",
+      "expected_paths": [
+        "ops/chain_a_hop2.md"
+      ],
+      "expected_2hop_path": "ops/chain_a_hop2.md",
+      "relevant_paths": {
+        "ops/chain_a_hop2.md": 3,
+        "ops/chain_a_hop1.md": 1,
+        "ops/chain_a_seed.md": 1
+      }
+    },
+    {
+      "id": "vault_3hop_chain_a",
+      "kind": "vault",
+      "hop_requirement": 3,
+      "category": "vault_3hop_target",
+      "query": "telemetry intake collector alpha",
+      "expected_paths": [
+        "ops/chain_a_hop3.md"
+      ],
+      "expected_3hop_path": "ops/chain_a_hop3.md",
+      "relevant_paths": {
+        "ops/chain_a_hop3.md": 3,
+        "ops/chain_a_hop2.md": 1,
+        "ops/chain_a_seed.md": 1
+      }
+    },
+    {
+      "id": "vault_chain_chain_b",
+      "kind": "vault",
+      "hop_requirement": 3,
+      "category": "vault_full_chain",
+      "query": "nvme mirror resilver bravo",
+      "expected_paths": [
+        "ops/chain_b_seed.md",
+        "ops/chain_b_hop1.md",
+        "ops/chain_b_hop2.md",
+        "ops/chain_b_hop3.md"
+      ],
+      "expected_2hop_path": "ops/chain_b_hop2.md",
+      "expected_3hop_path": "ops/chain_b_hop3.md",
+      "relevant_paths": {
+        "ops/chain_b_seed.md": 3,
+        "ops/chain_b_hop1.md": 2,
+        "ops/chain_b_hop2.md": 2,
+        "ops/chain_b_hop3.md": 2
+      }
+    },
+    {
+      "id": "vault_2hop_chain_b",
+      "kind": "vault",
+      "hop_requirement": 2,
+      "category": "vault_2hop_target",
+      "query": "nvme mirror resilver bravo",
+      "expected_paths": [
+        "ops/chain_b_hop2.md"
+      ],
+      "expected_2hop_path": "ops/chain_b_hop2.md",
+      "relevant_paths": {
+        "ops/chain_b_hop2.md": 3,
+        "ops/chain_b_hop1.md": 1,
+        "ops/chain_b_seed.md": 1
+      }
+    },
+    {
+      "id": "vault_3hop_chain_b",
+      "kind": "vault",
+      "hop_requirement": 3,
+      "category": "vault_3hop_target",
+      "query": "nvme mirror resilver bravo",
+      "expected_paths": [
+        "ops/chain_b_hop3.md"
+      ],
+      "expected_3hop_path": "ops/chain_b_hop3.md",
+      "relevant_paths": {
+        "ops/chain_b_hop3.md": 3,
+        "ops/chain_b_hop2.md": 1,
+        "ops/chain_b_seed.md": 1
+      }
+    },
+    {
+      "id": "vault_chain_chain_c",
+      "kind": "vault",
+      "hop_requirement": 3,
+      "category": "vault_full_chain",
+      "query": "loopback edge ingress charlie",
+      "expected_paths": [
+        "ops/chain_c_seed.md",
+        "ops/chain_c_hop1.md",
+        "ops/chain_c_hop2.md",
+        "ops/chain_c_hop3.md"
+      ],
+      "expected_2hop_path": "ops/chain_c_hop2.md",
+      "expected_3hop_path": "ops/chain_c_hop3.md",
+      "relevant_paths": {
+        "ops/chain_c_seed.md": 3,
+        "ops/chain_c_hop1.md": 2,
+        "ops/chain_c_hop2.md": 2,
+        "ops/chain_c_hop3.md": 2
+      }
+    },
+    {
+      "id": "vault_2hop_chain_c",
+      "kind": "vault",
+      "hop_requirement": 2,
+      "category": "vault_2hop_target",
+      "query": "loopback edge ingress charlie",
+      "expected_paths": [
+        "ops/chain_c_hop2.md"
+      ],
+      "expected_2hop_path": "ops/chain_c_hop2.md",
+      "relevant_paths": {
+        "ops/chain_c_hop2.md": 3,
+        "ops/chain_c_hop1.md": 1,
+        "ops/chain_c_seed.md": 1
+      }
+    },
+    {
+      "id": "vault_3hop_chain_c",
+      "kind": "vault",
+      "hop_requirement": 3,
+      "category": "vault_3hop_target",
+      "query": "loopback edge ingress charlie",
+      "expected_paths": [
+        "ops/chain_c_hop3.md"
+      ],
+      "expected_3hop_path": "ops/chain_c_hop3.md",
+      "relevant_paths": {
+        "ops/chain_c_hop3.md": 3,
+        "ops/chain_c_hop2.md": 1,
+        "ops/chain_c_seed.md": 1
+      }
+    },
+    {
+      "id": "vault_chain_chain_d",
+      "kind": "vault",
+      "hop_requirement": 3,
+      "category": "vault_full_chain",
+      "query": "scheduler quota arbitrator delta",
+      "expected_paths": [
+        "ops/chain_d_seed.md",
+        "ops/chain_d_hop1.md",
+        "ops/chain_d_hop2.md",
+        "ops/chain_d_hop3.md"
+      ],
+      "expected_2hop_path": "ops/chain_d_hop2.md",
+      "expected_3hop_path": "ops/chain_d_hop3.md",
+      "relevant_paths": {
+        "ops/chain_d_seed.md": 3,
+        "ops/chain_d_hop1.md": 2,
+        "ops/chain_d_hop2.md": 2,
+        "ops/chain_d_hop3.md": 2
+      }
+    },
+    {
+      "id": "vault_2hop_chain_d",
+      "kind": "vault",
+      "hop_requirement": 2,
+      "category": "vault_2hop_target",
+      "query": "scheduler quota arbitrator delta",
+      "expected_paths": [
+        "ops/chain_d_hop2.md"
+      ],
+      "expected_2hop_path": "ops/chain_d_hop2.md",
+      "relevant_paths": {
+        "ops/chain_d_hop2.md": 3,
+        "ops/chain_d_hop1.md": 1,
+        "ops/chain_d_seed.md": 1
+      }
+    },
+    {
+      "id": "vault_3hop_chain_d",
+      "kind": "vault",
+      "hop_requirement": 3,
+      "category": "vault_3hop_target",
+      "query": "scheduler quota arbitrator delta",
+      "expected_paths": [
+        "ops/chain_d_hop3.md"
+      ],
+      "expected_3hop_path": "ops/chain_d_hop3.md",
+      "relevant_paths": {
+        "ops/chain_d_hop3.md": 3,
+        "ops/chain_d_hop2.md": 1,
+        "ops/chain_d_seed.md": 1
+      }
+    },
+    {
+      "id": "mem_direct_1",
+      "kind": "memory",
+      "hop_requirement": 1,
+      "category": "multi_session_direct",
+      "query": "Project Helion lead maintainer",
+      "layer": "agent_memory",
+      "corpus": "locomo-ops",
+      "expected_substrings": [
+        "Mina Patel"
+      ],
+      "relevant_substrings": {
+        "Mina Patel": 3,
+        "Cluster Borealis": 1
+      }
+    },
+    {
+      "id": "mem_2hop_1",
+      "kind": "memory",
+      "hop_requirement": 2,
+      "category": "entity_graph_2hop",
+      "query": "Project Helion deploys",
+      "layer": "agent_memory",
+      "corpus": "locomo-ops",
+      "expected_substrings": [
+        "kyber-v2-tuned"
+      ],
+      "relevant_substrings": {
+        "kyber-v2-tuned": 3,
+        "Cluster Borealis": 2,
+        "19401": 1
+      }
+    },
+    {
+      "id": "mem_direct_2",
+      "kind": "memory",
+      "hop_requirement": 1,
+      "category": "multi_session_direct",
+      "query": "Project Solis lead maintainer",
+      "layer": "agent_memory",
+      "corpus": "locomo-ops",
+      "expected_substrings": [
+        "Devon Brooks"
+      ],
+      "relevant_substrings": {
+        "Devon Brooks": 3,
+        "Cluster Hyperion": 1
+      }
+    },
+    {
+      "id": "mem_2hop_2",
+      "kind": "memory",
+      "hop_requirement": 2,
+      "category": "entity_graph_2hop",
+      "query": "Project Solis deploys",
+      "layer": "agent_memory",
+      "corpus": "locomo-ops",
+      "expected_substrings": [
+        "writeback-crc32"
+      ],
+      "relevant_substrings": {
+        "writeback-crc32": 3,
+        "Cluster Hyperion": 2,
+        "19402": 1
+      }
+    },
+    {
+      "id": "mem_direct_3",
+      "kind": "memory",
+      "hop_requirement": 1,
+      "category": "multi_session_direct",
+      "query": "Project Nereid lead maintainer",
+      "layer": "episodic",
+      "corpus": "locomo-ops",
+      "expected_substrings": [
+        "Tessa Lind"
+      ],
+      "relevant_substrings": {
+        "Tessa Lind": 3,
+        "Cluster Calypso": 1
+      }
+    },
+    {
+      "id": "mem_2hop_3",
+      "kind": "memory",
+      "hop_requirement": 2,
+      "category": "entity_graph_2hop",
+      "query": "Project Nereid deploys",
+      "layer": "episodic",
+      "corpus": "locomo-ops",
+      "expected_substrings": [
+        "zstd-level-6"
+      ],
+      "relevant_substrings": {
+        "zstd-level-6": 3,
+        "Cluster Calypso": 2,
+        "19403": 1
+      }
+    },
+    {
+      "id": "mem_direct_4",
+      "kind": "memory",
+      "hop_requirement": 1,
+      "category": "multi_session_direct",
+      "query": "Project Vesper lead maintainer",
+      "layer": "semantic",
+      "corpus": "locomo-ops",
+      "expected_substrings": [
+        "Kenji Sato"
+      ],
+      "relevant_substrings": {
+        "Kenji Sato": 3,
+        "Cluster Oberon": 1
+      }
+    },
+    {
+      "id": "mem_2hop_4",
+      "kind": "memory",
+      "hop_requirement": 2,
+      "category": "entity_graph_2hop",
+      "query": "Project Vesper deploys",
+      "layer": "semantic",
+      "corpus": "locomo-ops",
+      "expected_substrings": [
+        "chacha20-poly1305"
+      ],
+      "relevant_substrings": {
+        "chacha20-poly1305": 3,
+        "Cluster Oberon": 2,
+        "19404": 1
+      }
+    },
+    {
+      "id": "mem_direct_5",
+      "kind": "memory",
+      "hop_requirement": 1,
+      "category": "multi_session_direct",
+      "query": "Project Thalassa lead maintainer",
+      "layer": "knowledge_base",
+      "corpus": "locomo-ops",
+      "expected_substrings": [
+        "Nora Alvarez"
+      ],
+      "relevant_substrings": {
+        "Nora Alvarez": 3,
+        "Cluster Triton": 1
+      }
+    },
+    {
+      "id": "mem_2hop_5",
+      "kind": "memory",
+      "hop_requirement": 2,
+      "category": "entity_graph_2hop",
+      "query": "Project Thalassa deploys",
+      "layer": "knowledge_base",
+      "corpus": "locomo-ops",
+      "expected_substrings": [
+        "4096-pages-sync"
+      ],
+      "relevant_substrings": {
+        "4096-pages-sync": 3,
+        "Cluster Triton": 2,
+        "19405": 1
+      }
+    },
+    {
+      "id": "mem_direct_6",
+      "kind": "memory",
+      "hop_requirement": 1,
+      "category": "multi_session_direct",
+      "query": "Project Kestrel lead maintainer",
+      "layer": "procedural",
+      "corpus": "locomo-ops",
+      "expected_substrings": [
+        "Omar Farooq"
+      ],
+      "relevant_substrings": {
+        "Omar Farooq": 3,
+        "Cluster Enceladus": 1
+      }
+    },
+    {
+      "id": "mem_2hop_6",
+      "kind": "memory",
+      "hop_requirement": 2,
+      "category": "entity_graph_2hop",
+      "query": "Project Kestrel deploys",
+      "layer": "procedural",
+      "corpus": "locomo-ops",
+      "expected_substrings": [
+        "48-percent-min"
+      ],
+      "relevant_substrings": {
+        "48-percent-min": 3,
+        "Cluster Enceladus": 2,
+        "19406": 1
+      }
+    }
+  ]
+}

@@ -1,67 +1,67 @@
-# Security Audit: Thaladex Memory Engine
+# Internal Security Audit: Thaladex Memory Engine
 
-Audit date: 2026-11-27
-Audited commit: `572f69e4f47047c084eac1645a5cfb057ebc9374`
-Target: Thaladex Memory Engine (`thaladex-memory`)
-Engine: Pure-Rust (`#![forbid(unsafe_code)]`)
-Auditor: Antigravity Swarm Security Lane
-Overall Status: PASS (zero open findings)
+- **Audit Type**: AI-assisted internal security audit and automated regression verification
+- **Important Scope Disclosure**: This document records an **AI-assisted internal security review** performed by the project maintainers and automated agent lanes. It is **not** an independent third-party security firm audit, penetration test, or formal compliance certification.
+- **Baseline Audited Commit**: `572f69e4f47047c084eac1645a5cfb057ebc9374` (2026-11-27)
+- **Target**: Thaladex Memory Engine (`thaladex-memory`)
+- **Language Safety Guarantee**: Pure Rust (`#![forbid(unsafe_code)]`)
+- **Internal Review Status**: PASS (zero open findings in reviewed scope)
 
 ## 1. Executive Summary
 
-A comprehensive security audit of the open-source Thaladex memory engine was conducted prior to public release. The engine provides bi-temporal factual memory, multi-tier episodic storage, hybrid lexical/vector search, and embedded loopback web management interfaces (`/viewer` and `/folio`).
+An AI-assisted internal security audit of the Thaladex memory engine was conducted prior to public release, covering input validation, SSRF containment, path traversal resistance, SQL injection safety, pre-write secret redaction, resource bounds, and XSS/framing protections on the embedded loopback web UI (`/viewer` and `/folio`).
 
-All identified findings were resolved directly in the codebase and validated with automated regression tests. The workspace compiles with zero unsafe code, passes `cargo clippy --workspace --all-targets -- -D warnings` with zero warnings, passes all unit and integration test suites (79 passed, 0 failed, 1 ignored), and scores `0 / 0 / 0` on hygiene scans.
+All findings (`SEC-01` through `SEC-03`) were fixed directly in the codebase and covered by automated Rust regression tests. Controls verified clean (`SEC-04` through `SEC-06`) were validated against source and test suites. Subsequent retrieval and memory upgrades (multi-hop PPR, wired Stage-2 reranking, FTS5/vector hybrid memory search, entity graph tables, contradiction consolidation, and MCP memory tools) retain `#![forbid(unsafe_code)]`, parameterized SQLite queries, bounded inputs, and fail-open SSRF-validated reranking.
 
 ## 2. Threat Model & Boundaries
 
-- Input Boundaries:
-  - HTTP JSON endpoints: `/v1/search`, `/v1/memory/episodes`, `/v1/memory/facts`, `/v1/reindex`, `/v1/sync`.
-  - MCP stdio interface: tools (`search`, `read_page`, `backlinks`, `recent_changes`, `append_log`).
-  - Embedded web UI: `/viewer` and `/folio`.
-- External Integration Boundaries:
-  - Upstream embedding and reranking endpoints (Diffuser, Ollama, OpenAI, vLLM, etc.).
-- Persistence Boundaries:
-  - SQLite database for episodes, bi-temporal facts, and audit records.
-  - Markdown vault directory and code repositories.
+- **Input Boundaries**:
+  - Loopback HTTP JSON endpoints: `/v1/search`, `/v1/page`, `/v1/backlinks`, `/v1/recent`, `/v1/reindex`, `/v1/sync`, `/v1/memory/layers`, `/v1/memory/episodes`, `/v1/memory/facts`, `/v1/memory/consolidate`, `/v1/memory/graph`, `/v1/folio`.
+  - MCP stdio JSON-RPC interface: `search`, `read_page`, `backlinks`, `recent_changes`, `append_log`, `memory_add_episode`, `memory_add_fact`, `memory_consolidate`, `memory_layers`.
+  - Embedded zero-CDN web UI: `/viewer` and `/folio`.
+- **External Integration Boundaries**:
+  - Upstream OpenAI-compatible `/v1/embeddings` and `/v1/rerank` endpoints (Diffuser, Ollama, llama.cpp, vLLM, or explicitly allowlisted hosts).
+- **Persistence Boundaries**:
+  - Local SQLite database (WAL mode) for episodes, bi-temporal facts, FTS5 indexes, vectors, entity graph tables, and append-only `folio_audit` records.
+  - Local Markdown vault directory and optional read-only code roots.
 
 ## 3. Findings and Mitigations
 
 ### SEC-01: DOM-Based XSS in Embedded Loopback UI (High) - FIXED
-- Description: The embedded `/viewer` and `/folio` web interfaces dynamically rendered search excerpts, citations, episode titles, why_empty diagnostic codes, and folio audit logs into `.innerHTML` template literals without HTML entity escaping. An attacker could craft an indexed markdown document containing malicious payload tags (`<img src=x onerror=...>`) that execute in the operator browser upon search or folio inspection.
-- Remediation: Implemented client-side context-aware HTML entity escaping (`esc(s)`) across all dynamic fields in `/viewer` and `/folio`. Configured strict HTTP defense-in-depth headers on all UI routes:
-  - `Content-Security-Policy: default-src self unsafe-inline; object-src none; base-uri none; frame-ancestors none;`
+- **Description**: The embedded `/viewer` and `/folio` web interfaces previously interpolated search excerpts, citations, episode titles, `why_empty` diagnostic codes, and folio audit logs into `.innerHTML` template literals without HTML entity escaping. A crafted indexed Markdown document containing payload tags (`<img src=x onerror=...>`) could execute in the operator browser during search or audit inspection.
+- **Remediation**: Added context-aware HTML entity escaping (`esc(s)`) across all dynamic fields in `/viewer` and `/folio`. Applied strict HTTP defense-in-depth response headers on UI routes:
+  - `Content-Security-Policy: default-src 'self' 'unsafe-inline'; object-src 'none'; base-uri 'none'; frame-ancestors 'none';`
   - `X-Content-Type-Options: nosniff`
   - `X-Frame-Options: DENY`
-- Validation: Added end-to-end integration tests in `crates/thaladex-memory/tests/thaladex_features.rs` verifying header enforcement and entity escaping.
+- **Validation**: End-to-end integration tests in `crates/thaladex-memory/tests/thaladex_features.rs` verify header enforcement and HTML entity escaping.
 
 ### SEC-02: Rerank Endpoint Path Mismatch and Cloud Metadata SSRF (Medium) - FIXED
-- Description: Rerank endpoint validation previously called `validate_endpoint` which strictly required `/v1/embeddings`, rejecting valid `/v1/rerank` endpoints. Additionally, link-local addresses (`169.254.0.0/16`) and cloud metadata hostnames (`metadata.google.internal`) were not explicitly blocked in default validation rules.
-- Remediation: Implemented dedicated `validate_rerank_endpoint` expecting `/v1/rerank`. Added explicit rejection of cloud metadata hosts and link-local ranges across all service endpoint validators. Non-loopback HTTP endpoints remain restricted behind explicit `allow_insecure_http_hosts` configurations.
-- Validation: Unit and integration tests verify that loopback rerankers (`http://127.0.0.1:5820/v1/rerank`) succeed while cloud metadata endpoints (`http://169.254.169.254/...`, `http://metadata.google.internal/...`) fail closed.
+- **Description**: Rerank endpoint validation previously reused `validate_endpoint`, which required `/v1/embeddings` and rejected valid `/v1/rerank` endpoints. In addition, link-local ranges (`169.254.0.0/16`) and cloud metadata hostnames (`metadata.google.internal`, `instance-data`) were not explicitly rejected by default.
+- **Remediation**: Added `validate_rerank_endpoint` requiring `/v1/rerank` and added explicit blocking of link-local and cloud metadata hosts across all service endpoint validators. Non-loopback hosts require explicit allowlisting (`allowed_embedding_hosts`), and non-loopback plain HTTP requires explicit opt-in (`allow_insecure_http_hosts`). Redirects are disabled (`reqwest::redirect::Policy::none()`).
+- **Validation**: Unit and integration tests verify loopback `/v1/rerank` endpoints pass validation while untrusted and cloud metadata endpoints (`169.254.169.254`, `metadata.google.internal`) fail closed and cause Stage-2 reranking to fail open safely.
 
 ### SEC-03: Pre-Write Secret Redaction Delimiter Gap (Medium) - FIXED
-- Description: The pre-write secret redaction engine split tokens on whitespace and standard punctuation, but omitted URL parameter delimiters (`?`, `&`), file path separators (`/`, `\\`), and several common token prefixes (such as HuggingFace `hf_` and PyPI `pypi-`). A secret contained inside a URL query string (e.g. `?api_key=sk-...`) could bypass prefix stripping.
-- Remediation: Expanded token boundary splitting to parse query parameters, file paths, pipes, and backticks. Added pattern matchers for HuggingFace and PyPI tokens.
-- Validation: Regression tests verify rejection of secrets in query strings and path arguments.
+- **Description**: Pre-write secret scanning initially split tokens on whitespace and basic punctuation, missing URL query delimiters (`?`, `&`), path separators (`/`, `\`), pipes, backticks, and token prefixes such as Hugging Face (`hf_`) and PyPI (`pypi-`). Secrets embedded inside query strings could bypass prefix matching.
+- **Remediation**: Expanded token boundary splitting to include query parameters, path separators, pipes, and backticks, and added matchers for Hugging Face and PyPI tokens.
+- **Validation**: Regression tests verify rejection (`422 REDACTION_BLOCKED`) for secrets inside query strings and path arguments.
 
 ### SEC-04: Path Traversal Defense Verification (Low / Info) - VERIFIED CLEAN
-- Description: Evaluated file access in `index::member`, `open_page`, and MCP tools (`read_page`, `append_log`).
-- Result: `valid_relative` enforces path normalization and disallows parent directory segments (`..`), absolute roots, symlinks, and hardlinks. Directory-relative open semantics prevent concurrent path substitution attacks.
+- **Description**: Evaluated file access in `index::member`, `index::open_page`, and MCP tools (`read_page`, `append_log`).
+- **Result**: Path validation rejects parent traversal (`..`), absolute paths, symlinks, and hardlinks, and uses directory-relative open semantics (`rustix::fs`) to prevent TOCTOU path substitution.
 
 ### SEC-05: SQL Injection Resistance Verification (Low / Info) - VERIFIED CLEAN
-- Description: Evaluated SQLite database interactions in `src/memory.rs` and `src/store.rs`.
-- Result: All user inputs in `episodes`, `facts`, and `folio_audit` queries utilize parameterized bindings (`?1`, `?2`, etc.). Dynamic string interpolation in query builders is strictly limited to compile-time schema constants.
+- **Description**: Evaluated SQLite interactions in `src/memory.rs` and `src/store.rs`.
+- **Result**: User-supplied inputs in episodes, facts, entity tables, FTS5 lookups, and `folio_audit` queries use parameterized bindings (`?1`, `?2`, ...). FTS5 search terms are tokenized and safely quoted prior to execution.
 
-### SEC-06: Resource Exhaustion and Denial-of-Service Guards - VERIFIED CLEAN
-- Description: Evaluated HTTP payload limits, request timeout policies, and concurrent connection controls.
-- Result: Inbound request bodies are hard-bounded at 2 MB via `to_bytes(..., BODY_LIMIT)`. Work admission is guarded by an atomic concurrency semaphore and timeout wrapper.
+### SEC-06: Resource Exhaustion and Denial-of-Service Guards (Low / Info) - VERIFIED CLEAN
+- **Description**: Evaluated HTTP body caps, connection admission, concurrency limits, and request timeouts in `src/http.rs` and `src/config.rs`.
+- **Result**: Inbound HTTP request bodies are capped at `1 MiB` (`BODY_LIMIT = 1_048_576`), vault page reads default to `2 MiB` (`max_page_bytes`), TCP connections are bounded prior to HTTP parsing by a semaphore (`max_http_connections = 128`), active requests are bounded by `max_concurrent_http_requests = 16` with per-request deadlines (`http_request_timeout_secs = 30`), and upstream embedding/rerank responses enforce strict byte caps (`8 MB` / `4 MB`).
 
-## 4. Verification Receipts
+## 4. Baseline Verification Receipts
 
-- Audited commit SHA: `572f69e4f47047c084eac1645a5cfb057ebc9374`
-- Open findings: `0`
-- `cargo test --workspace --locked`: 79 passed, 0 failed, 1 ignored (opt-in live embeddings test).
-- `cargo clippy --workspace --all-targets -- -D warnings`: PASS (0 warnings, `#![forbid(unsafe_code)]`).
-- `crew-scan.py`: 0 raw hits, 0 unruled hits, 0 namegrep hits.
-- Style check: 0 em dashes and 0 en dashes across documentation and source code.
+- Baseline audited commit SHA: `572f69e4f47047c084eac1645a5cfb057ebc9374`
+- Open findings at baseline: `0`
+- Baseline `cargo test --workspace --locked`: 79 passed, 0 failed, 1 ignored (opt-in live embeddings test)
+- Baseline `cargo clippy --workspace --all-targets -- -D warnings`: PASS (0 warnings, `#![forbid(unsafe_code)]`)
+- Hygiene scan (`crew-scan.py`): `0 / 0 / 0` (0 raw hits, 0 unruled hits, 0 namegrep hits)
+- Note: Post-merge test totals and benchmark receipts are tracked separately in [BENCHMARKS.md](BENCHMARKS.md).
