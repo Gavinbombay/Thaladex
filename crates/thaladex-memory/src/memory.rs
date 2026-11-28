@@ -28,7 +28,7 @@ pub const MAX_CONTENT_CHARS: usize = 32_768;
 pub const MAX_LABEL_CHARS: usize = 128;
 pub const MAX_TIMESTAMP_CHARS: usize = 64;
 const MAX_FTS_TERM_CHARS: usize = 128;
-const MEMORY_SCHEMA_VERSION: i64 = 4;
+const MEMORY_SCHEMA_VERSION: i64 = 5;
 const EMBED_BATCH_LIMIT: i64 = 500;
 const CONSOLIDATE_ROW_LIMIT: i64 = 5_000;
 const RRF_K: f64 = 60.0;
@@ -1016,6 +1016,23 @@ impl MemoryStore {
                      CREATE INDEX IF NOT EXISTS idx_facts_episode ON facts(episode_id);
                      CREATE INDEX IF NOT EXISTS idx_facts_supersedes ON facts(supersedes_fact_id);
                      CREATE INDEX IF NOT EXISTS idx_memory_vectors_type_dim ON memory_vectors(record_type, dim);
+                     CREATE TABLE IF NOT EXISTS memory_meta (
+                         key TEXT PRIMARY KEY,
+                         val INTEGER NOT NULL DEFAULT 0
+                     );
+                     INSERT OR IGNORE INTO memory_meta(key, val) VALUES ('vec_gen', 0);
+                     CREATE TRIGGER IF NOT EXISTS trg_mv_ins AFTER INSERT ON memory_vectors
+                     BEGIN
+                         UPDATE memory_meta SET val = val + 1 WHERE key = 'vec_gen';
+                     END;
+                     CREATE TRIGGER IF NOT EXISTS trg_mv_upd AFTER UPDATE ON memory_vectors
+                     BEGIN
+                         UPDATE memory_meta SET val = val + 1 WHERE key = 'vec_gen';
+                     END;
+                     CREATE TRIGGER IF NOT EXISTS trg_mv_del AFTER DELETE ON memory_vectors
+                     BEGIN
+                         UPDATE memory_meta SET val = val + 1 WHERE key = 'vec_gen';
+                     END;
                      CREATE INDEX IF NOT EXISTS idx_fact_entities_entity ON fact_entities(entity_id);
                      CREATE INDEX IF NOT EXISTS idx_fact_triples_subj_pred ON fact_triples(subject_entity_id, predicate);
                      CREATE INDEX IF NOT EXISTS idx_entity_vectors_model_dim ON entity_vectors(model, dim);
@@ -1212,15 +1229,25 @@ impl MemoryStore {
     }
 
     fn vector_fingerprint(&self, dim: i64) -> Result<(i64, i64, i64)> {
-        let (cnt, max_id): (i64, i64) = self.conn.query_row(
-            "SELECT COUNT(*), COALESCE(MAX(record_id), 0) FROM memory_vectors WHERE dim = ?1",
-            params![dim],
-            |r| Ok((r.get(0)?, r.get(1)?)),
-        )?;
-        let data_ver: i64 = self
+        let vec_gen: i64 = self
             .conn
-            .query_row("PRAGMA data_version", [], |r| r.get(0))?;
-        Ok((cnt, max_id, data_ver))
+            .query_row(
+                "SELECT val FROM memory_meta WHERE key = 'vec_gen'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap_or(0);
+        // Fast O(1) check: if vec_gen is unchanged since last load, we avoid scanning
+        // memory_vectors on every search (folio_audit and touch_facts never bump vec_gen).
+        let has_dim: i64 = self
+            .conn
+            .query_row(
+                "SELECT COALESCE(MAX(record_id), 0) FROM memory_vectors WHERE dim = ?1 LIMIT 1",
+                params![dim],
+                |r| r.get(0),
+            )
+            .unwrap_or(0);
+        Ok((vec_gen, has_dim, dim))
     }
 
     fn model_dimension(&self, model: &str) -> Option<usize> {
@@ -2926,14 +2953,24 @@ impl MemoryStore {
             let has_filters = layer.is_some() || corpus.is_some() || as_of.is_some();
             let mut used_ann = false;
 
-            if fp.0 >= ANN_MIN_VECTORS
+            // Use ANN whenever at least ANN_MIN_VECTORS exist (checked via O(1) vec_gen / max_id).
+            let likely_large = fp.0 >= ANN_MIN_VECTORS || fp.1 >= ANN_MIN_VECTORS;
+            if likely_large
                 && let Ok(ann_arc) = crate::ann::AnnRegistry::get_or_load(
                     &self.db_path,
                     qvec.len(),
                     "",
                     fp,
                     |ann| {
-                        ann.reserve(fp.0.max(0) as usize);
+                        let cnt: i64 = self
+                            .conn
+                            .query_row(
+                                "SELECT COUNT(*) FROM memory_vectors WHERE dim = ?1",
+                                params![dim],
+                                |r| r.get(0),
+                            )
+                            .unwrap_or(0);
+                        ann.reserve(cnt.max(0) as usize);
                         let mut load_stmt = self.conn.prepare(
                             "SELECT record_type, record_id, vector FROM memory_vectors WHERE dim = ?1",
                         )?;
@@ -2957,11 +2994,11 @@ impl MemoryStore {
                     } else {
                         (pool_cap * 2).clamp(256, 1024)
                     };
-                    let ann_cands = {
+                    let (ann_len, ann_cands) = {
                         let guard = ann_arc
                             .read()
                             .unwrap_or_else(std::sync::PoisonError::into_inner);
-                        guard.search_candidates(qvec, pool_cap, oversample)
+                        (guard.len(), guard.search_candidates(qvec, pool_cap, oversample))
                     };
 
                     // Exact f32 SQLite rescoring for ANN candidates (with metadata/temporal filters).
@@ -3044,7 +3081,7 @@ impl MemoryStore {
                     }
                     // If selective metadata filters eliminated almost all ANN candidates,
                     // fall back to exact filtered SQLite streaming scan so zero valid hits are missed.
-                    if !has_filters || matched_filtered >= capped_limit.min(10) {
+                    if ann_len > 0 && (!has_filters || matched_filtered >= capped_limit.min(10)) {
                         used_ann = true;
                     }
             }
