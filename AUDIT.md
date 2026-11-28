@@ -78,6 +78,21 @@ Following the multi-hop PPR, wired Stage-2 reranker, unified FTS5+vector memory 
 - **SEC-12: Cross-Layer / Cross-Corpus Supersession Scoping (Low) - FIXED**
   - Scoped `supersedes_fact_id` updates strictly to matching `(layer, corpus)` (`WHERE id = ?2 AND layer = ?3 AND corpus = ?4` requiring `updated == 1`) and filtered memory PPR supersession edge traversal by `(layer, corpus, as_of)`.
 
+### Independent Codex Luna (`gpt-6-luna`, High Reasoning) Audit Pass (2026-11-28)
+
+An independent read-only security audit was executed on commit `6ea87d8` (`a42caed..6ea87d8`) via Codex Luna (`gpt-6-luna`, `reasoning effort: high`) covering the upgraded Rust engine (`memory.rs`, `ppr.rs`, `search.rs`, `rerank.rs`, `config.rs`, `embedding.rs`, `redaction.rs`, `http.rs`, `mcp.rs`, `ui.rs`) and `benchmarks/run_benchmarks.py`.
+
+- **Rust Engine Result**: `0` confirmed Critical, High, or Medium security vulnerabilities. Verified controls clean across parameterized FTS5 queries, bounded PPR/BFS traversal, rerank status/size/index/finite checks, HTTP body/concurrency/timeout limits, and UI XSS escaping.
+- **THX-1: Benchmark Fixture Path Traversal in `benchmarks/run_benchmarks.py` (Medium) - FIXED**
+  - **Description**: `ThaladexServer.start()` joined `page["path"]` from user-supplied `--datasets-dir` JSON fixtures to the temporary vault directory without blocking absolute paths or `..` traversal segments.
+  - **Remediation**: Rejected non-string, empty, NUL-containing, absolute, and `..`-containing fixture paths and enforced `Path.resolve().is_relative_to(vault_base)` before creating directories or writing files.
+- **Residual Defense-in-Depth Hardening Applied**:
+  - **Canonical UTC Timestamp Normalization (`memory.rs`)**: Normalized all RFC 3339 timestamps (`valid_from`, `valid_until`, `as_of`, and `Utc::now()`) to fixed-width UTC (`YYYY-MM-DDTHH:MM:SS.nnnnnnnnnZ`) so SQLite string comparisons remain exact across mixed timezone offsets.
+  - **Expanded Secret Redaction Coverage (`redaction.rs`)**: Added base64 `+` and `/` characters to the Bearer token alphabet and expanded generic secret assignment scanning across multiline `key:\n  <secret>` payloads.
+- **Documented Deployment Boundaries (Non-Blocking)**:
+  - Single-operator loopback HTTP model has no application-level authentication on shared hosts; deploy on dedicated/loopback operator environments or front with an authenticating reverse proxy.
+  - Host allowlists for non-loopback embedding/rerank URLs validate hostname strings rather than pinning resolved DNS IPs at connect time.
+
 ## 4. Baseline Verification Receipts
 
 - Baseline audited commit SHA: `572f69e4f47047c084eac1645a5cfb057ebc9374`
@@ -86,7 +101,7 @@ Following the multi-hop PPR, wired Stage-2 reranker, unified FTS5+vector memory 
 - Baseline `cargo clippy --workspace --all-targets -- -D warnings`: PASS (0 warnings, `#![forbid(unsafe_code)]`)
 - Hygiene scan (`crew-scan.py`): `0 / 0 / 0` (0 raw hits, 0 unruled hits, 0 namegrep hits)
 - Post-merge verification (`2026-11-28`):
-  - `cargo test --workspace --locked`: 102 passed, 0 failed, 1 ignored (`36` unit + `60` integration + `6` feature tests).
+  - `cargo test --workspace --locked`: 103 passed, 0 failed, 1 ignored (`37` unit + `60` integration + `6` feature tests).
   - `cargo clippy --workspace --all-targets -- -D warnings`: PASS (0 warnings, `#![forbid(unsafe_code)]`).
   - Open findings after post-merge re-verification: `0` (`SEC-01` through `SEC-12` fixed or verified clean).
   - Reproducible retrieval quality and scale benchmark receipts are published in [BENCHMARKS.md](BENCHMARKS.md).

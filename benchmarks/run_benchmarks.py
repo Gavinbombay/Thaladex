@@ -352,8 +352,17 @@ class ThaladexServer:
     def start(self) -> "ThaladexServer":
         self.vault_root.mkdir(parents=True, exist_ok=True)
         self.state_root.mkdir(parents=True, exist_ok=True)
+        vault_base = self.vault_root.resolve()
         for page in self.vault_pages:
-            p = self.vault_root / page["path"]
+            raw_rel = page["path"]
+            if not isinstance(raw_rel, str) or not raw_rel or "\x00" in raw_rel:
+                raise ValueError(f"invalid fixture page path: {raw_rel!r}")
+            rel = Path(raw_rel)
+            if rel.is_absolute() or ".." in rel.parts:
+                raise ValueError(f"unsafe fixture page path outside vault: {raw_rel!r}")
+            p = (vault_base / rel).resolve()
+            if not p.is_relative_to(vault_base) or p == vault_base:
+                raise ValueError(f"fixture page escapes vault root: {raw_rel!r}")
             p.parent.mkdir(parents=True, exist_ok=True)
             p.write_text(page["content"], encoding="utf-8")
 

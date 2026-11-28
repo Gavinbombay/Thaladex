@@ -188,14 +188,18 @@ pub fn validate_label(val: &str, field: &str) -> Result<()> {
     Ok(())
 }
 
+pub fn canonical_utc_rfc3339(dt: DateTime<Utc>) -> String {
+    dt.to_rfc3339_opts(chrono::SecondsFormat::Nanos, true)
+}
+
 pub fn validate_timestamp(val: &str, field: &str) -> Result<String> {
     ensure!(
         !val.is_empty() && val.len() <= MAX_TIMESTAMP_CHARS,
         "{field} must be 1..={MAX_TIMESTAMP_CHARS} bytes"
     );
-    DateTime::parse_from_rfc3339(val)
+    let parsed = DateTime::parse_from_rfc3339(val)
         .with_context(|| format!("{field} must be a valid RFC 3339 timestamp"))?;
-    Ok(val.to_string())
+    Ok(canonical_utc_rfc3339(parsed.with_timezone(&Utc)))
 }
 
 /// Sanitize a free-text query into a safe SQLite FTS5 MATCH expression by
@@ -736,7 +740,7 @@ impl MemoryStore {
                      CREATE INDEX IF NOT EXISTS idx_fact_entities_entity ON fact_entities(entity_id);
                      CREATE INDEX IF NOT EXISTS idx_fact_triples_subj_pred ON fact_triples(subject_entity_id, predicate);",
                 )?;
-                let now = Utc::now().to_rfc3339();
+                let now = canonical_utc_rfc3339(Utc::now());
                 for layer in DEFAULT_LAYERS {
                     tx.execute(
                         "INSERT OR IGNORE INTO layers(name, created_at) VALUES (?1, ?2)",
@@ -806,7 +810,7 @@ impl MemoryStore {
         entity_id: &str,
         summary: &str,
     ) -> Result<()> {
-        let now = Utc::now().to_rfc3339();
+        let now = canonical_utc_rfc3339(Utc::now());
         let safe_action: String = action.chars().take(64).collect();
         let safe_layer: String = layer.chars().take(MAX_LABEL_CHARS).collect();
         let safe_corpus: String = corpus.chars().take(MAX_LABEL_CHARS).collect();
@@ -1017,7 +1021,7 @@ impl MemoryStore {
             return Err(blocked.into());
         }
 
-        let now = Utc::now().to_rfc3339();
+        let now = canonical_utc_rfc3339(Utc::now());
         let title = req.title.trim();
         let content = req.content.trim();
         let source = if req.source.trim().is_empty() {
@@ -1186,7 +1190,7 @@ impl MemoryStore {
             )?;
             (eid, existing_canon)
         } else {
-            let now = Utc::now().to_rfc3339();
+            let now = canonical_utc_rfc3339(Utc::now());
             let display = strip_punctuation(raw_name).trim();
             let display_name = if display.is_empty() { &canon } else { display };
             conn.execute(
@@ -1410,7 +1414,7 @@ impl MemoryStore {
             return Err(blocked.into());
         }
 
-        let now = Utc::now().to_rfc3339();
+        let now = canonical_utc_rfc3339(Utc::now());
         let valid_from = match req.valid_from.as_deref() {
             Some(ts) => validate_timestamp(ts, "valid_from")?,
             None => now.clone(),
@@ -1877,7 +1881,7 @@ impl MemoryStore {
     }
 
     pub fn touch_facts(&self, ids: &[i64]) -> Result<()> {
-        let now = Utc::now().to_rfc3339();
+        let now = canonical_utc_rfc3339(Utc::now());
         for &id in ids {
             self.conn.execute(
                 "UPDATE facts SET access_count = access_count + 1, last_accessed_at = ?1 WHERE id = ?2",
@@ -3204,7 +3208,7 @@ mod tests {
             .unwrap();
         assert_eq!(h1.len(), 1);
         assert_eq!(h1[0].id, t1.id);
-        assert_eq!(h1[0].valid_until.as_deref(), Some("2026-04-01T00:00:00Z"));
+        assert_eq!(h1[0].valid_until.as_deref(), Some("2026-04-01T00:00:00.000000000Z"));
 
         let h2 = store
             .list_facts(
@@ -3218,7 +3222,7 @@ mod tests {
         assert_eq!(h2.len(), 1);
         assert_eq!(h2[0].id, t2.id);
         assert_eq!(h2[0].supersedes_fact_id, Some(t1.id));
-        assert_eq!(h2[0].valid_until.as_deref(), Some("2026-07-01T00:00:00Z"));
+        assert_eq!(h2[0].valid_until.as_deref(), Some("2026-07-01T00:00:00.000000000Z"));
 
         let h3 = store
             .list_facts(
@@ -3373,5 +3377,54 @@ mod tests {
             .query_row("SELECT COUNT(*) FROM fact_entities", [], |r| r.get(0))
             .unwrap();
         assert_eq!(fe_count, 0);
+    }
+
+    #[test]
+    fn mixed_timezone_timestamps_normalize_to_utc_for_as_of_and_supersession() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = MemoryStore::open(tmp.path()).unwrap();
+        let ep_tz = store
+            .add_episode(&NewEpisode {
+                layer: "semantic".into(),
+                corpus: "tz-test".into(),
+                title: "Timezone ordering".into(),
+                content: "Check offset normalization.".into(),
+                source: "test".into(),
+            })
+            .unwrap();
+        let f_tz1 = store
+            .add_fact(&NewFact {
+                episode_id: ep_tz.id,
+                statement: "Cluster mode is active-passive.".into(),
+                subject: Some("Cluster".into()),
+                predicate: Some("mode".into()),
+                object: Some("active-passive".into()),
+                valid_from: Some("2026-06-01T02:00:00+05:00".into()),
+                ..Default::default()
+            })
+            .unwrap();
+        let f_tz2 = store
+            .add_fact(&NewFact {
+                episode_id: ep_tz.id,
+                statement: "Cluster mode is active-active.".into(),
+                subject: Some("Cluster".into()),
+                predicate: Some("mode".into()),
+                object: Some("active-active".into()),
+                valid_from: Some("2026-05-31T22:00:00Z".into()),
+                auto_supersede: true,
+                ..Default::default()
+            })
+            .unwrap();
+        assert!(f_tz1.valid_from.ends_with('Z'));
+        let at_2130 = store
+            .list_facts(Some("semantic"), Some("tz-test"), None, Some("2026-05-31T21:30:00Z"), 10)
+            .unwrap();
+        assert_eq!(at_2130.len(), 1);
+        assert_eq!(at_2130[0].id, f_tz1.id);
+        let at_2230 = store
+            .list_facts(Some("semantic"), Some("tz-test"), None, Some("2026-05-31T22:30:00Z"), 10)
+            .unwrap();
+        assert_eq!(at_2230.len(), 1);
+        assert_eq!(at_2230[0].id, f_tz2.id);
     }
 }

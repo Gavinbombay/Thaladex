@@ -86,7 +86,7 @@ pub fn check_secrets(text: &str) -> Result<(), RedactionBlocked> {
         if tok.len() >= 24
             && tok
                 .chars()
-                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.' | '='))
+                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '_' | '-' | '.' | '=' | '+' | '/'))
         {
             return Err(RedactionBlocked {
                 rule: "bearer_token",
@@ -102,11 +102,11 @@ pub fn check_secrets(text: &str) -> Result<(), RedactionBlocked> {
         "private_token",
         "client_secret",
     ];
-    for line in text.lines() {
-        let l = line.to_ascii_lowercase();
+    {
+        let l = text.to_ascii_lowercase();
         for key in SECRET_KEY_NAMES {
             for (key_idx, _) in l.match_indices(key) {
-                let after_key = &line[key_idx + key.len()..];
+                let after_key = &text[key_idx + key.len()..];
                 let trimmed_after = after_key.trim_start_matches(|c: char| {
                     c.is_whitespace() || matches!(c, '"' | '\'' | '`')
                 });
@@ -131,7 +131,7 @@ pub fn check_secrets(text: &str) -> Result<(), RedactionBlocked> {
                 };
                 let rhs = rhs.trim_end_matches(['.', '!', '?']);
                 if rhs.len() >= 20
-                    && !rhs.contains(' ')
+                    && !rhs.chars().any(char::is_whitespace)
                     && !rhs.starts_with("${")
                     && !rhs.starts_with('<')
                 {
@@ -227,6 +227,18 @@ mod tests {
         assert_eq!(
             check_secrets(&commented).unwrap_err().rule,
             "generic_secret_assignment"
+        );
+
+        let multiline = format!("{field}:\n  {val}");
+        assert_eq!(
+            check_secrets(&multiline).unwrap_err().rule,
+            "generic_secret_assignment"
+        );
+
+        let b64_bearer = format!("Authorization: Bearer {}{}", "AbCdEf+1234/5678", "+9012/3456==");
+        assert_eq!(
+            check_secrets(&b64_bearer).unwrap_err().rule,
+            "bearer_token"
         );
     }
 }
