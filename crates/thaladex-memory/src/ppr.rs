@@ -1,5 +1,9 @@
 use std::collections::{HashMap, HashSet, VecDeque};
 
+pub const DEFAULT_MAX_HOPS: usize = 6;
+pub const DEFAULT_MAX_VISITED_NODES: usize = 4096;
+pub const MAX_PPR_EDGES: usize = 100_000;
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct GraphPathInfo {
     pub hop_distance: usize,
@@ -7,20 +11,55 @@ pub struct GraphPathInfo {
     pub graph_path: Vec<String>,
 }
 
+fn reconstruct_path(
+    target: &str,
+    parent: &HashMap<&str, (&str, usize)>,
+    seed_set: &HashSet<&str>,
+    max_hops: usize,
+) -> Option<Vec<String>> {
+    let mut rev = Vec::with_capacity(max_hops.saturating_add(1));
+    let mut curr = target;
+    rev.push(curr.to_string());
+    for _ in 0..max_hops {
+        let &(prev, _) = parent.get(curr)?;
+        rev.push(prev.to_string());
+        if seed_set.contains(prev) {
+            rev.reverse();
+            return Some(rev);
+        }
+        curr = prev;
+    }
+    None
+}
+
 /// Undirected BFS from ordered seed pages over `(source, target, priority)` edges.
-/// Returns shortest-path hop distance (>= 1), incoming edge index along the shortest path,
-/// and the ordered page path from seed to target for every reachable non-seed node.
-/// Lower `priority` values win ties at the same hop distance.
+/// Uses parent pointers and bounded depth (`DEFAULT_MAX_HOPS`) and visited cap
+/// (`DEFAULT_MAX_VISITED_NODES`) for O(V + E) time and memory.
 pub fn bfs_shortest_paths(
     edges: &[(&str, &str, u8)],
     ordered_seeds: &[&str],
 ) -> HashMap<String, GraphPathInfo> {
-    if ordered_seeds.is_empty() || edges.is_empty() {
+    bfs_shortest_paths_bounded(
+        edges,
+        ordered_seeds,
+        DEFAULT_MAX_HOPS,
+        DEFAULT_MAX_VISITED_NODES,
+    )
+}
+
+/// Bounded undirected BFS with explicit `max_hops` and `max_visited` limits.
+pub fn bfs_shortest_paths_bounded(
+    edges: &[(&str, &str, u8)],
+    ordered_seeds: &[&str],
+    max_hops: usize,
+    max_visited: usize,
+) -> HashMap<String, GraphPathInfo> {
+    if ordered_seeds.is_empty() || edges.is_empty() || max_hops == 0 || max_visited == 0 {
         return HashMap::new();
     }
 
     let mut adj: HashMap<&str, Vec<(&str, usize, u8)>> = HashMap::new();
-    for (idx, &(u, v, prio)) in edges.iter().enumerate() {
+    for (idx, &(u, v, prio)) in edges.iter().take(MAX_PPR_EDGES).enumerate() {
         if u == v {
             continue;
         }
@@ -28,25 +67,28 @@ pub fn bfs_shortest_paths(
         adj.entry(v).or_default().push((u, idx, prio));
     }
     for nbrs in adj.values_mut() {
+        // Deduplicate parallel edges to the same neighbor keeping lowest (priority, edge_idx).
+        nbrs.sort_by(|a, b| a.0.cmp(b.0).then(a.2.cmp(&b.2)).then(a.1.cmp(&b.1)));
+        nbrs.dedup_by(|a, b| a.0 == b.0);
+        // Sort deterministically by (priority, neighbor, edge_idx) for BFS traversal.
         nbrs.sort_by(|a, b| a.2.cmp(&b.2).then(a.0.cmp(b.0)).then(a.1.cmp(&b.1)));
     }
 
     let mut seed_set: HashSet<&str> = HashSet::new();
     let mut queue: VecDeque<(&str, usize)> = VecDeque::new();
-    let mut paths: HashMap<&str, Vec<String>> = HashMap::new();
     for &seed in ordered_seeds {
         if seed_set.insert(seed) {
-            paths.insert(seed, vec![seed.to_string()]);
             queue.push_back((seed, 0));
         }
     }
 
-    let mut best: HashMap<&str, (usize, u8, usize)> = HashMap::new();
+    let mut best: HashMap<&str, (usize, u8)> = HashMap::new();
+    let mut parent: HashMap<&str, (&str, usize)> = HashMap::new();
 
     while let Some((curr, dist)) = queue.pop_front() {
-        let Some(curr_path) = paths.get(curr).cloned() else {
+        if dist >= max_hops {
             continue;
-        };
+        }
         let Some(nbrs) = adj.get(curr) else {
             continue;
         };
@@ -57,19 +99,20 @@ pub fn bfs_shortest_paths(
             }
             match best.get(nbr).copied() {
                 None => {
-                    let mut next_path = curr_path.clone();
-                    next_path.push(nbr.to_string());
-                    best.insert(nbr, (next_dist, prio, edge_idx));
-                    paths.insert(nbr, next_path);
-                    queue.push_back((nbr, next_dist));
+                    if best.len() >= max_visited {
+                        continue;
+                    }
+                    best.insert(nbr, (next_dist, prio));
+                    parent.insert(nbr, (curr, edge_idx));
+                    if next_dist < max_hops {
+                        queue.push_back((nbr, next_dist));
+                    }
                 }
-                Some((existing_dist, existing_prio, _))
+                Some((existing_dist, existing_prio))
                     if next_dist == existing_dist && prio < existing_prio =>
                 {
-                    let mut next_path = curr_path.clone();
-                    next_path.push(nbr.to_string());
-                    best.insert(nbr, (next_dist, prio, edge_idx));
-                    paths.insert(nbr, next_path);
+                    best.insert(nbr, (next_dist, prio));
+                    parent.insert(nbr, (curr, edge_idx));
                 }
                 _ => {}
             }
@@ -77,8 +120,9 @@ pub fn bfs_shortest_paths(
     }
 
     best.into_iter()
-        .filter_map(|(node, (hop_distance, _, incoming_edge_index))| {
-            let graph_path = paths.remove(node)?;
+        .filter_map(|(node, (hop_distance, _))| {
+            let &(_, incoming_edge_index) = parent.get(node)?;
+            let graph_path = reconstruct_path(node, &parent, &seed_set, max_hops)?;
             Some((
                 node.to_string(),
                 GraphPathInfo {
@@ -106,8 +150,20 @@ pub fn personalized_pagerank(
     let mut adj: HashMap<&str, Vec<&str>> = HashMap::new();
     let mut nodes: Vec<&str> = Vec::new();
     let mut seen = HashSet::new();
+    let mut edge_seen: HashSet<(&str, &str)> = HashSet::new();
 
-    for (u, v) in edges {
+    for (u, v) in edges.iter().take(MAX_PPR_EDGES) {
+        if u == v {
+            continue;
+        }
+        let pair = if u.as_str() <= v.as_str() {
+            (u.as_str(), v.as_str())
+        } else {
+            (v.as_str(), u.as_str())
+        };
+        if !edge_seen.insert(pair) {
+            continue;
+        }
         if seen.insert(u.as_str()) {
             nodes.push(u.as_str());
         }
@@ -117,33 +173,41 @@ pub fn personalized_pagerank(
         adj.entry(u.as_str()).or_default().push(v.as_str());
         adj.entry(v.as_str()).or_default().push(u.as_str());
     }
-    for s in seeds.keys() {
-        if seen.insert(s.as_str()) {
+    for (s, w) in seeds {
+        if w.is_finite() && *w > 0.0 && seen.insert(s.as_str()) {
             nodes.push(s.as_str());
         }
     }
 
-    let seed_sum: f64 = seeds.values().copied().filter(|v| *v > 0.0).sum();
-    if seed_sum <= 0.0 {
+    let seed_sum: f64 = seeds
+        .values()
+        .copied()
+        .filter(|v| v.is_finite() && *v > 0.0)
+        .sum();
+    if !seed_sum.is_finite() || seed_sum <= 0.0 {
         return HashMap::new();
     }
 
     let mut personalization: HashMap<&str, f64> = HashMap::new();
     for (k, v) in seeds {
-        if *v > 0.0 {
+        if v.is_finite() && *v > 0.0 {
             personalization.insert(k.as_str(), *v / seed_sum);
         }
     }
 
     let mut scores: HashMap<&str, f64> = personalization.clone();
-    let d = damping.clamp(0.1, 0.99);
+    let d = if damping.is_finite() {
+        damping.clamp(0.1, 0.99)
+    } else {
+        0.85
+    };
 
     for _ in 0..iterations.clamp(1, 50) {
         let mut next: HashMap<&str, f64> = HashMap::with_capacity(nodes.len());
         let mut dangling_mass = 0.0;
         for &u in &nodes {
             let s = scores.get(u).copied().unwrap_or(0.0);
-            if s <= 0.0 {
+            if !s.is_finite() || s <= 0.0 {
                 continue;
             }
             if let Some(nbrs) = adj.get(u)
@@ -165,6 +229,7 @@ pub fn personalized_pagerank(
 
     scores
         .into_iter()
+        .filter(|(_, v)| v.is_finite())
         .map(|(k, v)| (k.to_string(), v))
         .collect()
 }
@@ -224,5 +289,53 @@ mod tests {
         assert_eq!(d.hop_distance, 3);
         assert_eq!(d.incoming_edge_index, 2);
         assert_eq!(d.graph_path, vec!["s2.md", "b.md", "c.md", "d.md"]);
+    }
+
+    #[test]
+    fn bfs_enforces_max_hops_and_visited_node_caps() {
+        let names: Vec<String> = (0..12).map(|i| format!("n{i}.md")).collect();
+        let edges: Vec<(&str, &str, u8)> = names
+            .windows(2)
+            .map(|w| (w[0].as_str(), w[1].as_str(), 2))
+            .collect();
+        let paths = bfs_shortest_paths(&edges, &["n0.md"]);
+        assert_eq!(paths.len(), DEFAULT_MAX_HOPS);
+        assert!(paths.contains_key("n6.md"));
+        assert_eq!(paths["n6.md"].hop_distance, 6);
+        assert_eq!(paths["n6.md"].graph_path.len(), 7);
+        assert!(!paths.contains_key("n7.md"));
+
+        let capped = bfs_shortest_paths_bounded(&edges, &["n0.md"], 10, 3);
+        assert_eq!(capped.len(), 3);
+        assert!(capped.contains_key("n3.md"));
+        assert!(!capped.contains_key("n4.md"));
+    }
+
+    #[test]
+    fn ppr_handles_cycles_self_loops_duplicates_and_non_finite_inputs() {
+        let edges = vec![
+            ("a.md".into(), "a.md".into()),
+            ("a.md".into(), "b.md".into()),
+            ("a.md".into(), "b.md".into()),
+            ("b.md".into(), "a.md".into()),
+            ("b.md".into(), "c.md".into()),
+            ("c.md".into(), "a.md".into()),
+        ];
+        let mut seeds = HashMap::new();
+        seeds.insert("a.md".into(), 1.0);
+        seeds.insert("bad_nan.md".into(), f64::NAN);
+        seeds.insert("bad_inf.md".into(), f64::INFINITY);
+
+        let ranked_nan_damp = personalized_pagerank(&edges, &seeds, f64::NAN, 15);
+        assert!(ranked_nan_damp.values().all(|v| v.is_finite() && *v >= 0.0));
+        assert!(ranked_nan_damp.get("b.md").copied().unwrap_or(0.0) > 0.0);
+        assert!(ranked_nan_damp.get("c.md").copied().unwrap_or(0.0) > 0.0);
+        assert!(!ranked_nan_damp.contains_key("bad_nan.md"));
+        assert!(!ranked_nan_damp.contains_key("bad_inf.md"));
+
+        let mut all_bad = HashMap::new();
+        all_bad.insert("a.md".into(), f64::NAN);
+        all_bad.insert("b.md".into(), f64::INFINITY);
+        assert!(personalized_pagerank(&edges, &all_bad, f64::INFINITY, 15).is_empty());
     }
 }

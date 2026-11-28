@@ -286,99 +286,150 @@ fn search_with_vector(
             )
         };
 
-    let mut results: Vec<_> = primary
+    let lexical_chunks: HashSet<usize> = lexical.iter().map(|(i, _)| *i).collect();
+    let top_vault_score = primary
+        .iter()
+        .filter(|(i, _, _)| index.chunks[*i].kind == Kind::Vault)
+        .map(|(_, score, _)| *score)
+        .fold(0.0_f64, f64::max);
+
+    // In hybrid/vector mode, dense cosine similarity scores almost every page > 0.0.
+    // Concentrate PPR seeding on strong Stage-1 anchor hits (lexical matches or top
+    // high-score anchors) so weak dense tail distractors neither dilute PPR mass nor
+    // push multi-hop PPR neighbors past top-K.
+    let mut strong_primary: Vec<(usize, f64, Option<f64>)> = Vec::with_capacity(primary.len());
+    let mut weak_tail: Vec<(usize, f64, Option<f64>)> = Vec::new();
+    let mut ordered_seeds: Vec<&str> = Vec::new();
+    let mut seed_paths: HashSet<&str> = HashSet::new();
+    let mut seed_weights: HashMap<String, f64> = HashMap::new();
+    let mut saw_vault_anchor = false;
+
+    for &(i, score, rerank_score) in &primary {
+        let c = &index.chunks[i];
+        let is_strong = if query_vector.is_none() || c.kind != Kind::Vault || rerank_score.is_some()
+        {
+            true
+        } else {
+            !saw_vault_anchor
+                || lexical_chunks.contains(&i)
+                || (top_vault_score > 0.0 && score >= top_vault_score * 0.72)
+        };
+        if is_strong {
+            strong_primary.push((i, score, rerank_score));
+            if c.kind == Kind::Vault {
+                saw_vault_anchor = true;
+                let within_seed_cap = query_vector.is_none() || ordered_seeds.len() < 3;
+                if seed_paths.contains(c.path.as_str()) {
+                    *seed_weights.entry(c.path.clone()).or_insert(0.0) += score.max(0.001);
+                } else if within_seed_cap {
+                    seed_paths.insert(c.path.as_str());
+                    ordered_seeds.push(c.path.as_str());
+                    *seed_weights.entry(c.path.clone()).or_insert(0.0) += score.max(0.001);
+                }
+            }
+        } else {
+            weak_tail.push((i, score, rerank_score));
+        }
+    }
+
+    let mut results: Vec<_> = strong_primary
         .iter()
         .map(|(i, score, rerank_score)| result(index, *i, *score, None, *rerank_score))
         .collect();
-
-    if kind.matches(Kind::Vault) && effective_limit > 0 && !primary.is_empty() {
-        let mut ordered_seeds: Vec<&str> = Vec::new();
-        let mut seed_paths: HashSet<&str> = HashSet::new();
-        let mut seed_weights: HashMap<String, f64> = HashMap::new();
-        for (i, score, _) in &primary {
+    let mut emitted_vault_paths: HashSet<&str> = strong_primary
+        .iter()
+        .filter_map(|(i, _, _)| {
             let c = &index.chunks[*i];
-            if c.kind != Kind::Vault {
+            (c.kind == Kind::Vault).then_some(c.path.as_str())
+        })
+        .collect();
+
+    if kind.matches(Kind::Vault) && effective_limit > 0 && !ordered_seeds.is_empty() {
+        let eligible_edges: Vec<&crate::chunk::Edge> = index
+            .edges
+            .iter()
+            .filter(|e| {
+                e.source != e.target
+                    && matches_corpus(&e.source, opts.corpus.as_deref())
+                    && matches_corpus(&e.target, opts.corpus.as_deref())
+            })
+            .take(crate::ppr::MAX_PPR_EDGES)
+            .collect();
+        let graph_edges: Vec<(String, String)> = eligible_edges
+            .iter()
+            .map(|e| (e.source.clone(), e.target.clone()))
+            .collect();
+        let ppr_scores =
+            crate::ppr::personalized_pagerank(&graph_edges, &seed_weights, 0.85, 15);
+        let bfs_edges: Vec<(&str, &str, u8)> = eligible_edges
+            .iter()
+            .map(|e| (e.source.as_str(), e.target.as_str(), edge_priority(&e.kind)))
+            .collect();
+        let bfs_paths = crate::ppr::bfs_shortest_paths(&bfs_edges, &ordered_seeds);
+
+        let mut first_vault_chunk: HashMap<&str, usize> = HashMap::new();
+        for (i, c) in index.chunks.iter().enumerate() {
+            if c.kind == Kind::Vault && matches_corpus(&c.path, opts.corpus.as_deref()) {
+                first_vault_chunk.entry(c.path.as_str()).or_insert(i);
+            }
+        }
+
+        let mut candidates: Vec<(u8, f64, usize, String, usize, crate::ppr::GraphPathInfo)> =
+            Vec::new();
+        for (target_path, path_info) in bfs_paths {
+            if seed_paths.contains(target_path.as_str())
+                || emitted_vault_paths.contains(target_path.as_str())
+            {
                 continue;
             }
-            if seed_paths.insert(c.path.as_str()) {
-                ordered_seeds.push(c.path.as_str());
+            let Some(&chunk_idx) = first_vault_chunk.get(target_path.as_str()) else {
+                continue;
+            };
+            let ppr_score = ppr_scores.get(&target_path).copied().unwrap_or(0.0);
+            let edge = eligible_edges[path_info.incoming_edge_index];
+            let tier = if path_info.hop_distance == 1 {
+                edge_priority(&edge.kind)
+            } else {
+                2
+            };
+            if ppr_score <= 0.0 && tier >= 2 {
+                continue;
             }
-            *seed_weights.entry(c.path.clone()).or_insert(0.0) += score.max(0.001);
+            candidates.push((
+                tier,
+                ppr_score,
+                path_info.hop_distance,
+                target_path,
+                chunk_idx,
+                path_info,
+            ));
         }
-        if !ordered_seeds.is_empty() {
-            let eligible_edges: Vec<&crate::chunk::Edge> = index
-                .edges
-                .iter()
-                .filter(|e| {
-                    matches_corpus(&e.source, opts.corpus.as_deref())
-                        && matches_corpus(&e.target, opts.corpus.as_deref())
-                })
-                .collect();
-            let graph_edges: Vec<(String, String)> = eligible_edges
-                .iter()
-                .map(|e| (e.source.clone(), e.target.clone()))
-                .collect();
-            let ppr_scores =
-                crate::ppr::personalized_pagerank(&graph_edges, &seed_weights, 0.85, 15);
-            let bfs_edges: Vec<(&str, &str, u8)> = eligible_edges
-                .iter()
-                .map(|e| (e.source.as_str(), e.target.as_str(), edge_priority(&e.kind)))
-                .collect();
-            let bfs_paths = crate::ppr::bfs_shortest_paths(&bfs_edges, &ordered_seeds);
-
-            let mut first_vault_chunk: HashMap<&str, usize> = HashMap::new();
-            for (i, c) in index.chunks.iter().enumerate() {
-                if c.kind == Kind::Vault && matches_corpus(&c.path, opts.corpus.as_deref()) {
-                    first_vault_chunk.entry(c.path.as_str()).or_insert(i);
-                }
-            }
-
-            let mut candidates: Vec<(u8, f64, usize, String, usize, crate::ppr::GraphPathInfo)> =
-                Vec::new();
-            for (target_path, path_info) in bfs_paths {
-                if seed_paths.contains(target_path.as_str()) {
-                    continue;
-                }
-                let Some(&chunk_idx) = first_vault_chunk.get(target_path.as_str()) else {
-                    continue;
-                };
-                let ppr_score = ppr_scores.get(&target_path).copied().unwrap_or(0.0);
-                let edge = eligible_edges[path_info.incoming_edge_index];
-                let tier = if path_info.hop_distance == 1 {
-                    edge_priority(&edge.kind)
-                } else {
-                    2
-                };
-                if ppr_score <= 0.0 && tier >= 2 {
-                    continue;
-                }
-                candidates.push((
-                    tier,
-                    ppr_score,
-                    path_info.hop_distance,
-                    target_path,
-                    chunk_idx,
-                    path_info,
-                ));
-            }
-            candidates.sort_by(|a, b| {
-                a.0.cmp(&b.0)
-                    .then_with(|| b.1.total_cmp(&a.1))
-                    .then_with(|| a.2.cmp(&b.2))
-                    .then_with(|| a.3.cmp(&b.3))
-            });
-            for (_, ppr_score, _, _, chunk_idx, path_info) in
-                candidates.into_iter().take(effective_limit)
-            {
-                let edge = eligible_edges[path_info.incoming_edge_index];
-                let meta = ExpansionMeta {
-                    edge,
-                    hop_distance: path_info.hop_distance,
-                    graph_path: &path_info.graph_path,
-                };
-                results.push(result(index, chunk_idx, ppr_score, Some(meta), None));
-            }
+        candidates.sort_by(|a, b| {
+            a.0.cmp(&b.0)
+                .then_with(|| b.1.total_cmp(&a.1))
+                .then_with(|| a.2.cmp(&b.2))
+                .then_with(|| a.3.cmp(&b.3))
+        });
+        for (_, ppr_score, _, _, chunk_idx, path_info) in
+            candidates.into_iter().take(effective_limit)
+        {
+            let edge = eligible_edges[path_info.incoming_edge_index];
+            let meta = ExpansionMeta {
+                edge,
+                hop_distance: path_info.hop_distance,
+                graph_path: &path_info.graph_path,
+            };
+            emitted_vault_paths.insert(index.chunks[chunk_idx].path.as_str());
+            results.push(result(index, chunk_idx, ppr_score, Some(meta), None));
         }
+    }
+
+    for (i, score, rerank_score) in weak_tail {
+        let c = &index.chunks[i];
+        if c.kind == Kind::Vault && emitted_vault_paths.contains(c.path.as_str()) {
+            continue;
+        }
+        results.push(result(index, i, score, None, rerank_score));
     }
 
     let mode = match (query_vector.is_some(), fts_populated) {

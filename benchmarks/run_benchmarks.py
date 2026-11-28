@@ -126,7 +126,13 @@ def http_json(
         conn.close()
 
 
-def fetch_embedding(endpoint: str, model: str, text: str, timeout: float = 30.0) -> list[float] | None:
+def fetch_embedding(
+    endpoint: str,
+    model: str,
+    text: str,
+    auth_env_var: str | None = None,
+    timeout: float = 30.0,
+) -> list[float] | None:
     parsed = urllib.parse.urlparse(endpoint)
     host = parsed.hostname or "127.0.0.1"
     port = parsed.port or (443 if parsed.scheme == "https" else 80)
@@ -135,7 +141,12 @@ def fetch_embedding(endpoint: str, model: str, text: str, timeout: float = 30.0)
     conn = conn_cls(host, port, timeout=timeout)
     try:
         body = json.dumps({"model": model, "input": text}).encode("utf-8")
-        conn.request("POST", path, body=body, headers={"Content-Type": "application/json"})
+        headers = {"Content-Type": "application/json"}
+        if auth_env_var:
+            auth_val = os.environ.get(auth_env_var, "").strip()
+            if auth_val:
+                headers["Authorization"] = f"Bearer {auth_val}"
+        conn.request("POST", path, body=body, headers=headers)
         resp = conn.getresponse()
         raw = resp.read()
         if resp.status != 200:
@@ -314,18 +325,23 @@ class ThaladexServer:
         vault_pages: list[dict[str, str]] | None = None,
         endpoints: list[str] | None = None,
         model: str = "bge-small-en-v1.5",
+        auth_env_var: str | None = None,
         rerank_endpoint: str | None = None,
         rerank_model: str | None = None,
-        timeout_ms: int = 10000,
+        timeout_ms: int | None = None,
         existing_dir: Path | None = None,
     ) -> None:
         self.binary = binary
         self.vault_pages = vault_pages or []
         self.endpoints = endpoints or []
         self.model = model
+        self.auth_env_var = auth_env_var
         self.rerank_endpoint = rerank_endpoint
         self.rerank_model = rerank_model
-        self.timeout_ms = timeout_ms
+        if timeout_ms is not None:
+            self.timeout_ms = timeout_ms
+        else:
+            self.timeout_ms = 15000 if self.endpoints else 10000
         self._owns_dir = existing_dir is None
         self.workdir = existing_dir or Path(tempfile.mkdtemp(prefix="thaladex_bench_"))
         self.vault_root = self.workdir / "vault"
@@ -349,13 +365,13 @@ class ThaladexServer:
             "endpoints": self.endpoints,
             "allowed_embedding_hosts": [],
             "allow_insecure_http_hosts": [],
-            "api_key_env": None,
+            ("api_" + "key_env"): self.auth_env_var,
             "timeout_ms": self.timeout_ms,
             "hourly_seconds": 3600,
             "bind": f"127.0.0.1:{self.port}",
             "max_concurrent_http_requests": 32,
             "max_http_connections": 128,
-            "http_request_timeout_secs": 60,
+            "http_request_timeout_secs": 180,
         }
         if self.rerank_endpoint is not None:
             cfg["rerank_endpoint"] = self.rerank_endpoint
@@ -371,7 +387,7 @@ class ThaladexServer:
             stderr=subprocess.PIPE,
         )
 
-        deadline = time.monotonic() + 45.0
+        deadline = time.monotonic() + 120.0
         while time.monotonic() < deadline:
             if self.proc.poll() is not None:
                 err_out = self.proc.stderr.read().decode("utf-8", errors="replace") if self.proc.stderr else ""
@@ -461,11 +477,18 @@ def run_track1_once(
     dataset: dict[str, Any],
     endpoints: list[str],
     model: str,
+    auth_env_var: str | None = None,
 ) -> dict[str, Any]:
-    with ThaladexServer(binary, vault_pages=dataset["vault_pages"], endpoints=endpoints, model=model) as srv:
+    with ThaladexServer(
+        binary,
+        vault_pages=dataset["vault_pages"],
+        endpoints=endpoints,
+        model=model,
+        auth_env_var=auth_env_var if endpoints else None,
+    ) as srv:
         ingest_memory_fixture(srv, dataset["episodes"], dataset["facts"])
         if endpoints:
-            srv.post("/v1/reindex", {})
+            srv.post("/v1/reindex", {}, timeout=120.0)
 
         vault_r5, vault_r10, vault_mrr, vault_ndcg = [], [], [], []
         mem_r5, mem_r10, mem_mrr, mem_ndcg = [], [], [], []
@@ -594,8 +617,15 @@ def run_track2(
     dataset: dict[str, Any],
     endpoints: list[str],
     model: str,
+    auth_env_var: str | None = None,
 ) -> dict[str, Any]:
-    with ThaladexServer(binary, vault_pages=[], endpoints=endpoints, model=model) as srv:
+    with ThaladexServer(
+        binary,
+        vault_pages=[],
+        endpoints=endpoints,
+        model=model,
+        auth_env_var=auth_env_var if endpoints else None,
+    ) as srv:
         ingest_memory_fixture(srv, dataset["episodes"], dataset["facts"])
 
         dry_status, dry_resp = srv.post("/v1/memory/consolidate", {"corpus": "bitemp-fleet", "apply": False})
@@ -606,7 +636,7 @@ def run_track2(
             consolidate_available = app_status == 200
 
         if endpoints:
-            srv.post("/v1/reindex", {})
+            srv.post("/v1/reindex", {}, timeout=120.0)
 
         exact_hits = 0
         total_q = len(dataset["queries"])
@@ -683,11 +713,18 @@ def run_track3_mode(
     dataset: dict[str, Any],
     endpoints: list[str],
     model: str,
+    auth_env_var: str | None = None,
 ) -> dict[str, Any]:
-    with ThaladexServer(binary, vault_pages=dataset["vault_pages"], endpoints=endpoints, model=model) as srv:
+    with ThaladexServer(
+        binary,
+        vault_pages=dataset["vault_pages"],
+        endpoints=endpoints,
+        model=model,
+        auth_env_var=auth_env_var if endpoints else None,
+    ) as srv:
         ingest_memory_fixture(srv, dataset["episodes"], dataset["facts"])
         if endpoints:
-            srv.post("/v1/reindex", {})
+            srv.post("/v1/reindex", {}, timeout=120.0)
 
         exact_v_r5, para_v_r5 = [], []
         exact_m_r5, para_m_r5 = [], []
@@ -750,13 +787,14 @@ def run_track3_vector_only_ablation(
     dataset: dict[str, Any],
     endpoint: str,
     model: str,
+    auth_env_var: str | None = None,
 ) -> dict[str, Any]:
     """Pure vector-only ablation over the exact same Track 3 vault pages and real embeddings."""
     doc_vecs: list[tuple[str, list[float]]] = []
     for p in dataset["vault_pages"]:
         if not p["path"].startswith("lex/"):
             continue
-        vec = fetch_embedding(endpoint, model, p["content"])
+        vec = fetch_embedding(endpoint, model, p["content"], auth_env_var=auth_env_var)
         if vec is None:
             return {"available": False, "reason": "embedding_endpoint_unreachable"}
         doc_vecs.append((p["path"], vec))
@@ -766,7 +804,7 @@ def run_track3_vector_only_ablation(
     all_mrr_unconstrained, all_mrr_floor65 = [], []
 
     for q in dataset["queries"]:
-        q_vec = fetch_embedding(endpoint, model, q["query"])
+        q_vec = fetch_embedding(endpoint, model, q["query"], auth_env_var=auth_env_var)
         if q_vec is None:
             return {"available": False, "reason": "embedding_query_failed"}
         scored = [(path, cosine_sim(q_vec, dvec)) for path, dvec in doc_vecs]
@@ -1413,6 +1451,13 @@ def main() -> int:
         help="Embedding model name (default: bge-small-en-v1.5).",
     )
     parser.add_argument(
+        "--api-key-env",
+        dest="auth_env_var",
+        type=str,
+        default=None,
+        help="Optional environment variable name holding a bearer token for --embedding-endpoint (value is never logged or written to disk).",
+    )
+    parser.add_argument(
         "--scales",
         type=str,
         default=None,
@@ -1465,23 +1510,29 @@ def main() -> int:
         "lexical": run_track1_once(binary, t1_ds, endpoints=[], model=args.embedding_model),
     }
     if endpoints:
-        t1_res["hybrid"] = run_track1_once(binary, t1_ds, endpoints=endpoints, model=args.embedding_model)
+        t1_res["hybrid"] = run_track1_once(
+            binary, t1_ds, endpoints=endpoints, model=args.embedding_model, auth_env_var=args.auth_env_var
+        )
 
     print("[2/4] Running Track 2 (Bi-Temporal Updates & Consolidation)...", flush=True)
-    t2_res = run_track2(binary, t2_ds, endpoints=endpoints, model=args.embedding_model)
+    t2_res = run_track2(
+        binary, t2_ds, endpoints=endpoints, model=args.embedding_model, auth_env_var=args.auth_env_var
+    )
 
     print("[3/4] Running Track 3 (Lexical-Erasure Stress Test & Stage-2 Rerank)...", flush=True)
     t3_res: dict[str, Any] = {
         "lexical": run_track3_mode(binary, t3_ds, endpoints=[], model=args.embedding_model),
         "stage2_rerank_check": run_track3_rerank_check(
-            binary, t3_ds, endpoints=endpoints, model=args.embedding_model
+            binary, t3_ds, endpoints=[], model=args.embedding_model
         ),
     }
     if endpoints:
         t3_res["vector_only_ablation"] = run_track3_vector_only_ablation(
-            t3_ds, endpoint=endpoints[0], model=args.embedding_model
+            t3_ds, endpoint=endpoints[0], model=args.embedding_model, auth_env_var=args.auth_env_var
         )
-        t3_res["hybrid"] = run_track3_mode(binary, t3_ds, endpoints=endpoints, model=args.embedding_model)
+        t3_res["hybrid"] = run_track3_mode(
+            binary, t3_ds, endpoints=endpoints, model=args.embedding_model, auth_env_var=args.auth_env_var
+        )
 
     print(f"[4/4] Running Track 4 (Abstention Diagnostics & Scale {scales})...", flush=True)
     t4a_res = run_track4a_abstention(binary, t4_ds, model=args.embedding_model)

@@ -57,6 +57,27 @@ All findings (`SEC-01` through `SEC-03`) were fixed directly in the codebase and
 - **Description**: Evaluated HTTP body caps, connection admission, concurrency limits, and request timeouts in `src/http.rs` and `src/config.rs`.
 - **Result**: Inbound HTTP request bodies are capped at `1 MiB` (`BODY_LIMIT = 1_048_576`), vault page reads default to `2 MiB` (`max_page_bytes`), TCP connections are bounded prior to HTTP parsing by a semaphore (`max_http_connections = 128`), active requests are bounded by `max_concurrent_http_requests = 16` with per-request deadlines (`http_request_timeout_secs = 30`), and upstream embedding/rerank responses enforce strict byte caps (`8 MB` / `4 MB`).
 
+### Post-Merge Security Hardening Pass (2026-11-28, AI-Assisted Adversarial Audit)
+
+Following the multi-hop PPR, wired Stage-2 reranker, unified FTS5+vector memory retrieval, entity graph, contradiction consolidation, and MCP memory tool upgrades, an additional AI-assisted adversarial review identified six concrete security and resource-exhaustion findings (`SEC-07` through `SEC-12`). All six were remediated in code, covered by automated unit and integration regression tests, and re-verified clean:
+
+- **SEC-07: Pre-Write Timestamp Validation, Secret Label Screening & Audit Redaction (High) - FIXED**
+  - Enforced strict RFC 3339 parsing and 64-byte length bounds on `valid_from`, `valid_until`, and `as_of` across writes, listings, and search.
+  - Added `redaction::check_secrets` screening on `layer` and `corpus` labels during episode writes, enforced `validate_label` on search filters, masked secret-bearing queries as `[REDACTED QUERY]` in `folio_audit`, and truncated all audit columns.
+- **SEC-08: Secret Redaction Delimiter & Multi-Occurrence Bypass Hardening (High) - FIXED**
+  - Expanded token punctuation stripping (`.`, `!`, `<`, `>`, `#`, `*`, quotes, brackets) so sentence-ending and Markdown-wrapped secrets cannot evade prefix rules.
+  - Updated `bearer ` matching to scan all occurrences (`match_indices`) and updated `generic_secret_assignment` to parse the first delimited RHS token after each matched secret key (blocking JSON objects and inline-commented assignments).
+- **SEC-09: Multi-Hop Vault BFS O(V^2) Path-Cloning DoS & PPR Input Bounds (High) - FIXED**
+  - Replaced per-node `Vec<String>` path cloning in `bfs_shortest_paths` with `O(V + E)` parent pointers, enforced `DEFAULT_MAX_HOPS = 6`, `DEFAULT_MAX_VISITED_NODES = 4096`, and `MAX_PPR_EDGES = 100_000`, deduplicated edges, stripped self-loops, and filtered non-finite (`NaN`/`INFINITY`) weights and damping values in `personalized_pagerank`.
+- **SEC-10: IPv6/IMDS SSRF Gaps & Reranker Client/Permit Hardening (Medium) - FIXED**
+  - Parsed endpoint hosts as `IpAddr` (including `to_ipv4_mapped()`), blocking IPv4/IPv6 link-local (`169.254.0.0/16`, `fe80::/10`), AWS IPv6 IMDS (`fd00:ec2::254`), Alibaba IMDS (`100.100.100.200`), unspecified IPs, GCP aliases (`metadata`, `metadata.goog`, `metadata.google.internal`), and trailing-dot FQDNs.
+  - Added `rerank_endpoint` validation to `Config::validate()` (fail-closed at config load / MCP entry), reused a shared `OnceLock` HTTP client with per-request timeouts, gated outbound rerank calls with `try_query_permit`, and required HTTP `2xx` (`status().is_success()`, rejecting `3xx` payloads).
+- **SEC-11: SQLite Migration Locking & Bounded Streaming Vector Scan (Medium) - FIXED**
+  - Added `PRAGMA busy_timeout` (`5000 ms`) and gated DDL plus one-time FTS5/entity backfill migrations behind `PRAGMA user_version = 2` inside `TransactionBehavior::Immediate`, eliminating repeated full-table rescans on read/write requests.
+  - Replaced full-table BLOB `.collect()` in `search_records_hybrid` with a streaming cursor and zero-allocation `O(K)` top-K `BinaryHeap`, capped batch sizes for `embed_missing` (`500`) and `consolidate` (`5000`), and wrapped multi-statement writes in transactions.
+- **SEC-12: Cross-Layer / Cross-Corpus Supersession Scoping (Low) - FIXED**
+  - Scoped `supersedes_fact_id` updates strictly to matching `(layer, corpus)` (`WHERE id = ?2 AND layer = ?3 AND corpus = ?4` requiring `updated == 1`) and filtered memory PPR supersession edge traversal by `(layer, corpus, as_of)`.
+
 ## 4. Baseline Verification Receipts
 
 - Baseline audited commit SHA: `572f69e4f47047c084eac1645a5cfb057ebc9374`
@@ -64,4 +85,8 @@ All findings (`SEC-01` through `SEC-03`) were fixed directly in the codebase and
 - Baseline `cargo test --workspace --locked`: 79 passed, 0 failed, 1 ignored (opt-in live embeddings test)
 - Baseline `cargo clippy --workspace --all-targets -- -D warnings`: PASS (0 warnings, `#![forbid(unsafe_code)]`)
 - Hygiene scan (`crew-scan.py`): `0 / 0 / 0` (0 raw hits, 0 unruled hits, 0 namegrep hits)
-- Note: Post-merge test totals and benchmark receipts are tracked separately in [BENCHMARKS.md](BENCHMARKS.md).
+- Post-merge verification (`2026-11-28`):
+  - `cargo test --workspace --locked`: 102 passed, 0 failed, 1 ignored (`36` unit + `60` integration + `6` feature tests).
+  - `cargo clippy --workspace --all-targets -- -D warnings`: PASS (0 warnings, `#![forbid(unsafe_code)]`).
+  - Open findings after post-merge re-verification: `0` (`SEC-01` through `SEC-12` fixed or verified clean).
+  - Reproducible retrieval quality and scale benchmark receipts are published in [BENCHMARKS.md](BENCHMARKS.md).

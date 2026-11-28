@@ -63,52 +63,53 @@ python3 benchmarks/run_benchmarks.py \
   --out benchmarks/results.json
 ```
 
-## 4. Results (Post-Merge Live NPU Run)
+## 4. Measured Results (2026-11-28, Live NUC NPU Run)
 
-> Status: `[PENDING POST-MERGE LIVE RUN]` The tables below will be populated immediately after merging the `retrieval-fix`, `memory-hybrid`, and `bench-docs` branches and running `benchmarks/run_benchmarks.py` live against the NUC NPU `bge-small-en-v1.5` endpoint.
+Measured on NUC (`Intel Core Ultra 9 285H`, `Linux 7.0.0-43-generic x86_64`, release binary `cargo build --release --workspace --locked`, total wall time `16.68 s`) against the live local NPU embedding endpoint (`http://127.0.0.1:18610/v1/embeddings`, `bge-small-en-v1.5`, 384 dimensions).
 
-- **Commit SHA**: `[PENDING POST-MERGE LIVE RUN]`
-- **Run Timestamp (UTC)**: `[PENDING POST-MERGE LIVE RUN]`
-- **Workspace Test Suite (`cargo test --workspace --locked`)**: `[PENDING POST-MERGE LIVE RUN]`
+- **Workspace Rust tests**: `102 passed, 0 failed, 1 ignored` (`36` unit + `60` integration + `6` feature tests), `0` clippy warnings (`-D warnings`).
+- **Pre-upgrade baseline (`a42caed`, lexical-only smoke)**: Track 1 Vault 2-Hop `0/4`, Vault 3-Hop `0/4`, Memory 2-Hop `0.000`; Track 2 Stale Suppression `0.500`; Track 3 Mock `/v1/rerank` `wired=False`; Track 4 `why_empty` `9/10`, Scale 1K Oldest-Needle R@5 `0.000` (exposed the former 200-record cap).
 
 ### Track 1: Multi-Hop Vault PPR & Conversational Memory Recall
 
-| Mode | Overall R@5 | Overall R@10 | MRR | NDCG@10 | Vault 2-Hop R@10 | Vault 3-Hop R@10 | Mem 2-Hop Entity R@10 |
+| Mode | Overall R@5 | Overall R@10 | MRR | NDCG@10 | Vault 2-Hop R@10 | Vault 3-Hop R@10 | Mem 2-Hop R@10 |
 | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
-| Lexical-only | `[PENDING POST-MERGE LIVE RUN]` | `[PENDING POST-MERGE LIVE RUN]` | `[PENDING POST-MERGE LIVE RUN]` | `[PENDING POST-MERGE LIVE RUN]` | `[PENDING POST-MERGE LIVE RUN]` | `[PENDING POST-MERGE LIVE RUN]` | `[PENDING POST-MERGE LIVE RUN]` |
-| Hybrid (RRF + PPR) | `[PENDING POST-MERGE LIVE RUN]` | `[PENDING POST-MERGE LIVE RUN]` | `[PENDING POST-MERGE LIVE RUN]` | `[PENDING POST-MERGE LIVE RUN]` | `[PENDING POST-MERGE LIVE RUN]` | `[PENDING POST-MERGE LIVE RUN]` | `[PENDING POST-MERGE LIVE RUN]` |
+| Lexical-only | `0.594` | `0.917` | `0.495` | `0.695` | `1.000` (4/4) | `1.000` (4/4) | `0.667` |
+| Hybrid (RRF + PPR) | `0.594` | `0.917` | `0.434` | `0.659` | `1.000` (4/4) | `1.000` (4/4) | `0.667` |
+
+Note: Hybrid Track 1 MRR (`0.434`) trails lexical-only (`0.495`) slightly on synthetic disjoint-vocabulary chains because dense cosine occasionally promotes an unlinked sibling above a multi-hop link while still achieving `1.000` (4/4) Vault 2-Hop and 3-Hop recall at K=10. Memory 2-Hop Entity R@10 (`0.667`) reflects the current zero-LLM deterministic entity extractor missing implicit non-explicit synonyms in 2 of 6 multi-hop entity threads.
 
 ### Track 2: Bi-Temporal Updates & Contradiction Consolidation
 
 | Metric | Result |
 | :--- | :---: |
-| Temporal Exact-Match Accuracy (24 queries) | `[PENDING POST-MERGE LIVE RUN]` |
-| Stale-Fact Suppression Rate (8 current queries) | `[PENDING POST-MERGE LIVE RUN]` |
-| Explicit Supersession Accuracy | `[PENDING POST-MERGE LIVE RUN]` |
-| `auto_supersede` Accuracy | `[PENDING POST-MERGE LIVE RUN]` |
-| Automated `/v1/memory/consolidate` Accuracy | `[PENDING POST-MERGE LIVE RUN]` |
+| Temporal Exact-Match Accuracy (24 queries) | `1.000` (24/24) |
+| Stale-Fact Suppression Rate (8 current queries) | `1.000` (8/8) |
+| Explicit Supersession Accuracy | `1.000` |
+| `auto_supersede` Accuracy | `1.000` |
+| Automated `/v1/memory/consolidate` Accuracy | `1.000` |
 
 ### Track 3: Lexical-Erasure Stress Test & Stage-2 Reranker
 
 | Pipeline | Vault Exact-ID R@5 | Vault Paraphrase R@5 | Vault Overall R@5 | Vault MRR | Mem Exact-ID R@5 | Mem Paraphrase R@5 |
 | :--- | :---: | :---: | :---: | :---: | :---: | :---: |
-| Lexical-only | `[PENDING POST-MERGE LIVE RUN]` | `[PENDING POST-MERGE LIVE RUN]` | `[PENDING POST-MERGE LIVE RUN]` | `[PENDING POST-MERGE LIVE RUN]` | `[PENDING POST-MERGE LIVE RUN]` | `[PENDING POST-MERGE LIVE RUN]` |
-| Vector-only (unconstrained) | `[PENDING POST-MERGE LIVE RUN]` | `[PENDING POST-MERGE LIVE RUN]` | `[PENDING POST-MERGE LIVE RUN]` | `[PENDING POST-MERGE LIVE RUN]` | n/a | n/a |
-| Vector-only (cosine >= 0.65) | `[PENDING POST-MERGE LIVE RUN]` | `[PENDING POST-MERGE LIVE RUN]` | `[PENDING POST-MERGE LIVE RUN]` | `[PENDING POST-MERGE LIVE RUN]` | n/a | n/a |
-| Hybrid RRF (live NPU) | `[PENDING POST-MERGE LIVE RUN]` | `[PENDING POST-MERGE LIVE RUN]` | `[PENDING POST-MERGE LIVE RUN]` | `[PENDING POST-MERGE LIVE RUN]` | `[PENDING POST-MERGE LIVE RUN]` | `[PENDING POST-MERGE LIVE RUN]` |
+| Lexical-only | `1.000` | `0.111` | `0.667` | `0.639` | `1.000` | `0.222` |
+| Vector-only (unconstrained) | `0.867` | `0.778` | `0.833` | `0.688` | n/a | n/a |
+| Vector-only (cosine >= 0.65) | `0.867` | `0.667` | `0.792` | `0.656` | n/a | n/a |
+| Hybrid RRF (live NPU) | `1.000` | `0.778` | `0.917` | `0.780` | `1.000` | `0.556` |
 
-- **Stage-2 Cross-Encoder Mock `/v1/rerank`**: Baseline Top-1 = `[PENDING POST-MERGE LIVE RUN]`, Reranked Top-1 = `[PENDING POST-MERGE LIVE RUN]`, Wired = `[PENDING POST-MERGE LIVE RUN]`, Fail-Open Verified = `[PENDING POST-MERGE LIVE RUN]`.
+- **Stage-2 Cross-Encoder Mock `/v1/rerank`**: Baseline Top-1 = `0.000`, Reranked Top-1 = `1.000`, Wired = `True`, Fail-Open Verified = `True`.
 
 ### Track 4: Abstention Diagnostics & Scale Benchmark (`1K / 10K / 50K`)
 
-- **`why_empty` Root-Cause Accuracy**: `[PENDING POST-MERGE LIVE RUN]` (10 deterministic cases across all 5 codes)
-- **Pre-Write Secret Redaction Guard (`422 REDACTION_BLOCKED`)**: `[PENDING POST-MERGE LIVE RUN]`
+- **`why_empty` Root-Cause Accuracy**: `10/10` (`1.000`) across all 5 codes
+- **Pre-Write Secret Redaction Guard (`422 REDACTION_BLOCKED`)**: `True`
 
 | Records | Oldest-Needle R@5 | HTTP Writes/s | Lexical p50 (ms) | Lexical p95 (ms) | SQLite Lexical (MiB) | 384d Vector p50 (ms) | 384d Vector p95 (ms) | SQLite + Vectors (MiB) |
 | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
-| 1,000 | `[PENDING POST-MERGE LIVE RUN]` | `[PENDING POST-MERGE LIVE RUN]` | `[PENDING POST-MERGE LIVE RUN]` | `[PENDING POST-MERGE LIVE RUN]` | `[PENDING POST-MERGE LIVE RUN]` | `[PENDING POST-MERGE LIVE RUN]` | `[PENDING POST-MERGE LIVE RUN]` | `[PENDING POST-MERGE LIVE RUN]` |
-| 10,000 | `[PENDING POST-MERGE LIVE RUN]` | `[PENDING POST-MERGE LIVE RUN]` | `[PENDING POST-MERGE LIVE RUN]` | `[PENDING POST-MERGE LIVE RUN]` | `[PENDING POST-MERGE LIVE RUN]` | `[PENDING POST-MERGE LIVE RUN]` | `[PENDING POST-MERGE LIVE RUN]` | `[PENDING POST-MERGE LIVE RUN]` |
-| 50,000 | `[PENDING POST-MERGE LIVE RUN]` | `[PENDING POST-MERGE LIVE RUN]` | `[PENDING POST-MERGE LIVE RUN]` | `[PENDING POST-MERGE LIVE RUN]` | `[PENDING POST-MERGE LIVE RUN]` | `[PENDING POST-MERGE LIVE RUN]` | `[PENDING POST-MERGE LIVE RUN]` | `[PENDING POST-MERGE LIVE RUN]` |
+| 1,000 | `1.000` | `873.2` | `12.19` | `15.52` | `0.68` | `6.92` | `9.00` | `2.70` |
+| 10,000 | `1.000` | `1559.2` | `11.09` | `14.63` | `5.38` | `15.24` | `23.27` | `24.85` |
+| 50,000 | `1.000` | `1549.9` | `33.19` | `62.04` | `25.62` | `39.61` | `56.53` | `123.70` |
 
 ## 5. Honest Caveats & Methodology Notes
 

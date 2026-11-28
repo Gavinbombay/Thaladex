@@ -23,7 +23,7 @@ impl std::error::Error for QueryBusy {}
 // A bounded, cross-process semaphore. Each exclusively locked file is an
 // owned permit, automatically released when the handle closes (or process
 // exits). Never wait for a slot or replace/delete a lock file.
-fn try_query_permit(state: &Path) -> Result<File> {
+pub(crate) fn try_query_permit(state: &Path) -> Result<File> {
     for slot in 0..MAX_CONCURRENT_EMBEDDING_QUERIES {
         let file = open_state_file(state, &format!("query-{slot}.lock"), true)?;
         match fs2::FileExt::try_lock_exclusive(&file) {

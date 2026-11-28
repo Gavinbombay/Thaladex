@@ -122,6 +122,34 @@ impl Config {
         self.validate_service_endpoint(endpoint, "/v1/rerank")
     }
 
+    fn is_forbidden_ip(ip: std::net::IpAddr) -> bool {
+        match ip {
+            std::net::IpAddr::V4(v4) => {
+                v4.is_link_local()
+                    || v4 == std::net::Ipv4Addr::new(100, 100, 100, 200)
+                    || v4.is_unspecified()
+            }
+            std::net::IpAddr::V6(v6) => {
+                if let Some(v4) = v6.to_ipv4_mapped() {
+                    return Self::is_forbidden_ip(std::net::IpAddr::V4(v4));
+                }
+                let segs = v6.segments();
+                let is_link_local = (segs[0] & 0xffc0) == 0xfe80;
+                let aws_imds_v6 =
+                    v6 == std::net::Ipv6Addr::new(0xfd00, 0x0ec2, 0, 0, 0, 0, 0, 0x0254);
+                is_link_local || aws_imds_v6 || v6.is_unspecified()
+            }
+        }
+    }
+
+    fn host_matches_allowlist(allowlist: &[String], raw_host: &str, clean_host: &str) -> bool {
+        allowlist.iter().any(|entry| {
+            let clean_entry = entry.trim().trim_end_matches('.');
+            clean_entry.eq_ignore_ascii_case(raw_host)
+                || clean_entry.eq_ignore_ascii_case(clean_host)
+        })
+    }
+
     fn validate_service_endpoint(&self, endpoint: &str, expected_path: &str) -> Result<()> {
         let url = reqwest::Url::parse(endpoint)?;
         ensure!(
@@ -135,30 +163,52 @@ impl Config {
                 && url.fragment().is_none(),
             "endpoint credentials, query and fragment forbidden"
         );
-        let host = url.host_str().context("endpoint host required")?;
-        ensure!(
-            !host.starts_with("169.254.")
-                && !host.eq_ignore_ascii_case("metadata.google.internal")
-                && !host.eq_ignore_ascii_case("instance-data")
-                && !host.contains("169.254.169.254"),
-            "cloud metadata endpoints forbidden"
-        );
-        let loopback = matches!(host, "localhost" | "127.0.0.1" | "[::1]");
+        let raw_host = url.host_str().context("endpoint host required")?;
+        let unbracketed = raw_host
+            .strip_prefix('[')
+            .and_then(|s| s.strip_suffix(']'))
+            .unwrap_or(raw_host);
+        let clean_host = unbracketed.trim_end_matches('.');
+        ensure!(!clean_host.is_empty(), "endpoint host required");
+
+        let loopback = if let Ok(ip) = clean_host.parse::<std::net::IpAddr>() {
+            ensure!(
+                !Self::is_forbidden_ip(ip),
+                "cloud metadata or link-local endpoints forbidden"
+            );
+            match ip {
+                std::net::IpAddr::V4(v4) => v4 == std::net::Ipv4Addr::LOCALHOST,
+                std::net::IpAddr::V6(v6) => v6 == std::net::Ipv6Addr::LOCALHOST,
+            }
+        } else {
+            ensure!(
+                !clean_host.starts_with("169.254.")
+                    && !clean_host.eq_ignore_ascii_case("metadata")
+                    && !clean_host.eq_ignore_ascii_case("metadata.google.internal")
+                    && !clean_host.eq_ignore_ascii_case("metadata.goog")
+                    && !clean_host.eq_ignore_ascii_case("instance-data")
+                    && !clean_host.contains("169.254.169.254"),
+                "cloud metadata endpoints forbidden"
+            );
+            clean_host.eq_ignore_ascii_case("localhost")
+        };
         ensure!(
             loopback
-                || self
-                    .allowed_embedding_hosts
-                    .iter()
-                    .any(|h| h.eq_ignore_ascii_case(host)),
+                || Self::host_matches_allowlist(
+                    &self.allowed_embedding_hosts,
+                    raw_host,
+                    clean_host
+                ),
             "service host not allowed"
         );
         ensure!(
             loopback
                 || url.scheme() == "https"
-                || self
-                    .allow_insecure_http_hosts
-                    .iter()
-                    .any(|h| h.eq_ignore_ascii_case(host)),
+                || Self::host_matches_allowlist(
+                    &self.allow_insecure_http_hosts,
+                    raw_host,
+                    clean_host
+                ),
             "non-loopback HTTP requires explicit opt-in"
         );
         Ok(())
@@ -217,6 +267,53 @@ impl Config {
         for endpoint in &self.endpoints {
             self.validate_endpoint(endpoint)?;
         }
+        if let Some(ref endpoint) = self.rerank_endpoint {
+            self.validate_rerank_endpoint(endpoint)?;
+        }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn ssrf_guards_block_ipv6_link_local_mapped_v4_imds_and_trailing_dot_metadata() {
+        let mut cfg = Config::default();
+        cfg.allowed_embedding_hosts = vec![
+            "metadata.google.internal".into(),
+            "metadata".into(),
+            "100.100.100.200".into(),
+            "[fe80::1]".into(),
+            "[::ffff:169.254.169.254]".into(),
+            "[fd00:ec2::254]".into(),
+        ];
+        cfg.allow_insecure_http_hosts = cfg.allowed_embedding_hosts.clone();
+
+        for blocked in [
+            "http://[fe80::1]/v1/rerank",
+            "http://[::ffff:169.254.169.254]/v1/rerank",
+            "http://[fd00:ec2::254]/v1/rerank",
+            "http://100.100.100.200/v1/rerank",
+            "http://metadata/v1/rerank",
+            "http://metadata.google.internal./v1/rerank",
+            "http://169.254.169.254/v1/rerank",
+        ] {
+            assert!(
+                cfg.validate_rerank_endpoint(blocked).is_err(),
+                "expected blocked endpoint: {blocked}"
+            );
+        }
+
+        assert!(cfg.validate_rerank_endpoint("http://127.0.0.1:5820/v1/rerank").is_ok());
+        assert!(cfg.validate_rerank_endpoint("http://[::1]:5820/v1/rerank").is_ok());
+        assert!(cfg.validate_rerank_endpoint("http://localhost:5820/v1/rerank").is_ok());
+
+        cfg.rerank_endpoint = Some("http://[::ffff:169.254.169.254]/v1/rerank".into());
+        assert!(cfg.validate().is_err());
+
+        cfg.rerank_endpoint = Some("http://127.0.0.1:5820/v1/rerank".into());
+        assert!(cfg.validate().is_ok());
     }
 }

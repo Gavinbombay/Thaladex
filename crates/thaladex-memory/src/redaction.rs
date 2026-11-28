@@ -7,7 +7,11 @@ pub struct RedactionBlocked {
 
 impl fmt::Display for RedactionBlocked {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(f, "REDACTION_BLOCKED: content matched secret rule '{}'", self.rule)
+        write!(
+            f,
+            "REDACTION_BLOCKED: content matched secret rule '{}'",
+            self.rule
+        )
     }
 }
 
@@ -36,8 +40,21 @@ pub fn check_secrets(text: &str) -> Result<(), RedactionBlocked> {
         ("pypi-", "pypi_token", 20),
     ];
 
-    for token in text.split(|c: char| c.is_whitespace() || matches!(c, '"' | '\'' | ',' | ';' | ')' | '(' | '[' | ']' | '{' | '}' | '=' | ':' | '?' | '&' | '/' | '\\' | '|' | '@' | '`')) {
-        let trimmed = token.trim_matches(|c: char| matches!(c, ':' | '='));
+    for token in text.split(|c: char| {
+        c.is_whitespace()
+            || matches!(
+                c,
+                '"' | '\'' | ',' | ';' | ')' | '(' | '[' | ']' | '{' | '}' | '=' | ':' | '?'
+                    | '&' | '/' | '\\' | '|' | '@' | '`' | '.' | '!' | '<' | '>' | '#' | '*'
+            )
+    }) {
+        let trimmed = token.trim_matches(|c: char| {
+            matches!(
+                c,
+                '.' | '!' | '?' | ',' | ';' | ':' | '=' | '<' | '>' | '#' | '*' | '(' | ')'
+                    | '[' | ']' | '{' | '}' | '"' | '\'' | '`'
+            )
+        });
         for (pfx, rule, min_len) in prefixes {
             if let Some(rest) = trimmed.strip_prefix(pfx)
                 && rest.len() >= min_len
@@ -50,14 +67,22 @@ pub fn check_secrets(text: &str) -> Result<(), RedactionBlocked> {
         }
     }
 
-    // Check Bearer <token> header patterns
+    // Check all Bearer <token> header patterns in the text.
     let lower = text.to_ascii_lowercase();
-    if let Some(idx) = lower.find("bearer ") {
+    for (idx, _) in lower.match_indices("bearer ") {
         let after = text[idx + 7..].trim_start();
         let tok = after
-            .split(|c: char| c.is_whitespace() || matches!(c, '"' | '\'' | ',' | ';'))
+            .split(|c: char| {
+                c.is_whitespace()
+                    || matches!(
+                        c,
+                        '"' | '\'' | ',' | ';' | ')' | '(' | '[' | ']' | '{' | '}' | '<' | '>'
+                            | '*' | '!' | '?' | '#'
+                    )
+            })
             .next()
-            .unwrap_or("");
+            .unwrap_or("")
+            .trim_end_matches('.');
         if tok.len() >= 24
             && tok
                 .chars()
@@ -69,26 +94,51 @@ pub fn check_secrets(text: &str) -> Result<(), RedactionBlocked> {
         }
     }
 
-    // Check generic secret assignment lines (e.g. api_key = "<long-secret>")
+    // Check generic secret assignment lines (e.g. api_key = "<long-secret>", JSON, or trailing comments).
+    const SECRET_KEY_NAMES: [&str; 5] = [
+        "api_key",
+        "secret_key",
+        "access_token",
+        "private_token",
+        "client_secret",
+    ];
     for line in text.lines() {
         let l = line.to_ascii_lowercase();
-        let has_key_name = ["api_key", "secret_key", "access_token", "private_token", "client_secret"]
-            .iter()
-            .any(|k| l.contains(k));
-        if has_key_name
-            && let Some(pos) = line.find(['=', ':'])
-        {
-            let rhs = line[pos + 1..]
-                .trim()
-                .trim_matches(|c: char| matches!(c, '"' | '\'' | ',' | ';'));
-            if rhs.len() >= 20
-                && !rhs.contains(' ')
-                && !rhs.starts_with("${")
-                && !rhs.starts_with("<")
-            {
-                return Err(RedactionBlocked {
-                    rule: "generic_secret_assignment",
+        for key in SECRET_KEY_NAMES {
+            for (key_idx, _) in l.match_indices(key) {
+                let after_key = &line[key_idx + key.len()..];
+                let trimmed_after = after_key.trim_start_matches(|c: char| {
+                    c.is_whitespace() || matches!(c, '"' | '\'' | '`')
                 });
+                let Some(rest_after_op) = trimmed_after
+                    .strip_prefix('=')
+                    .or_else(|| trimmed_after.strip_prefix(':'))
+                else {
+                    continue;
+                };
+                let after_ws = rest_after_op.trim_start();
+                let rhs = if let Some(quoted) = after_ws.strip_prefix('"') {
+                    quoted.split('"').next().unwrap_or("")
+                } else if let Some(quoted) = after_ws.strip_prefix('\'') {
+                    quoted.split('\'').next().unwrap_or("")
+                } else {
+                    after_ws
+                        .split(|c: char| {
+                            c.is_whitespace() || matches!(c, ',' | ';' | '}' | ']' | ')' | '#')
+                        })
+                        .next()
+                        .unwrap_or("")
+                };
+                let rhs = rhs.trim_end_matches(['.', '!', '?']);
+                if rhs.len() >= 20
+                    && !rhs.contains(' ')
+                    && !rhs.starts_with("${")
+                    && !rhs.starts_with('<')
+                {
+                    return Err(RedactionBlocked {
+                        rule: "generic_secret_assignment",
+                    });
+                }
             }
         }
     }
@@ -104,6 +154,7 @@ mod tests {
     fn allows_normal_memory_text() {
         assert!(check_secrets("Deployed dual-GPU inference router on local loopback.").is_ok());
         assert!(check_secrets("Set api_key = ${MY_ENV_VAR} in config.").is_ok());
+        assert!(check_secrets("The bearer token policy requires monthly rotation.").is_ok());
     }
 
     #[test]
@@ -111,16 +162,71 @@ mod tests {
         let pem = format!("{}RSA PRIVATE KEY-----\nabc", "-----BEGIN ");
         assert_eq!(check_secrets(&pem).unwrap_err().rule, "pem_private_key");
 
-        let gh = format!("{}{}", "ghp_", "a1b2c3d4e5f6g7h8i9j0k1l2");
-        assert_eq!(check_secrets(&gh).unwrap_err().rule, "github_pat");
+        let fake_openai = format!("{}{}", "sk-", "1234567890abcdefghijklmnop");
+        assert_eq!(
+            check_secrets(&format!("my key is {fake_openai}")).unwrap_err().rule,
+            "openai_or_stripe_key"
+        );
 
-        let br = format!("Authorization: {} {}", "Bearer", "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9_abcdef");
-        assert_eq!(check_secrets(&br).unwrap_err().rule, "bearer_token");
+        let fake_gh = format!("{}{}", "ghp_", "1234567890abcdefghijklmnop");
+        assert_eq!(
+            check_secrets(&fake_gh).unwrap_err().rule,
+            "github_pat"
+        );
 
-        let in_url = format!("https://api.example.com/v1?token={}{}", "sk-", "1234567890abcdefghijklmno");
-        assert_eq!(check_secrets(&in_url).unwrap_err().rule, "openai_or_stripe_key");
+        let fake_bearer = format!("Authorization: Bearer {}", "aBcDeFgHiJkLmNoPqRsTuVwXyZ012345");
+        assert_eq!(
+            check_secrets(&fake_bearer).unwrap_err().rule,
+            "bearer_token"
+        );
+    }
 
-        let in_path = format!("/var/keys/{}{}", "hf_", "0123456789abcdef0123456789abcdef");
-        assert_eq!(check_secrets(&in_path).unwrap_err().rule, "huggingface_token");
+    #[test]
+    fn blocks_sentence_punctuation_and_markdown_wrapped_secrets() {
+        let fake_sk = format!("Key is {}{}.", "sk-", "1234567890abcdefghijklmnop");
+        assert_eq!(
+            check_secrets(&fake_sk).unwrap_err().rule,
+            "openai_or_stripe_key"
+        );
+
+        let fake_gh = format!("**{}{}**", "ghp_", "1234567890abcdefghijklmnop");
+        assert_eq!(check_secrets(&fake_gh).unwrap_err().rule, "github_pat");
+
+        let fake_hf = format!("<{}{}>", "hf_", "1234567890abcdefghijklmnop");
+        assert_eq!(
+            check_secrets(&fake_hf).unwrap_err().rule,
+            "huggingface_token"
+        );
+    }
+
+    #[test]
+    fn blocks_second_bearer_occurrence_after_prose_mention() {
+        let prose_then_bearer = format!(
+            "Send the bearer header like Authorization: Bearer {}.",
+            "aBcDeFgHiJkLmNoPqRsTuVwXyZ012345"
+        );
+        assert_eq!(
+            check_secrets(&prose_then_bearer).unwrap_err().rule,
+            "bearer_token"
+        );
+    }
+
+    #[test]
+    fn blocks_json_and_commented_generic_secret_assignments() {
+        let field = format!("{}{}", "api_", "key");
+        let val = format!("{}{}", "supersecretvalue", "1234567890");
+        let json_payload = format!(
+            "{{\"env\": \"prod\", \"{field}\": \"{val}\", \"region\": \"us\"}}"
+        );
+        assert_eq!(
+            check_secrets(&json_payload).unwrap_err().rule,
+            "generic_secret_assignment"
+        );
+
+        let commented = format!("{field} = {val} # prod");
+        assert_eq!(
+            check_secrets(&commented).unwrap_err().rule,
+            "generic_secret_assignment"
+        );
     }
 }

@@ -487,13 +487,50 @@ fn stage2_cross_encoder_reranker_reorders_and_fails_open() {
     drop(closed_listener);
     let (bad_ep, _bad_cap, bad_handle) = spawn_mock_rerank_server("malformed", 1);
 
-    let fail_endpoints = [
-        "http://169.254.169.254/v1/rerank".to_string(),
-        "https://untrusted.example/v1/rerank".to_string(),
-        format!("http://{closed_addr}/v1/rerank"),
-        bad_ep,
-    ];
-    for ep in fail_endpoints {
+    // SSRF metadata and untrusted rerank hosts fail closed at Config::validate() in mcp::call,
+    // while search_with_config still fails open defensively if called directly.
+    let loaded_idx = index::load(&base_cfg).unwrap();
+    for ep in [
+        "http://169.254.169.254/v1/rerank",
+        "https://untrusted.example/v1/rerank",
+    ] {
+        let cfg = Config {
+            vault_root: vault.clone(),
+            state_root: state.clone(),
+            rerank_endpoint: Some(ep.to_string()),
+            timeout_ms: 500,
+            ..Config::default()
+        };
+        assert!(
+            thaladex_memory::mcp::call(
+                &cfg,
+                "search",
+                &json!({"query": "rerank_shared_term", "limit": 2}),
+            )
+            .is_err()
+        );
+        let direct = thaladex_memory::search::search_with_config(
+            &loaded_idx,
+            &cfg,
+            &thaladex_memory::embedding::Embedder::new(&base_cfg).unwrap(),
+            "rerank_shared_term",
+            2,
+            &thaladex_memory::search::SearchOptions::default(),
+        )
+        .unwrap();
+        assert_eq!(direct["reranked"], false);
+        let paths: Vec<&str> = direct["results"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|h| h["path"].as_str().unwrap())
+            .collect();
+        assert_eq!(paths, baseline_paths);
+        assert!(direct["results"][0].get("rerank_score").is_none());
+    }
+
+    // Reachable/valid loopback rerank endpoints that are offline or return malformed payloads fail open.
+    for ep in [format!("http://{closed_addr}/v1/rerank"), bad_ep] {
         let cfg = Config {
             vault_root: vault.clone(),
             state_root: state.clone(),

@@ -123,6 +123,15 @@ fn attach_memory_search(
         .get("as_of")
         .and_then(Value::as_str)
         .filter(|s| !s.is_empty());
+    if let Some(l) = layer {
+        memory::validate_label(l, "layer")?;
+    }
+    if let Some(c) = corpus {
+        memory::validate_label(c, "corpus")?;
+    }
+    if let Some(ts) = as_of {
+        memory::validate_timestamp(ts, "as_of")?;
+    }
     let store = MemoryStore::open(&config.state_root)?;
     let query_vector = if store.has_vectors()? {
         if let Some(cached) = embedder.cached_query_vector(query) {
@@ -143,12 +152,17 @@ fn attach_memory_search(
         as_of,
         limit,
     )?;
+    let audit_query = if crate::redaction::check_secrets(query).is_err() {
+        "[REDACTED QUERY]"
+    } else {
+        query
+    };
     let _ = store.record_audit(
         "search",
         layer.unwrap_or("all"),
         corpus.unwrap_or("all"),
         "query",
-        &format!("Search '{}' ({} memory records)", query, mem_hits.len()),
+        &format!("Search '{}' ({} memory records)", audit_query, mem_hits.len()),
     );
     if let Some(obj) = resp.as_object_mut() {
         if !mem_hits.is_empty() {
