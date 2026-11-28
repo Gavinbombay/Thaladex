@@ -1,4 +1,5 @@
 #![forbid(unsafe_code)]
+pub mod ann;
 pub mod chunk;
 pub mod code;
 pub mod config;
