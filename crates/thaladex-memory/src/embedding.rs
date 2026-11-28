@@ -2,7 +2,11 @@ use crate::{config::Config, index::open_state_file, search::validate_query};
 use anyhow::Result;
 use serde::Deserialize;
 use serde_json::json;
-use std::{fs::File, path::Path};
+use std::{
+    fs::File,
+    path::Path,
+    sync::{Arc, Mutex},
+};
 
 /// Shared by HTTP and MCP processes using the same private state directory.
 pub const MAX_CONCURRENT_EMBEDDING_QUERIES: usize = 2;
@@ -31,10 +35,13 @@ fn try_query_permit(state: &Path) -> Result<File> {
     Err(QueryBusy.into())
 }
 
+type QueryCache = Arc<Mutex<Option<(String, Vec<f32>)>>>;
+
 #[derive(Clone)]
 pub struct Embedder {
     client: reqwest::blocking::Client,
     config: Config,
+    last_query: QueryCache,
 }
 #[derive(Deserialize)]
 struct Response {
@@ -55,6 +62,7 @@ impl Embedder {
                 .redirect(reqwest::redirect::Policy::none())
                 .build()?,
             config: config.clone(),
+            last_query: Arc::new(Mutex::new(None)),
         })
     }
     /// Query-only admission. Hold the permit across all endpoint fallback
@@ -63,13 +71,27 @@ impl Embedder {
         !self.config.endpoints.is_empty()
     }
 
+    /// Return the query vector cached from the most recent `embed_query` call on
+    /// this instance if it matches `query`.
+    pub fn cached_query_vector(&self, query: &str) -> Option<Vec<f32>> {
+        let guard = self.last_query.lock().ok()?;
+        let (cached_query, vec) = guard.as_ref()?;
+        (cached_query == query).then(|| vec.clone())
+    }
+
     pub fn embed_query(&self, query: &str, dimension: Option<usize>) -> Result<Option<Vec<f32>>> {
         validate_query(query)?;
         if self.config.endpoints.is_empty() {
             return Ok(None);
         }
         let _permit = try_query_permit(&self.config.state_root)?;
-        Ok(self.embed(query, dimension))
+        let vector = self.embed(query, dimension);
+        if let Some(ref v) = vector
+            && let Ok(mut guard) = self.last_query.lock()
+        {
+            *guard = Some((query.to_string(), v.clone()));
+        }
+        Ok(vector)
     }
 
     /// Fail closed to keyword retrieval on transport, schema, model or dimension errors.
