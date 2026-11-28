@@ -283,7 +283,7 @@ fn same_model_dimension_change_rebuilds_vectors() {
 fn all_five_tools_have_citations_and_append_preserves_bytes() {
     let (_t, config) = setup();
     index::build(&config).unwrap();
-    assert_eq!(mcp::tools().as_array().unwrap().len(), 5);
+    assert_eq!(mcp::tools().as_array().unwrap().len(), 9);
     let search = mcp::call(&config, "search", &json!({"query":"Trammel"})).unwrap();
     assert_eq!(search["results"][0]["citation"], "rulebook.md:1-3");
     assert_eq!(
@@ -437,7 +437,7 @@ fn stdio_binary_round_trip() {
     for line in &lines[2..] {
         assert_eq!(line["result"]["isError"], false);
     }
-    assert_eq!(lines[1]["result"]["tools"].as_array().unwrap().len(), 5);
+    assert_eq!(lines[1]["result"]["tools"].as_array().unwrap().len(), 9);
 }
 #[test]
 #[ignore = "opt-in read-only requests to live local embedding servers"]

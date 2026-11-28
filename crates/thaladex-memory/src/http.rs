@@ -1,4 +1,10 @@
-use crate::{config::Config, embedding::QueryBusy, index, mcp, memory::{MemoryStore, NewEpisode, NewFact, is_redaction_blocked}, ui};
+use crate::{
+    config::Config,
+    embedding::{Embedder, QueryBusy},
+    index, mcp,
+    memory::{MemoryStore, NewEpisode, NewFact, is_redaction_blocked},
+    ui,
+};
 use axum::{
     Extension, Json, Router,
     body::to_bytes,
@@ -12,6 +18,7 @@ use hyper_util::{
     rt::{TokioIo, TokioTimer},
     service::TowerToHyperService,
 };
+use serde::Deserialize;
 use serde_json::{Value, json};
 use std::{sync::Arc, time::Duration};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
@@ -88,49 +95,12 @@ async fn search(
         Ok(v) => v,
         Err(_) => return error(StatusCode::BAD_REQUEST),
     };
-    let Some(query_str) = args["query"].as_str() else {
+    if args.get("query").and_then(Value::as_str).is_none() {
         return error(StatusCode::BAD_REQUEST);
-    };
-    let query_owned = query_str.to_string();
-    let layer = args.get("layer").and_then(Value::as_str).filter(|s| !s.is_empty()).map(ToString::to_string);
-    let corpus = args.get("corpus").and_then(Value::as_str).filter(|s| !s.is_empty()).map(ToString::to_string);
-    let limit = args.get("limit").and_then(Value::as_u64).unwrap_or(10) as usize;
+    }
     match tokio::task::spawn_blocking(move || {
         let _permit = permit;
-        let mut resp = mcp::call_with_build(&config, "search", &args, index::try_build)?;
-        let store = MemoryStore::open(&config.state_root)?;
-        let as_of = args.get("as_of").and_then(Value::as_str).filter(|s| !s.is_empty()).map(ToString::to_string);
-        let mem_hits = store.search_records(&query_owned, layer.as_deref(), corpus.as_deref(), as_of.as_deref(), limit)?;
-        let _ = store.record_audit(
-            "search",
-            layer.as_deref().unwrap_or("all"),
-            corpus.as_deref().unwrap_or("all"),
-            "query",
-            &format!("Search '{}' ({} memory records)", query_owned, mem_hits.len()),
-        );
-        if let Some(obj) = resp.as_object_mut() {
-            if !mem_hits.is_empty() {
-                obj.insert("why_empty".to_string(), Value::Null);
-                let mut chips = obj
-                    .get("cite_chips")
-                    .and_then(Value::as_array)
-                    .cloned()
-                    .unwrap_or_default();
-                for h in &mem_hits {
-                    if let Some(cit) = h.get("citation").and_then(Value::as_str) {
-                        chips.push(json!({
-                            "citation": cit,
-                            "layer": h.get("layer").and_then(Value::as_str).unwrap_or("agent_memory"),
-                            "corpus": h.get("corpus").and_then(Value::as_str).unwrap_or("default"),
-                            "kind": h.get("record_type").and_then(Value::as_str).unwrap_or("episode")
-                        }));
-                    }
-                }
-                obj.insert("cite_chips".to_string(), Value::Array(chips));
-            }
-            obj.insert("memory_records".to_string(), Value::Array(mem_hits));
-        }
-        Ok::<Value, anyhow::Error>(resp)
+        mcp::call_with_build(&config, "search", &args, index::try_build)
     })
     .await
     {
@@ -215,7 +185,9 @@ async fn memory_add_episode(
     };
     match tokio::task::spawn_blocking(move || {
         let _permit = permit;
-        MemoryStore::open(&config.state_root)?.add_episode(&req)
+        let store = MemoryStore::open(&config.state_root)?;
+        let embedder = Embedder::new(&config).ok();
+        store.add_episode_with_embedder(&req, embedder.as_ref(), &config.model)
     }).await {
         Ok(Ok(ep)) => (StatusCode::CREATED, Json(ep)).into_response(),
         Ok(Err(err)) => {
@@ -263,7 +235,9 @@ async fn memory_add_fact(
     };
     match tokio::task::spawn_blocking(move || {
         let _permit = permit;
-        MemoryStore::open(&config.state_root)?.add_fact(&req)
+        let store = MemoryStore::open(&config.state_root)?;
+        let embedder = Embedder::new(&config).ok();
+        store.add_fact_with_embedder(&req, embedder.as_ref(), &config.model)
     }).await {
         Ok(Ok(fact)) => (StatusCode::CREATED, Json(fact)).into_response(),
         Ok(Err(err)) => {
@@ -273,6 +247,51 @@ async fn memory_add_fact(
                 error(StatusCode::BAD_REQUEST)
             }
         }
+        Err(_) => error(StatusCode::INTERNAL_SERVER_ERROR),
+    }
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct ConsolidateRequest {
+    #[serde(default)]
+    layer: Option<String>,
+    #[serde(default)]
+    corpus: Option<String>,
+    #[serde(default)]
+    apply: bool,
+}
+
+async fn memory_consolidate(
+    State(config): State<Shared>,
+    Extension(permit): Extension<WorkPermit>,
+    request: Request,
+) -> Response {
+    let bytes = match to_bytes(request.into_body(), BODY_LIMIT).await {
+        Ok(b) => b,
+        Err(_) => return error(StatusCode::PAYLOAD_TOO_LARGE),
+    };
+    let req: ConsolidateRequest = if bytes.is_empty() {
+        ConsolidateRequest::default()
+    } else {
+        match serde_json::from_slice(&bytes) {
+            Ok(v) => v,
+            Err(_) => return error(StatusCode::BAD_REQUEST),
+        }
+    };
+    let layer = req.layer.filter(|s| !s.is_empty());
+    let corpus = req.corpus.filter(|s| !s.is_empty());
+    match tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        MemoryStore::open(&config.state_root)?.consolidate(
+            layer.as_deref(),
+            corpus.as_deref(),
+            req.apply,
+        )
+    })
+    .await
+    {
+        Ok(Ok(report)) => Json(report).into_response(),
+        Ok(Err(_)) => error(StatusCode::BAD_REQUEST),
         Err(_) => error(StatusCode::INTERNAL_SERVER_ERROR),
     }
 }
@@ -347,11 +366,29 @@ async fn rebuild(
     }
     match tokio::task::spawn_blocking(move || {
         let _permit = permit;
-        index::try_build(&config)
+        let index = index::try_build(&config)?;
+        let memory_embedded = if let Ok(embedder) = Embedder::new(&config)
+            && embedder.has_endpoints()
+            && let Ok(store) = MemoryStore::open(&config.state_root)
+        {
+            store.embed_missing(&embedder, &config.model).unwrap_or(0)
+        } else {
+            0
+        };
+        Ok::<(index::Index, usize), anyhow::Error>((index, memory_embedded))
     }).await {
-        Ok(Ok(index))=>Json(json!({"ok":true,"pages":index.pages.len(),"chunks":index.chunks.len(),"built_at":index.built_at})).into_response(),
+        Ok(Ok((index, memory_embedded))) => Json(json!({
+            "ok": true,
+            "pages": index.pages.len(),
+            "chunks": index.chunks.len(),
+            "built_at": index.built_at,
+            "memory_embedded": memory_embedded
+        })).into_response(),
         Ok(Err(err)) if err.is::<index::BuildBusy>() => error(StatusCode::SERVICE_UNAVAILABLE),
-        outcome=>{eprintln!("HTTP reindex failed: {outcome:?}");error(StatusCode::INTERNAL_SERVER_ERROR)}
+        outcome => {
+            eprintln!("HTTP reindex failed: {outcome:?}");
+            error(StatusCode::INTERNAL_SERVER_ERROR)
+        }
     }
 }
 pub fn router(config: Config) -> anyhow::Result<Router> {
@@ -374,6 +411,7 @@ pub fn router(config: Config) -> anyhow::Result<Router> {
         .route("/v1/memory/layers", get(memory_layers))
         .route("/v1/memory/episodes", get(memory_list_episodes).post(memory_add_episode))
         .route("/v1/memory/facts", get(memory_list_facts).post(memory_add_fact))
+        .route("/v1/memory/consolidate", post(memory_consolidate))
         .route("/v1/memory/graph", get(memory_graph))
         .route("/v1/folio", get(folio_api))
         .fallback(|| async { error(StatusCode::NOT_FOUND) })
