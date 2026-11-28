@@ -1,0 +1,654 @@
+{
+  "track": "track2_bitemporal",
+  "description": "LongMemEval-style bi-temporal updates across 3 time horizons with explicit supersession, auto_supersede, and contradiction consolidation.",
+  "episodes": [
+    {
+      "ref": "ep_bitemp_procedural",
+      "layer": "procedural",
+      "corpus": "bitemp-fleet",
+      "title": "Bi-temporal configuration timeline (procedural)",
+      "content": "Chronological configuration records for procedural across 2026.",
+      "source": "bitemporal-bench"
+    },
+    {
+      "ref": "ep_bitemp_knowledge_base",
+      "layer": "knowledge_base",
+      "corpus": "bitemp-fleet",
+      "title": "Bi-temporal configuration timeline (knowledge_base)",
+      "content": "Chronological configuration records for knowledge_base across 2026.",
+      "source": "bitemporal-bench"
+    },
+    {
+      "ref": "ep_bitemp_semantic",
+      "layer": "semantic",
+      "corpus": "bitemp-fleet",
+      "title": "Bi-temporal configuration timeline (semantic)",
+      "content": "Chronological configuration records for semantic across 2026.",
+      "source": "bitemporal-bench"
+    },
+    {
+      "ref": "ep_bitemp_agent_memory",
+      "layer": "agent_memory",
+      "corpus": "bitemp-fleet",
+      "title": "Bi-temporal configuration timeline (agent_memory)",
+      "content": "Chronological configuration records for agent_memory across 2026.",
+      "source": "bitemporal-bench"
+    }
+  ],
+  "facts": [
+    {
+      "ref": "bt_1_t1",
+      "episode_ref": "ep_bitemp_procedural",
+      "mode": "explicit_supersede",
+      "statement": "Warp GPU Node power_limit_watts is 175W-stock.",
+      "subject": "Warp GPU Node",
+      "predicate": "power_limit_watts",
+      "object": "175W-stock",
+      "valid_from": "2026-01-15T00:00:00Z",
+      "confidence": 0.95
+    },
+    {
+      "ref": "bt_1_t2",
+      "episode_ref": "ep_bitemp_procedural",
+      "mode": "explicit_supersede",
+      "statement": "Warp GPU Node power_limit_watts is 140W-mid.",
+      "subject": "Warp GPU Node",
+      "predicate": "power_limit_watts",
+      "object": "140W-mid",
+      "valid_from": "2026-06-15T00:00:00Z",
+      "confidence": 0.95,
+      "supersedes_ref": "bt_1_t1"
+    },
+    {
+      "ref": "bt_1_t3",
+      "episode_ref": "ep_bitemp_procedural",
+      "mode": "explicit_supersede",
+      "statement": "Warp GPU Node power_limit_watts is 125W-final.",
+      "subject": "Warp GPU Node",
+      "predicate": "power_limit_watts",
+      "object": "125W-final",
+      "valid_from": "2026-11-15T00:00:00Z",
+      "confidence": 0.95,
+      "supersedes_ref": "bt_1_t2"
+    },
+    {
+      "ref": "bt_2_t1",
+      "episode_ref": "ep_bitemp_knowledge_base",
+      "mode": "explicit_supersede",
+      "statement": "Echo Render Host blender_release is blender-4.2.1.",
+      "subject": "Echo Render Host",
+      "predicate": "blender_release",
+      "object": "blender-4.2.1",
+      "valid_from": "2026-01-15T00:00:00Z",
+      "confidence": 0.95
+    },
+    {
+      "ref": "bt_2_t2",
+      "episode_ref": "ep_bitemp_knowledge_base",
+      "mode": "explicit_supersede",
+      "statement": "Echo Render Host blender_release is blender-4.4.0.",
+      "subject": "Echo Render Host",
+      "predicate": "blender_release",
+      "object": "blender-4.4.0",
+      "valid_from": "2026-06-15T00:00:00Z",
+      "confidence": 0.95,
+      "supersedes_ref": "bt_2_t1"
+    },
+    {
+      "ref": "bt_2_t3",
+      "episode_ref": "ep_bitemp_knowledge_base",
+      "mode": "explicit_supersede",
+      "statement": "Echo Render Host blender_release is blender-4.5.16-lts.",
+      "subject": "Echo Render Host",
+      "predicate": "blender_release",
+      "object": "blender-4.5.16-lts",
+      "valid_from": "2026-11-15T00:00:00Z",
+      "confidence": 0.95,
+      "supersedes_ref": "bt_2_t2"
+    },
+    {
+      "ref": "bt_3_t1",
+      "episode_ref": "ep_bitemp_procedural",
+      "mode": "explicit_supersede",
+      "statement": "Beacon Edge Proxy tls_profile is tls-1.2-compat.",
+      "subject": "Beacon Edge Proxy",
+      "predicate": "tls_profile",
+      "object": "tls-1.2-compat",
+      "valid_from": "2026-01-15T00:00:00Z",
+      "confidence": 0.95
+    },
+    {
+      "ref": "bt_3_t2",
+      "episode_ref": "ep_bitemp_procedural",
+      "mode": "explicit_supersede",
+      "statement": "Beacon Edge Proxy tls_profile is tls-1.3-hybrid.",
+      "subject": "Beacon Edge Proxy",
+      "predicate": "tls_profile",
+      "object": "tls-1.3-hybrid",
+      "valid_from": "2026-06-15T00:00:00Z",
+      "confidence": 0.95,
+      "supersedes_ref": "bt_3_t1"
+    },
+    {
+      "ref": "bt_3_t3",
+      "episode_ref": "ep_bitemp_procedural",
+      "mode": "explicit_supersede",
+      "statement": "Beacon Edge Proxy tls_profile is tls-1.3-strict-acme.",
+      "subject": "Beacon Edge Proxy",
+      "predicate": "tls_profile",
+      "object": "tls-1.3-strict-acme",
+      "valid_from": "2026-11-15T00:00:00Z",
+      "confidence": 0.95,
+      "supersedes_ref": "bt_3_t2"
+    },
+    {
+      "ref": "bt_4_t1",
+      "episode_ref": "ep_bitemp_semantic",
+      "mode": "explicit_supersede",
+      "statement": "Diffuser Router job_timeout_cap is 1800s-initial.",
+      "subject": "Diffuser Router",
+      "predicate": "job_timeout_cap",
+      "object": "1800s-initial",
+      "valid_from": "2026-01-15T00:00:00Z",
+      "confidence": 0.95
+    },
+    {
+      "ref": "bt_4_t2",
+      "episode_ref": "ep_bitemp_semantic",
+      "mode": "explicit_supersede",
+      "statement": "Diffuser Router job_timeout_cap is 5400s-extended.",
+      "subject": "Diffuser Router",
+      "predicate": "job_timeout_cap",
+      "object": "5400s-extended",
+      "valid_from": "2026-06-15T00:00:00Z",
+      "confidence": 0.95,
+      "supersedes_ref": "bt_4_t1"
+    },
+    {
+      "ref": "bt_4_t3",
+      "episode_ref": "ep_bitemp_semantic",
+      "mode": "explicit_supersede",
+      "statement": "Diffuser Router job_timeout_cap is 21600s-longrun.",
+      "subject": "Diffuser Router",
+      "predicate": "job_timeout_cap",
+      "object": "21600s-longrun",
+      "valid_from": "2026-11-15T00:00:00Z",
+      "confidence": 0.95,
+      "supersedes_ref": "bt_4_t2"
+    },
+    {
+      "ref": "bt_5_t1",
+      "episode_ref": "ep_bitemp_procedural",
+      "mode": "auto_supersede",
+      "statement": "A15 Worker idle_reenroll_seconds is 60s-aggressive.",
+      "subject": "A15 Worker",
+      "predicate": "idle_reenroll_seconds",
+      "object": "60s-aggressive",
+      "valid_from": "2026-01-15T00:00:00Z",
+      "confidence": 0.95
+    },
+    {
+      "ref": "bt_5_t2",
+      "episode_ref": "ep_bitemp_procedural",
+      "mode": "auto_supersede",
+      "statement": "A15 Worker idle_reenroll_seconds is 120s-balanced.",
+      "subject": "A15 Worker",
+      "predicate": "idle_reenroll_seconds",
+      "object": "120s-balanced",
+      "valid_from": "2026-06-15T00:00:00Z",
+      "confidence": 0.95,
+      "auto_supersede": true
+    },
+    {
+      "ref": "bt_5_t3",
+      "episode_ref": "ep_bitemp_procedural",
+      "mode": "auto_supersede",
+      "statement": "A15 Worker idle_reenroll_seconds is 180s-gamer-guard.",
+      "subject": "A15 Worker",
+      "predicate": "idle_reenroll_seconds",
+      "object": "180s-gamer-guard",
+      "valid_from": "2026-11-15T00:00:00Z",
+      "confidence": 0.95,
+      "auto_supersede": true
+    },
+    {
+      "ref": "bt_6_t1",
+      "episode_ref": "ep_bitemp_procedural",
+      "mode": "auto_supersede",
+      "statement": "Colab G4 Lane compute_unit_floor is 50-cu-trial.",
+      "subject": "Colab G4 Lane",
+      "predicate": "compute_unit_floor",
+      "object": "50-cu-trial",
+      "valid_from": "2026-01-15T00:00:00Z",
+      "confidence": 0.95
+    },
+    {
+      "ref": "bt_6_t2",
+      "episode_ref": "ep_bitemp_procedural",
+      "mode": "auto_supersede",
+      "statement": "Colab G4 Lane compute_unit_floor is 100-cu-staging.",
+      "subject": "Colab G4 Lane",
+      "predicate": "compute_unit_floor",
+      "object": "100-cu-staging",
+      "valid_from": "2026-06-15T00:00:00Z",
+      "confidence": 0.95,
+      "auto_supersede": true
+    },
+    {
+      "ref": "bt_6_t3",
+      "episode_ref": "ep_bitemp_procedural",
+      "mode": "auto_supersede",
+      "statement": "Colab G4 Lane compute_unit_floor is 200-cu-hard-floor.",
+      "subject": "Colab G4 Lane",
+      "predicate": "compute_unit_floor",
+      "object": "200-cu-hard-floor",
+      "valid_from": "2026-11-15T00:00:00Z",
+      "confidence": 0.95,
+      "auto_supersede": true
+    },
+    {
+      "ref": "bt_7_t1",
+      "episode_ref": "ep_bitemp_knowledge_base",
+      "mode": "consolidate",
+      "statement": "Streamline Vault embedding_model is minilm-l6-v2.",
+      "subject": "Streamline Vault",
+      "predicate": "embedding_model",
+      "object": "minilm-l6-v2",
+      "valid_from": "2026-01-15T00:00:00Z",
+      "confidence": 0.95
+    },
+    {
+      "ref": "bt_7_t2",
+      "episode_ref": "ep_bitemp_knowledge_base",
+      "mode": "consolidate",
+      "statement": "Streamline Vault embedding_model is nomic-embed-v1.",
+      "subject": "Streamline Vault",
+      "predicate": "embedding_model",
+      "object": "nomic-embed-v1",
+      "valid_from": "2026-06-15T00:00:00Z",
+      "confidence": 0.95
+    },
+    {
+      "ref": "bt_7_t3",
+      "episode_ref": "ep_bitemp_knowledge_base",
+      "mode": "consolidate",
+      "statement": "Streamline Vault embedding_model is bge-small-en-v1.5.",
+      "subject": "Streamline Vault",
+      "predicate": "embedding_model",
+      "object": "bge-small-en-v1.5",
+      "valid_from": "2026-11-15T00:00:00Z",
+      "confidence": 0.95
+    },
+    {
+      "ref": "bt_8_t1",
+      "episode_ref": "ep_bitemp_agent_memory",
+      "mode": "consolidate",
+      "statement": "NUC Controller backup_cadence is weekly-manual.",
+      "subject": "NUC Controller",
+      "predicate": "backup_cadence",
+      "object": "weekly-manual",
+      "valid_from": "2026-01-15T00:00:00Z",
+      "confidence": 0.95
+    },
+    {
+      "ref": "bt_8_t2",
+      "episode_ref": "ep_bitemp_agent_memory",
+      "mode": "consolidate",
+      "statement": "NUC Controller backup_cadence is daily-cron.",
+      "subject": "NUC Controller",
+      "predicate": "backup_cadence",
+      "object": "daily-cron",
+      "valid_from": "2026-06-15T00:00:00Z",
+      "confidence": 0.95
+    },
+    {
+      "ref": "bt_8_t3",
+      "episode_ref": "ep_bitemp_agent_memory",
+      "mode": "consolidate",
+      "statement": "NUC Controller backup_cadence is hourly-wal-snapshot.",
+      "subject": "NUC Controller",
+      "predicate": "backup_cadence",
+      "object": "hourly-wal-snapshot",
+      "valid_from": "2026-11-15T00:00:00Z",
+      "confidence": 0.95
+    }
+  ],
+  "queries": [
+    {
+      "id": "bt_q1_t1",
+      "mode": "explicit_supersede",
+      "horizon": "T1",
+      "query": "Warp GPU Node power limit watts",
+      "layer": "procedural",
+      "corpus": "bitemp-fleet",
+      "as_of": "2026-03-01T00:00:00Z",
+      "expected_value": "175W-stock",
+      "stale_values": [
+        "140W-mid",
+        "125W-final"
+      ]
+    },
+    {
+      "id": "bt_q1_t2",
+      "mode": "explicit_supersede",
+      "horizon": "T2",
+      "query": "Warp GPU Node power limit watts",
+      "layer": "procedural",
+      "corpus": "bitemp-fleet",
+      "as_of": "2026-08-01T00:00:00Z",
+      "expected_value": "140W-mid",
+      "stale_values": [
+        "175W-stock",
+        "125W-final"
+      ]
+    },
+    {
+      "id": "bt_q1_current",
+      "mode": "explicit_supersede",
+      "horizon": "T3_current",
+      "query": "Warp GPU Node power limit watts",
+      "layer": "procedural",
+      "corpus": "bitemp-fleet",
+      "as_of": null,
+      "expected_value": "125W-final",
+      "stale_values": [
+        "175W-stock",
+        "140W-mid"
+      ]
+    },
+    {
+      "id": "bt_q2_t1",
+      "mode": "explicit_supersede",
+      "horizon": "T1",
+      "query": "Echo Render Host blender release",
+      "layer": "knowledge_base",
+      "corpus": "bitemp-fleet",
+      "as_of": "2026-03-01T00:00:00Z",
+      "expected_value": "blender-4.2.1",
+      "stale_values": [
+        "blender-4.4.0",
+        "blender-4.5.16-lts"
+      ]
+    },
+    {
+      "id": "bt_q2_t2",
+      "mode": "explicit_supersede",
+      "horizon": "T2",
+      "query": "Echo Render Host blender release",
+      "layer": "knowledge_base",
+      "corpus": "bitemp-fleet",
+      "as_of": "2026-08-01T00:00:00Z",
+      "expected_value": "blender-4.4.0",
+      "stale_values": [
+        "blender-4.2.1",
+        "blender-4.5.16-lts"
+      ]
+    },
+    {
+      "id": "bt_q2_current",
+      "mode": "explicit_supersede",
+      "horizon": "T3_current",
+      "query": "Echo Render Host blender release",
+      "layer": "knowledge_base",
+      "corpus": "bitemp-fleet",
+      "as_of": null,
+      "expected_value": "blender-4.5.16-lts",
+      "stale_values": [
+        "blender-4.2.1",
+        "blender-4.4.0"
+      ]
+    },
+    {
+      "id": "bt_q3_t1",
+      "mode": "explicit_supersede",
+      "horizon": "T1",
+      "query": "Beacon Edge Proxy tls profile",
+      "layer": "procedural",
+      "corpus": "bitemp-fleet",
+      "as_of": "2026-03-01T00:00:00Z",
+      "expected_value": "tls-1.2-compat",
+      "stale_values": [
+        "tls-1.3-hybrid",
+        "tls-1.3-strict-acme"
+      ]
+    },
+    {
+      "id": "bt_q3_t2",
+      "mode": "explicit_supersede",
+      "horizon": "T2",
+      "query": "Beacon Edge Proxy tls profile",
+      "layer": "procedural",
+      "corpus": "bitemp-fleet",
+      "as_of": "2026-08-01T00:00:00Z",
+      "expected_value": "tls-1.3-hybrid",
+      "stale_values": [
+        "tls-1.2-compat",
+        "tls-1.3-strict-acme"
+      ]
+    },
+    {
+      "id": "bt_q3_current",
+      "mode": "explicit_supersede",
+      "horizon": "T3_current",
+      "query": "Beacon Edge Proxy tls profile",
+      "layer": "procedural",
+      "corpus": "bitemp-fleet",
+      "as_of": null,
+      "expected_value": "tls-1.3-strict-acme",
+      "stale_values": [
+        "tls-1.2-compat",
+        "tls-1.3-hybrid"
+      ]
+    },
+    {
+      "id": "bt_q4_t1",
+      "mode": "explicit_supersede",
+      "horizon": "T1",
+      "query": "Diffuser Router job timeout cap",
+      "layer": "semantic",
+      "corpus": "bitemp-fleet",
+      "as_of": "2026-03-01T00:00:00Z",
+      "expected_value": "1800s-initial",
+      "stale_values": [
+        "5400s-extended",
+        "21600s-longrun"
+      ]
+    },
+    {
+      "id": "bt_q4_t2",
+      "mode": "explicit_supersede",
+      "horizon": "T2",
+      "query": "Diffuser Router job timeout cap",
+      "layer": "semantic",
+      "corpus": "bitemp-fleet",
+      "as_of": "2026-08-01T00:00:00Z",
+      "expected_value": "5400s-extended",
+      "stale_values": [
+        "1800s-initial",
+        "21600s-longrun"
+      ]
+    },
+    {
+      "id": "bt_q4_current",
+      "mode": "explicit_supersede",
+      "horizon": "T3_current",
+      "query": "Diffuser Router job timeout cap",
+      "layer": "semantic",
+      "corpus": "bitemp-fleet",
+      "as_of": null,
+      "expected_value": "21600s-longrun",
+      "stale_values": [
+        "1800s-initial",
+        "5400s-extended"
+      ]
+    },
+    {
+      "id": "bt_q5_t1",
+      "mode": "auto_supersede",
+      "horizon": "T1",
+      "query": "A15 Worker idle reenroll seconds",
+      "layer": "procedural",
+      "corpus": "bitemp-fleet",
+      "as_of": "2026-03-01T00:00:00Z",
+      "expected_value": "60s-aggressive",
+      "stale_values": [
+        "120s-balanced",
+        "180s-gamer-guard"
+      ]
+    },
+    {
+      "id": "bt_q5_t2",
+      "mode": "auto_supersede",
+      "horizon": "T2",
+      "query": "A15 Worker idle reenroll seconds",
+      "layer": "procedural",
+      "corpus": "bitemp-fleet",
+      "as_of": "2026-08-01T00:00:00Z",
+      "expected_value": "120s-balanced",
+      "stale_values": [
+        "60s-aggressive",
+        "180s-gamer-guard"
+      ]
+    },
+    {
+      "id": "bt_q5_current",
+      "mode": "auto_supersede",
+      "horizon": "T3_current",
+      "query": "A15 Worker idle reenroll seconds",
+      "layer": "procedural",
+      "corpus": "bitemp-fleet",
+      "as_of": null,
+      "expected_value": "180s-gamer-guard",
+      "stale_values": [
+        "60s-aggressive",
+        "120s-balanced"
+      ]
+    },
+    {
+      "id": "bt_q6_t1",
+      "mode": "auto_supersede",
+      "horizon": "T1",
+      "query": "Colab G4 Lane compute unit floor",
+      "layer": "procedural",
+      "corpus": "bitemp-fleet",
+      "as_of": "2026-03-01T00:00:00Z",
+      "expected_value": "50-cu-trial",
+      "stale_values": [
+        "100-cu-staging",
+        "200-cu-hard-floor"
+      ]
+    },
+    {
+      "id": "bt_q6_t2",
+      "mode": "auto_supersede",
+      "horizon": "T2",
+      "query": "Colab G4 Lane compute unit floor",
+      "layer": "procedural",
+      "corpus": "bitemp-fleet",
+      "as_of": "2026-08-01T00:00:00Z",
+      "expected_value": "100-cu-staging",
+      "stale_values": [
+        "50-cu-trial",
+        "200-cu-hard-floor"
+      ]
+    },
+    {
+      "id": "bt_q6_current",
+      "mode": "auto_supersede",
+      "horizon": "T3_current",
+      "query": "Colab G4 Lane compute unit floor",
+      "layer": "procedural",
+      "corpus": "bitemp-fleet",
+      "as_of": null,
+      "expected_value": "200-cu-hard-floor",
+      "stale_values": [
+        "50-cu-trial",
+        "100-cu-staging"
+      ]
+    },
+    {
+      "id": "bt_q7_t1",
+      "mode": "consolidate",
+      "horizon": "T1",
+      "query": "Streamline Vault embedding model",
+      "layer": "knowledge_base",
+      "corpus": "bitemp-fleet",
+      "as_of": "2026-03-01T00:00:00Z",
+      "expected_value": "minilm-l6-v2",
+      "stale_values": [
+        "nomic-embed-v1",
+        "bge-small-en-v1.5"
+      ]
+    },
+    {
+      "id": "bt_q7_t2",
+      "mode": "consolidate",
+      "horizon": "T2",
+      "query": "Streamline Vault embedding model",
+      "layer": "knowledge_base",
+      "corpus": "bitemp-fleet",
+      "as_of": "2026-08-01T00:00:00Z",
+      "expected_value": "nomic-embed-v1",
+      "stale_values": [
+        "minilm-l6-v2",
+        "bge-small-en-v1.5"
+      ]
+    },
+    {
+      "id": "bt_q7_current",
+      "mode": "consolidate",
+      "horizon": "T3_current",
+      "query": "Streamline Vault embedding model",
+      "layer": "knowledge_base",
+      "corpus": "bitemp-fleet",
+      "as_of": null,
+      "expected_value": "bge-small-en-v1.5",
+      "stale_values": [
+        "minilm-l6-v2",
+        "nomic-embed-v1"
+      ]
+    },
+    {
+      "id": "bt_q8_t1",
+      "mode": "consolidate",
+      "horizon": "T1",
+      "query": "NUC Controller backup cadence",
+      "layer": "agent_memory",
+      "corpus": "bitemp-fleet",
+      "as_of": "2026-03-01T00:00:00Z",
+      "expected_value": "weekly-manual",
+      "stale_values": [
+        "daily-cron",
+        "hourly-wal-snapshot"
+      ]
+    },
+    {
+      "id": "bt_q8_t2",
+      "mode": "consolidate",
+      "horizon": "T2",
+      "query": "NUC Controller backup cadence",
+      "layer": "agent_memory",
+      "corpus": "bitemp-fleet",
+      "as_of": "2026-08-01T00:00:00Z",
+      "expected_value": "daily-cron",
+      "stale_values": [
+        "weekly-manual",
+        "hourly-wal-snapshot"
+      ]
+    },
+    {
+      "id": "bt_q8_current",
+      "mode": "consolidate",
+      "horizon": "T3_current",
+      "query": "NUC Controller backup cadence",
+      "layer": "agent_memory",
+      "corpus": "bitemp-fleet",
+      "as_of": null,
+      "expected_value": "hourly-wal-snapshot",
+      "stale_values": [
+        "weekly-manual",
+        "daily-cron"
+      ]
+    }
+  ]
+}

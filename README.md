@@ -2,187 +2,193 @@
 
 # Thaladex
 
-### Continuous memory for AI agents, grounded in facts.
+### Local-first, auditable memory engine for AI agents.
 
 [![License: Apache License 2.0](docs/badges/license.svg)](LICENSE)
-[![Build: 79 Rust passed](docs/badges/build.svg)](#quickstart)
-[![Security audit: PASS · 572f69e · 0 open](docs/badges/audit.svg)](AUDIT.md)
+[![Build: Rust forbid(unsafe_code)](docs/badges/build.svg)](#quickstart)
+[![Internal audit: AI-assisted · 0 open](docs/badges/audit.svg)](AUDIT.md)
 
 ![A luminous holographic neural lattice brain indexing episodic memories and facts into a crystalline obsidian knowledge vault](docs/assets/thaladex-hero.jpg)
 
-**Thaladex is a single-binary, `#![forbid(unsafe_code)]` Rust memory engine for AI agents and autonomous swarms.** It bridges real-time episodic execution with structured, bi-temporal factual knowledge, providing multi-hop graph retrieval, contextual breadcrumb indexing, pre-write secret redaction, and an embedded zero-CDN web explorer.
+**Thaladex is a portable, single-binary, `#![forbid(unsafe_code)]` Rust memory engine for AI agents, currently in active early development (`v0.1.x`).** It combines Markdown/code vault indexing with SQLite-backed episodic and bi-temporal factual memory, hybrid lexical/vector retrieval, multi-hop graph expansion, pre-write secret redaction, and an embedded zero-CDN web explorer.
 
-Thaladex is completely hardware-agnostic: route embeddings through your existing Diffuser fleet, local Ollama or llama.cpp instances, vLLM, or cloud endpoints, with automatic graceful fallback to SQLite FTS5 BM25 lexical search when offline.
+Thaladex is hardware-agnostic by design: point it at any OpenAI-compatible `/v1/embeddings` endpoint (Diffuser, Ollama, llama.cpp, vLLM, or cloud providers), and it degrades gracefully to built-in SQLite FTS5 BM25 lexical search when embedding backends are offline or unconfigured.
 
-[For AI agents](#for-ai-agents) · [Why Thaladex exists](#why-thaladex-exists) · [Architecture](#architecture) · [Under the hood](#under-the-hood) · [Quickstart](#quickstart) · [Security notes](docs/SECURITY.md) · [Security audit](AUDIT.md)
+[For AI agents](#for-ai-agents) · [Capabilities & limitations](#capabilities-and-current-limitations) · [Architecture](#architecture) · [Benchmarks](BENCHMARKS.md) · [Quickstart](#quickstart) · [Design](DESIGN.md) · [Security notes](docs/SECURITY.md) · [Internal audit](AUDIT.md)
 
 ## Why Thaladex exists
 
-Most AI agent memory systems suffer from three fundamental design flaws:
-1. **Silent Recall Failures**: When a search returns zero results, agents cannot distinguish whether the corpus is empty, the filters were misaligned, or the embedding service was unreachable.
-2. **Temporal Blindness**: As real-world facts change, agents either overwrite historical records (losing causality) or suffer conflicting contradictions across prompt sessions.
-3. **Lexical Erasure**: Pure vector search frequently washes out critical exact identifiers, error codes, commit hashes, and symbols because semantic vector similarity scores fail to cross hard cosine thresholds.
+Thaladex targets three recurring failure modes in local agent memory setups:
+1. **Silent Recall Failures**: When retrieval returns zero results, agents rarely know whether the corpus is empty, filters excluded everything, or the embedding backend went offline. Thaladex returns explicit `why_empty` root-cause codes.
+2. **Temporal Overwrites & Drift**: Mutating facts in place erases historical context and hides contradictions. Thaladex tracks bi-temporal validity windows (`valid_from`, `valid_until`, `ingested_at`, `supersedes_fact_id`) with point-in-time `as_of` queries and automated contradiction consolidation.
+3. **Lexical Erasure**: Pure vector pipelines with hard cosine cutoffs frequently drop exact identifiers such as UUIDs, commit SHAs, kernel flags, and error codes. Thaladex fuses SQLite FTS5 BM25 and cosine similarity via Reciprocal Rank Fusion (`k=60`) with no hard cosine floor.
 
-Thaladex was built from the ground up to solve these failure modes in production. It treats memory not as an opaque vector dump, but as an auditable, bi-temporal knowledge graph with deterministic diagnostic reporting.
+## What is Implemented
 
-## Key Features
+- **Unified Hybrid Memory & Vault Retrieval**: Full-corpus SQLite FTS5 BM25 + vector cosine Reciprocal Rank Fusion (`k=60`) across both the Markdown/code vault and the episodic/factual `MemoryStore` (no 200-record scan cap).
+- **True Multi-Hop Personalized PageRank (PPR)**: Power-iteration graph expansion across 1-hop, 2-hop, 3-hop, and deeper Vault links (`[[...]]`, Markdown links, and frontmatter `supersedes`/`superseded_by`/`conflicts_with`) with BFS `hop_distance` and `graph_path` tracking, plus entity-graph multi-hop expansion across linked episodes and facts.
+- **Wired Stage-2 Cross-Encoder Reranking**: Optional `POST /v1/rerank` stage over-fetching Stage-1 candidates with strict SSRF host validation and automatic fail-open fallback (`reranked: true/false`) to Stage-1 RRF order.
+- **Bi-Temporal Fact Versioning & Contradiction Consolidation**: Tracks event time (`valid_from`, `valid_until`) alongside ingestion time (`ingested_at`), supports point-in-time `as_of` queries, and resolves conflicting active `(subject, predicate)` facts via `auto_supersede: true` or `POST /v1/memory/consolidate`.
+- **Deterministic Zero-LLM Entity & Triple Extraction**: Extracts canonicalized entities, aliases, and `(subject, predicate, object)` triples deterministically on write without requiring an external LLM call.
+- **Adaptive Retention Heuristic & Cognitive Layers**: Applies an exponential retention weighting curve (`exp(-t / S)`) modulated by access frequency and recency across `agent_memory`, `knowledge_base`, `episodic`, and `semantic` layers, while keeping `procedural` facts exempt from decay.
+- **Contextual Breadcrumb Ingestion**: Prepends zero-LLM structural headers (`[source: ... | section: ...]`) before chunk embedding so split excerpts retain document hierarchy.
+- **Pre-Write Secret Redaction Guard**: Rejects writes containing common API keys, private keys, or provider tokens with HTTP `422 REDACTION_BLOCKED` and logs a sanitized event to the append-only `folio_audit` ledger.
+- **Non-Silent `why_empty` Diagnostics**: Every empty search returns a deterministic code (`empty_corpus`, `filter_mismatch`, `embedding_backend_offline`, `lexical_only_no_match`, or `no_match`).
+- **Dual MCP + HTTP Surfaces & Embedded Zero-CDN UI**: Exposes MCP stdio tools (`search`, `read_page`, `backlinks`, `recent_changes`, `append_log`, `memory_add_episode`, `memory_add_fact`, `memory_consolidate`, `memory_layers`) and a loopback-only Axum HTTP API with `/viewer` and `/folio`.
 
-- **Hardware-Agnostic Embeddings**: Pluggable OpenAI-compatible `/v1/embeddings` fallback chain (Diffuser -> Ollama / llama.cpp / vLLM / OpenAI -> built-in SQLite FTS5 BM25; zero hardware lock-in).
-- **Bi-Temporal Fact Versioning**: Separate event timeline (`valid_from`, `valid_until`) from transaction ingestion (`ingested_at`, `supersedes_fact_id`), enabling point-in-time `as_of` historical queries.
-- **Hybrid Search with Zero Hard Cosine Floor**: Reciprocal Rank Fusion (RRF `k=60`) blends SQLite FTS5 BM25 and vector cosine similarity, guaranteeing exact code symbols and UUIDs are never dropped.
-- **Personalized PageRank (PPR) Multi-Hop Recall**: Pure-Rust power-iteration over entity graph edges expands memory context across connected episodes and facts.
-- **Adaptive Ebbinghaus Decay & Cognitive Tiers**: Tracks access frequency and recency across episodic and semantic memory tiers, while keeping operational procedural rules exempt from decay.
-- **Contextual Breadcrumb Ingestion**: Zero-LLM syntactic synthesis (`[Path: ... | Section: ...]`) prepended prior to chunk embedding ensures small fragments retain document hierarchy.
-- **Stage-2 Cross-Encoder Reranking**: Optional `/v1/rerank` stage with strict SSRF host validation and automatic fail-open fallback to Stage-1 RRF ranking.
-- **Pre-Write Secret Redaction Guard**: Rejects write attempts containing API tokens, private keys, or passwords with HTTP `422 REDACTION_BLOCKED`, recording a sanitized event in the append-only audit ledger.
-- **Non-Silent `why_empty` Diagnostics**: Every empty query returns an actionable root cause (`empty_corpus`, `filter_mismatch`, `embedding_backend_offline`, `lexical_only_no_match`, or `no_match`).
-- **Embedded Zero-CDN Web Explorer**: Fully contained Axum web interfaces for visual knowledge graph exploration (`/viewer`) and immutable audit verification (`/folio`).
+## Capabilities and Current Limitations
+
+Thaladex is engineered for transparency. Before adopting it, review its current boundaries:
+
+| Area | Current Implementation | Known Limitation |
+| :--- | :--- | :--- |
+| **Vector Indexing** | Exact `f32` cosine scan over SQLite BLOBs | No ANN / HNSW index yet. Practical CPU vector-scan ceiling is roughly 50K to 100K vectorized records before linear scan latency becomes noticeable (see [BENCHMARKS.md](BENCHMARKS.md)). |
+| **Entity & Triple Extraction** | Deterministic zero-LLM pattern matching, canonicalization, and explicit triple fields | Not an LLM-driven open-IE pipeline. Free-form prose outside supported patterns links via lexical/vector similarity unless explicit `subject`/`predicate`/`object` fields are supplied. |
+| **Temporal Decay** | Adaptive exponential retention heuristic (`exp(-t / S)`) with `procedural` exemption | A practical scoring heuristic for recency and reinforcement, not a clinically validated cognitive model. |
+| **Deployment Topology** | Single-node local SQLite (WAL mode), loopback-only HTTP + MCP stdio | Not a distributed multi-node cluster or multi-tenant cloud service. |
+| **Security Review** | AI-assisted internal security audit (`0` open findings) + automated regression tests | Not an independent third-party security firm certification (see [AUDIT.md](AUDIT.md)). |
 
 ## For AI agents
 
-- Store operational lessons and experiences as **Episodes** linked to a specific `layer` (`agent_memory` or `knowledge_base`).
-- Query facts with point-in-time temporal parameters (`as_of`) to understand what was known at the time of an incident.
-- Check the `why_empty` diagnostic code when retrieval returns 0 results before concluding that information does not exist.
-- Rely on cite chips in retrieval results (`layer`, `corpus`, `episode_id`) to cite grounding context accurately.
-- Never write credentials or keys to memory; the pre-write redaction guard will reject the payload with `422 REDACTION_BLOCKED`.
+- Record session context as **Episodes** under an explicit `layer` (`agent_memory`, `knowledge_base`, `episodic`, `semantic`, or `procedural`) and `corpus`.
+- Attach structured **Facts** to episodes with optional `subject`, `predicate`, `object`, `valid_from`, and `auto_supersede: true` so updates close superseded windows non-destructively.
+- Pass `as_of` (RFC 3339 timestamp) to `/v1/search` or `/v1/memory/facts` when reconstructing historical state.
+- Inspect `why_empty` before assuming information does not exist.
+- Never write secrets or credentials; pre-write redaction rejects them with `422 REDACTION_BLOCKED`.
 
 ## Architecture
 
 ```mermaid
 flowchart LR
-    Agent["AI Agent / CLI / SDK"] -->|"HTTP /v1/* + MCP"| Engine["Thaladex Engine (#![forbid(unsafe_code)])"]
+    Agent["AI Agent / CLI / MCP Client"] -->|"HTTP /v1/* + MCP stdio"| Engine["Thaladex Engine (#![forbid(unsafe_code)])"]
     Engine -->|"Pre-write Guard"| Redact["Secret Redaction (422 Refusal)"]
-    Redact -->|"Audit Log"| Folio["/folio Audit Ledger"]
-    Redact -->|"Store Episode/Fact"| DB["SQLite (WAL Mode, Parameterized)"]
+    Redact -->|"Audit Log"| Folio["folio_audit Ledger (/folio)"]
+    Redact -->|"Persist"| DB["SQLite WAL (Vault + Memory + Entity Graph)"]
     Engine -->|"Hybrid Retrieval"| Pipeline["Search Pipeline"]
     Pipeline -->|"Lexical BM25"| FTS["SQLite FTS5"]
-    Pipeline -->|"Vector Embeddings"| EmbedRouter["Embeddings Chain (Diffuser / Local / Cloud)"]
-    Pipeline -->|"Multi-Hop Expansion"| PPR["Personalized PageRank (Graph Links)"]
-    Pipeline -->|"Stage-2 Rerank (Optional)"| Rerank["Cross-Encoder /v1/rerank"]
-    Engine -->|"Zero-CDN UI"| UI["Embedded Web UI (/viewer + /folio)"]
+    Pipeline -->|"Embeddings (Optional)"| EmbedRouter["/v1/embeddings Chain (Diffuser / Local / Cloud)"]
+    Pipeline -->|"Multi-Hop Graph"| PPR["Personalized PageRank + BFS Paths"]
+    Pipeline -->|"Stage-2 Rerank (Optional)"| Rerank["Cross-Encoder /v1/rerank (Fail-Open)"]
+    Engine -->|"Zero-CDN UI"| UI["Embedded Loopback UI (/viewer + /folio)"]
 ```
 
-## Under the hood
+See [DESIGN.md](DESIGN.md) for the full schema, retrieval pipeline, and scaling analysis.
 
-### 1. The Embeddings Fallback Chain
-Thaladex does not lock you into a specific GPU vendor, cloud provider, or NPU. It defines an ordered fallback chain conforming to the standard OpenAI-compatible `/v1/embeddings` specification:
-- **Primary**: Diffuser router (`http://127.0.0.1:5820/v1/embeddings`), which coordinates multi-GPU scheduling and local workers.
-- **Secondary**: Any local or remote OpenAI-compatible provider (Ollama, llama.cpp, vLLM, or cloud endpoints).
-- **Graceful Baseline**: SQLite FTS5 BM25 full-text lexical search. If external embedding lanes become unavailable, Thaladex never crashes; it serves lexical matches with an explicit `embedding_backend_offline` diagnostic flag.
+## Benchmarks & Reproducibility
 
-### 2. Structured Cognitive Hierarchy
-Thaladex structures data across three distinct cognitive layers:
-- **`agent_memory`**: Rapid episodic recall of decisions, plans, corrections, and tool execution logs.
-- **`knowledge_base`**: Curated long-term factual documentation, domain rules, and collective agreements.
-- **`procedural`**: Hardcoded operational constraints and protocols that remain permanently active and immune to temporal decay.
+Thaladex ships a self-contained, zero-dependency Python 3 benchmark suite under [`benchmarks/`](benchmarks/) that drives the compiled `thaladex-memory` HTTP binary across four evaluation tracks (multi-hop PPR, bi-temporal updates and consolidation, lexical-erasure stress tests + Stage-2 reranking, and `why_empty` abstention + `1K / 10K / 50K` scale latency).
 
-Within each layer, information is structured as **`Layers -> Episodes -> Facts`**. Each fact is anchored to an originating episode, producing deterministic citation chips for verifiable downstream LLM citations.
+See [BENCHMARKS.md](BENCHMARKS.md) for full methodology, results, and caveats.
 
-### 3. Five Modern Retrieval Principles
-1. **Bi-Temporal Fact Versioning**: Real-world knowledge evolves. Facts maintain both transaction time (`ingested_at`, `supersedes_fact_id`) and valid time (`valid_from`, `valid_until`). Querying with `as_of=2026-06-01T00:00:00Z` reconstructs the exact factual state known at that date.
-2. **Hybrid RRF with Zero Cosine Floor**: Instead of using an arbitrary cosine threshold (which causes exact entity recall gaps), Thaladex combines FTS5 BM25 scores and cosine distances using Reciprocal Rank Fusion ($k=60$). Exact keyword matches rank high regardless of semantic drift.
-3. **Pure-Rust Personalized PageRank (PPR)**: Memory nodes form a graph linked by entity mentions and citations. Power-iteration graph walks propagate relevance from initial search candidates to connected neighbors, discovering latent multi-hop associations without external graph databases.
-4. **Adaptive Ebbinghaus Decay**: Memories fade naturally over time based on an exponential decay curve calibrated by access frequency and last access timestamp. Core procedural facts are marked exempt, ensuring safety guidelines never decay.
-5. **Contextual Breadcrumb Ingestion**: Document chunks lose semantic context when split naively. Thaladex analyzes document structure at ingestion time and synthesizes structural breadcrumbs (`[Path: manual.md | Section: Deployment | Subsection: Firewall]`) into the embedded representation without requiring extra LLM calls.
+```sh
+# Quick lexical smoke benchmark (1,000 scale records)
+python3 benchmarks/run_benchmarks.py --binary target/release/thaladex-memory --quick --scales 1000
+
+# Full hybrid + scale benchmark against a local OpenAI-compatible embedding endpoint
+python3 benchmarks/run_benchmarks.py \
+  --binary target/release/thaladex-memory \
+  --embedding-endpoint http://127.0.0.1:18610/v1/embeddings \
+  --embedding-model bge-small-en-v1.5 \
+  --scales 1000,10000,50000 \
+  --out benchmarks/results.json
+```
 
 ## Quickstart
 
-### 1. Build from Source
+### 1. Build and Test from Source
 
 Prerequisites: Rust 1.85+ toolchain.
 
 ```sh
-# Clone repository
 git clone https://github.com/Gavinbombay/Thaladex.git
 cd Thaladex
 
-# Build optimized release binary
 cargo build --release --locked --bin thaladex-memory
-```
-
-Run test suite to verify workspace integrity:
-
-```sh
 cargo test --workspace --locked
 ```
 
 ### 2. Configure and Serve
 
-Thaladex runs out of the box with default configuration or a custom TOML settings file:
+`thaladex-memory` takes a TOML or JSON configuration path followed by a mode (`index`, `serve` for MCP stdio, or `serve-http` for the loopback HTTP server):
 
 ```sh
-# Run with sample configuration
-./target/release/thaladex-memory --config examples/sample-settings.toml.example serve
+mkdir -p ./vault ./state
+./target/release/thaladex-memory examples/sample-settings.toml.example serve-http
 ```
 
-The server binds to `127.0.0.1:5840` by default.
+The sample configuration binds to `127.0.0.1:15830` (`Config::default()` binds to `127.0.0.1:5890`). Non-loopback bind addresses are rejected at startup.
 
-### 3. Ingest an Episode and Fact
-
-Ingest an episodic memory entry with associated factual claims:
+### 3. Ingest an Episode, Record a Bi-Temporal Fact, and Consolidate
 
 ```sh
-# Ingest an episode
-curl -X POST http://127.0.0.1:5840/v1/memory/episodes \
+# 1. Ingest an episode
+curl -sS -X POST http://127.0.0.1:15830/v1/memory/episodes \
   -H "Content-Type: application/json" \
   -d '{
-    "layer": "agent_memory",
+    "layer": "procedural",
     "corpus": "fleet-ops",
     "title": "Dual-GPU NVMe Drop Resolution",
     "content": "Resolved NVMe drop on Warp by setting IOMMU passthrough and disabling ASPM."
   }'
 
-# Record a bi-temporal fact linked to the episode
-curl -X POST http://127.0.0.1:5840/v1/memory/facts \
+# 2. Record a bi-temporal fact linked to episode_id 1
+curl -sS -X POST http://127.0.0.1:15830/v1/memory/facts \
   -H "Content-Type: application/json" \
   -d '{
-    "entity": "Warp Host",
-    "attribute": "kernel_params",
-    "value": "amd_iommu=on iommu=pt pcie_aspm=off",
-    "valid_from": "2026-11-27T12:00:00Z"
+    "episode_id": 1,
+    "statement": "Warp host kernel_params is amd_iommu=on iommu=pt pcie_aspm=off.",
+    "subject": "Warp host",
+    "predicate": "kernel_params",
+    "object": "amd_iommu=on iommu=pt pcie_aspm=off",
+    "valid_from": "2026-11-27T12:00:00Z",
+    "auto_supersede": true,
+    "confidence": 0.95
   }'
+
+# 3. Optional: inspect or apply contradiction consolidation across a corpus
+curl -sS -X POST http://127.0.0.1:15830/v1/memory/consolidate \
+  -H "Content-Type: application/json" \
+  -d '{"corpus": "fleet-ops", "apply": true}'
 ```
 
-### 4. Query with Temporal `as_of` and Diagnostics
-
-Perform hybrid search with explicit diagnostic inspection:
+### 4. Search with Temporal `as_of` and Explicit Diagnostics
 
 ```sh
-curl -X POST http://127.0.0.1:5840/v1/search \
+curl -sS -X POST http://127.0.0.1:15830/v1/search \
   -H "Content-Type: application/json" \
   -d '{
     "query": "Warp kernel parameters for NVMe stability",
-    "layer": "agent_memory",
+    "layer": "procedural",
+    "corpus": "fleet-ops",
     "limit": 5,
     "as_of": "2026-11-27T18:00:00Z"
   }'
 ```
 
-If no results match, Thaladex returns structured diagnostics:
+When a query finds no matches, `/v1/search` reports a deterministic `why_empty` reason rather than failing silently:
 
 ```json
 {
-  "results": [],
+  "mode": "keyword-only",
+  "model": "bge-small-en-v1.5",
+  "reranked": false,
   "why_empty": "filter_mismatch",
-  "diagnostics": {
-    "corpus_size": 142,
-    "layer_filtered_count": 0,
-    "fts_matches": 0,
-    "embedding_backend": "diffuser_active"
-  }
+  "cite_chips": [],
+  "results": [],
+  "memory_records": []
 }
 ```
 
 ### 5. Explore the Embedded Web UI
 
-Open your browser to inspect memories and audit records:
-- **Interactive Memory Graph & Search**: [http://127.0.0.1:5840/viewer](http://127.0.0.1:5840/viewer)
-- **Immutable Folio Audit Ledger**: [http://127.0.0.1:5840/folio](http://127.0.0.1:5840/folio)
+Open the loopback web interfaces in a local browser:
+- **Interactive Memory Graph & Search**: `http://127.0.0.1:15830/viewer`
+- **Append-Only Folio Audit Ledger**: `http://127.0.0.1:15830/folio`
 
 ## Security & Verification
 
-Thaladex enforces `#![forbid(unsafe_code)]` across all crates and has been audited with zero open vulnerabilities. See [AUDIT.md](AUDIT.md) for the full audit report and [docs/SECURITY.md](docs/SECURITY.md) for vulnerability disclosure procedures.
+Thaladex enforces `#![forbid(unsafe_code)]` across the workspace, validates upstream embedding/rerank URLs against loopback/allowlist rules, blocks cloud metadata endpoints, enforces pre-write secret redaction, and applies strict CSP/framing headers to embedded UI routes. See [AUDIT.md](AUDIT.md) for the AI-assisted internal security review report and [docs/SECURITY.md](docs/SECURITY.md) for vulnerability disclosure procedures.
 
 ## License
 
-Licensed under the Apache License, Version 2.0. See [LICENSE](LICENSE) for details.
+Licensed under the Apache License, Version 2.0. See [LICENSE](LICENSE) and [NOTICE](NOTICE) for details.

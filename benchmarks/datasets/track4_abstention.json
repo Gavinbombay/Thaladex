@@ -1,0 +1,109 @@
+{
+  "track": "track4_abstention_and_scale",
+  "description": "Deterministic why_empty diagnostic root-cause accuracy and scale latency/storage benchmark.",
+  "seed_vault_pages": [
+    {
+      "path": "ops/baseline.md",
+      "content": "# Baseline Operations\n\nAlpha telemetry monitoring is active on loopback ports.\n"
+    },
+    {
+      "path": "ops/storage.md",
+      "content": "# Storage Baseline\n\nSQLite WAL mode provides single-file crash-safe persistence.\n"
+    }
+  ],
+  "abstention_cases": [
+    {
+      "id": "abs_01_empty_corpus",
+      "scenario": "empty_vault",
+      "query": "anything at all",
+      "corpus": null,
+      "kind": "all",
+      "expected_why_empty": "empty_corpus"
+    },
+    {
+      "id": "abs_02_empty_corpus_filtered",
+      "scenario": "empty_vault",
+      "query": "missing topic",
+      "corpus": "nonexistent",
+      "kind": "vault",
+      "expected_why_empty": "empty_corpus"
+    },
+    {
+      "id": "abs_03_filter_mismatch_corpus",
+      "scenario": "populated_lexical",
+      "query": "alpha telemetry",
+      "corpus": "nonexistent-corpus-xyz",
+      "kind": "all",
+      "expected_why_empty": "filter_mismatch"
+    },
+    {
+      "id": "abs_04_filter_mismatch_code_kind",
+      "scenario": "populated_lexical",
+      "query": "alpha telemetry",
+      "corpus": null,
+      "kind": "code",
+      "expected_why_empty": "filter_mismatch"
+    },
+    {
+      "id": "abs_05_lexical_only_no_match_1",
+      "scenario": "populated_lexical",
+      "query": "xylophone_quasar_unmatched_9911",
+      "corpus": null,
+      "kind": "all",
+      "expected_why_empty": "lexical_only_no_match"
+    },
+    {
+      "id": "abs_06_lexical_only_no_match_2",
+      "scenario": "populated_lexical",
+      "query": "zephyr_nebula_absent_4422",
+      "corpus": "ops",
+      "kind": "vault",
+      "expected_why_empty": "lexical_only_no_match"
+    },
+    {
+      "id": "abs_07_embedding_offline_1",
+      "scenario": "populated_offline_embedder",
+      "query": "unmatched_offline_token_7711",
+      "corpus": null,
+      "kind": "all",
+      "expected_why_empty": "embedding_backend_offline"
+    },
+    {
+      "id": "abs_08_embedding_offline_2",
+      "scenario": "populated_offline_embedder",
+      "query": "missing_offline_phrase_8822",
+      "corpus": "ops",
+      "kind": "vault",
+      "expected_why_empty": "embedding_backend_offline"
+    },
+    {
+      "id": "abs_09_active_embedder_no_match_1",
+      "scenario": "populated_orthogonal_embedder",
+      "query": "orthogonal_absent_query_omega",
+      "corpus": null,
+      "kind": "all",
+      "expected_why_empty": "no_match"
+    },
+    {
+      "id": "abs_10_active_embedder_no_match_2",
+      "scenario": "populated_orthogonal_embedder",
+      "query": "orthogonal_absent_query_beta",
+      "corpus": "ops",
+      "kind": "vault",
+      "expected_why_empty": "no_match"
+    }
+  ],
+  "scale_config": {
+    "default_scales": [
+      1000,
+      10000,
+      50000
+    ],
+    "quick_scales": [
+      1000
+    ],
+    "needle_count": 10,
+    "latency_probe_count": 30,
+    "vector_dim": 384
+  }
+}
