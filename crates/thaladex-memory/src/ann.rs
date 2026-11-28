@@ -378,7 +378,7 @@ impl AnnIndex {
         }
 
         let inv_scale = 127.0 / max_abs;
-        let slot = self.prepare_slot(key);
+        let Some(slot) = self.prepare_slot(key) else { return; };
         let bin_start = slot * self.words_per_vec;
         let bin_dst = &mut self.binary_words[bin_start..bin_start + self.words_per_vec];
         quantize_binary_into(vec, bin_dst);
@@ -428,7 +428,7 @@ impl AnnIndex {
         }
 
         let inv_scale = 127.0 / max_abs;
-        let slot = self.prepare_slot(key);
+        let Some(slot) = self.prepare_slot(key) else { return false; };
         let bin_start = slot * self.words_per_vec;
         let bin_dst = &mut self.binary_words[bin_start..bin_start + self.words_per_vec];
         let i8_start = slot * self.dim;
@@ -591,9 +591,12 @@ impl AnnIndex {
     }
 
     #[inline]
-    fn prepare_slot(&mut self, key: AnnKey) -> usize {
+    fn prepare_slot(&mut self, key: AnnKey) -> Option<usize> {
         if let Some(&slot) = self.key_to_slot.get(&key) {
-            return slot;
+            return Some(slot);
+        }
+        if self.keys.len() >= MAX_ANN_VECTORS {
+            return None;
         }
         let slot = self.keys.len();
         self.keys.push(key);
@@ -602,7 +605,7 @@ impl AnnIndex {
             .resize(self.binary_words.len() + self.words_per_vec, 0);
         self.int8_vecs.resize(self.int8_vecs.len() + self.dim, 0);
         self.int8_inv_norms.push(0.0);
-        slot
+        Some(slot)
     }
 
     fn stage_a_asymmetric_hamming<F>(
@@ -1011,8 +1014,18 @@ impl AnnRegistry {
             entry.last_access.store(state.tick(), Ordering::Relaxed);
             Arc::clone(&entry.index)
         };
-        if let Ok(mut idx) = index.write() {
-            idx.upsert(key, vec);
+        let exceeded = if let Ok(mut idx) = index.write() {
+            if !idx.contains(key) && idx.len() >= MAX_ANN_VECTORS {
+                true
+            } else {
+                idx.upsert(key, vec);
+                false
+            }
+        } else {
+            false
+        };
+        if exceeded {
+            Self::invalidate(db_path);
         }
     }
 

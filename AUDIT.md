@@ -100,9 +100,9 @@ An independent read-only security audit was executed on commit `7f72732` (`a3115
 - **Rust Engine Result**: `0` confirmed Critical, High, or Medium security vulnerabilities. Verified clean across `#![forbid(unsafe_code)]`, parameterized SQL, bounded batch validation and atomic rollback, memory-block size/redaction/optimistic-versioning checks, capped synonym-pair scans, and bounded LLM response/output handling.
 - **THX-2: Predictable Benchmark Download Temp Files in `benchmarks/external/` (Medium) - FIXED**
   - **Description**: `eval_locomo.py` and `eval_longmemeval.py` previously defaulted to a shared `/tmp/thaladex-ext-datasets` directory and opened a predictable `<dataset>.json.tmp` path with `"wb"`, which could follow a pre-planted symlink on multi-user systems.
-  - **Remediation**: Switched default cache directory to a per-user `0700` directory verified non-symlink and owned by `os.getuid()`, rejected symlink targets, created unique temporary files using `os.open(..., O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, 0o600)`, verified `S_ISREG`, enforced a `256 MiB` download size cap, and atomically replaced targets via `os.replace`.
+  - **Remediation**: Switched default cache directory to a per-user `0700` directory with fail-closed `os.chmod(0o700)` and post-chmod `st_mode & 0o077 == 0` / `st_uid == os.getuid()` verification, rejected symlink targets, created unique temporary files using `os.open(..., O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, 0o600)`, verified `S_ISREG`, enforced a `256 MiB` download size cap, and atomically replaced targets via `os.replace`.
 - **Additional Hardening & Documentation Alignment Applied**:
-  - Added `MAX_ANN_VECTORS = 1_000_000` per-DB cap in `ann.rs` / `memory.rs` so oversized databases cannot exhaust RAM in `AnnRegistry`.
+  - Added `MAX_ANN_VECTORS = 1_000_000` per-DB cap enforced on both cold load (rejecting/skipping cache entry) and incremental `upsert_if_loaded` (evicting cached index to fall back to exact streaming scan) in `ann.rs` / `memory.rs`.
   - Updated `README.md`, `DESIGN.md`, and `AUDIT.md` to reflect the v0.2 quantized ANN architecture and full 13-tool MCP / HTTP route inventory accurately.
 
 ## 4. Baseline Verification Receipts

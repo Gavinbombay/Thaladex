@@ -2980,7 +2980,7 @@ impl MemoryStore {
                             )
                             .unwrap_or(0);
                         if cnt < 0 || cnt as usize > crate::ann::MAX_ANN_VECTORS {
-                            return Ok(());
+                            anyhow::bail!("memory_vectors count exceeds MAX_ANN_VECTORS");
                         }
                         ann.reserve(cnt as usize);
                         let mut load_stmt = self.conn.prepare(
@@ -2996,6 +2996,11 @@ impl MemoryStore {
                             } else {
                                 crate::ann::RECORD_TYPE_FACT
                             };
+                            if !ann.contains((ktype, rid))
+                                && ann.len() >= crate::ann::MAX_ANN_VECTORS
+                            {
+                                anyhow::bail!("memory_vectors exceeded MAX_ANN_VECTORS during load");
+                            }
                             ann.upsert_le_bytes((ktype, rid), blob);
                         }
                         Ok(())

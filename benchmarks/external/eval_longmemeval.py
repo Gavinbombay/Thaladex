@@ -188,10 +188,16 @@ def _prepare_private_cache_dir(cache_dir: Path) -> Path:
         raise ValueError(f"Cache path is not a regular directory: {resolved_cache}")
     if hasattr(os, "getuid") and st.st_uid != os.getuid():
         raise ValueError(f"Refusing to use cache directory owned by another user: {resolved_cache}")
-    try:
-        os.chmod(resolved_cache, 0o700)
-    except OSError:
-        pass
+    os.chmod(resolved_cache, 0o700)
+    st_after = os.lstat(resolved_cache)
+    if not stat.S_ISDIR(st_after.st_mode) or stat.S_ISLNK(st_after.st_mode):
+        raise ValueError(f"Cache path changed or is not a regular directory: {resolved_cache}")
+    if hasattr(os, "getuid") and st_after.st_uid != os.getuid():
+        raise ValueError(f"Cache directory is not owned by current user: {resolved_cache}")
+    if stat.S_IMODE(st_after.st_mode) & 0o077 != 0:
+        raise ValueError(
+            f"Refusing to use non-private cache directory (mode {oct(stat.S_IMODE(st_after.st_mode))}): {resolved_cache}"
+        )
     return resolved_cache
 
 
