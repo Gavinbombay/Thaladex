@@ -129,9 +129,10 @@ fn attach_memory_search(
     if let Some(c) = corpus {
         memory::validate_label(c, "corpus")?;
     }
-    if let Some(ts) = as_of {
-        memory::validate_timestamp(ts, "as_of")?;
-    }
+    let as_of_canon = as_of
+        .map(|ts| memory::validate_timestamp(ts, "as_of"))
+        .transpose()?;
+    let as_of = as_of_canon.as_deref();
     let store = MemoryStore::open(&config.state_root)?;
     let query_vector = if store.has_vectors()? {
         if let Some(cached) = embedder.cached_query_vector(query) {

@@ -26,7 +26,7 @@ pub const MAX_CONTENT_CHARS: usize = 32_768;
 pub const MAX_LABEL_CHARS: usize = 128;
 pub const MAX_TIMESTAMP_CHARS: usize = 64;
 const MAX_FTS_TERM_CHARS: usize = 128;
-const MEMORY_SCHEMA_VERSION: i64 = 2;
+const MEMORY_SCHEMA_VERSION: i64 = 3;
 const EMBED_BATCH_LIMIT: i64 = 500;
 const CONSOLIDATE_ROW_LIMIT: i64 = 5_000;
 const RRF_K: f64 = 60.0;
@@ -790,6 +790,32 @@ impl MemoryStore {
                             let _ = Self::index_fact_entities_and_triple_on(
                                 &tx, fid, &statement, None, None, None, &[],
                             );
+                        }
+                    }
+                }
+
+                if current_ver < 3 {
+                    let ts_rows: Vec<(i64, String, Option<String>)> = {
+                        let mut stmt = tx.prepare(
+                            "SELECT id, valid_from, valid_until FROM facts ORDER BY id ASC",
+                        )?;
+                        stmt.query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
+                            .collect::<std::result::Result<Vec<_>, _>>()?
+                    };
+                    for (fid, vf, vu) in ts_rows {
+                        let new_vf = DateTime::parse_from_rfc3339(&vf)
+                            .map(|d| canonical_utc_rfc3339(d.with_timezone(&Utc)))
+                            .unwrap_or_else(|_| vf.clone());
+                        let new_vu = vu.as_ref().map(|s| {
+                            DateTime::parse_from_rfc3339(s)
+                                .map(|d| canonical_utc_rfc3339(d.with_timezone(&Utc)))
+                                .unwrap_or_else(|_| s.clone())
+                        });
+                        if new_vf != vf || new_vu != vu {
+                            tx.execute(
+                                "UPDATE facts SET valid_from = ?1, valid_until = ?2 WHERE id = ?3",
+                                params![new_vf, new_vu, fid],
+                            )?;
                         }
                     }
                 }
@@ -1754,9 +1780,10 @@ impl MemoryStore {
         as_of: Option<&str>,
         limit: usize,
     ) -> Result<Vec<Fact>> {
-        if let Some(ts) = as_of {
-            validate_timestamp(ts, "as_of")?;
-        }
+        let as_of_canon = as_of
+            .map(|ts| validate_timestamp(ts, "as_of"))
+            .transpose()?;
+        let as_of = as_of_canon.as_deref();
         let mut stmt = self.conn.prepare(
             "SELECT id, episode_id, layer, corpus, statement, confidence, status,
                     valid_from, valid_until, ingested_at, supersedes_fact_id,
@@ -2215,9 +2242,10 @@ impl MemoryStore {
         limit: usize,
     ) -> Result<Vec<Value>> {
         search::validate_query(query)?;
-        if let Some(ts) = as_of {
-            validate_timestamp(ts, "as_of")?;
-        }
+        let as_of_canon = as_of
+            .map(|ts| validate_timestamp(ts, "as_of"))
+            .transpose()?;
+        let as_of = as_of_canon.as_deref();
         if limit == 0 {
             return Ok(Vec::new());
         }
@@ -3421,10 +3449,54 @@ mod tests {
             .unwrap();
         assert_eq!(at_2130.len(), 1);
         assert_eq!(at_2130[0].id, f_tz1.id);
+        // Mixed-offset as_of queries (2026-06-01T02:30:00+05:00 == 2026-05-31T21:30:00Z)
+        let at_2130_offset = store
+            .list_facts(Some("semantic"), Some("tz-test"), None, Some("2026-06-01T02:30:00+05:00"), 10)
+            .unwrap();
+        assert_eq!(at_2130_offset.len(), 1);
+        assert_eq!(at_2130_offset[0].id, f_tz1.id);
+
+        let search_2130_offset = store
+            .search_records_hybrid(
+                "Cluster mode",
+                None,
+                Some("semantic"),
+                Some("tz-test"),
+                Some("2026-06-01T02:30:00+05:00"),
+                10,
+            )
+            .unwrap();
+        let fact_hits_early: Vec<i64> = search_2130_offset
+            .iter()
+            .filter(|h| h["record_type"] == "fact")
+            .map(|h| h["id"].as_i64().unwrap())
+            .collect();
+        assert_eq!(fact_hits_early, vec![f_tz1.id]);
+
         let at_2230 = store
-            .list_facts(Some("semantic"), Some("tz-test"), None, Some("2026-05-31T22:30:00Z"), 10)
+            .list_facts(Some("semantic"), Some("tz-test"), None, Some("2026-06-01T03:30:00+05:00"), 10)
             .unwrap();
         assert_eq!(at_2230.len(), 1);
         assert_eq!(at_2230[0].id, f_tz2.id);
+
+        // Legacy v2 database rows with non-canonical offsets normalize on schema v3 migration.
+        drop(store);
+        {
+            let db_path = tmp.path().join("memory_layers.sqlite");
+            let conn = Connection::open(&db_path).unwrap();
+            conn.execute(
+                "UPDATE facts SET valid_from = '2026-06-01T02:00:00+05:00' WHERE id = ?1",
+                params![f_tz1.id],
+            )
+            .unwrap();
+            conn.pragma_update(None, "user_version", 2_i64).unwrap();
+        }
+        let reopened = MemoryStore::open(tmp.path()).unwrap();
+        let migrated = reopened
+            .list_facts(Some("semantic"), Some("tz-test"), None, Some("2026-05-31T21:30:00Z"), 10)
+            .unwrap();
+        assert_eq!(migrated.len(), 1);
+        assert_eq!(migrated[0].id, f_tz1.id);
+        assert_eq!(migrated[0].valid_from, "2026-05-31T21:00:00.000000000Z");
     }
 }
