@@ -892,6 +892,7 @@ fn extract_triple_deterministic(
 
 pub struct MemoryStore {
     conn: Connection,
+    db_path: PathBuf,
 }
 
 impl MemoryStore {
@@ -902,7 +903,8 @@ impl MemoryStore {
     pub fn open(state_root: &Path) -> Result<Self> {
         std::fs::create_dir_all(state_root)
             .with_context(|| format!("create state dir {}", state_root.display()))?;
-        let mut conn = Connection::open(Self::db_path(state_root))?;
+        let db_path = Self::db_path(state_root);
+        let mut conn = Connection::open(&db_path)?;
         conn.busy_timeout(Duration::from_millis(5_000))?;
         conn.execute_batch(
             "PRAGMA foreign_keys = ON;
@@ -1105,7 +1107,7 @@ impl MemoryStore {
             tx.commit()?;
         }
 
-        Ok(Self { conn })
+        Ok(Self { conn, db_path })
     }
 
     fn record_audit_on(
@@ -1191,7 +1193,34 @@ impl MemoryStore {
              VALUES (?1, ?2, ?3, ?4, ?5)",
             params![record_type, record_id, model.trim(), vec.len() as i64, blob],
         )?;
+        let key_type = if record_type == "episode" {
+            crate::ann::RECORD_TYPE_EPISODE
+        } else {
+            crate::ann::RECORD_TYPE_FACT
+        };
+        crate::ann::AnnRegistry::upsert_if_loaded(
+            &self.db_path,
+            vec.len(),
+            "",
+            (key_type, record_id),
+            vec,
+        );
+        if let Ok(fp) = self.vector_fingerprint(vec.len() as i64) {
+            crate::ann::AnnRegistry::update_fingerprint(&self.db_path, vec.len(), "", fp);
+        }
         Ok(())
+    }
+
+    fn vector_fingerprint(&self, dim: i64) -> Result<(i64, i64, i64)> {
+        let (cnt, max_id): (i64, i64) = self.conn.query_row(
+            "SELECT COUNT(*), COALESCE(MAX(record_id), 0) FROM memory_vectors WHERE dim = ?1",
+            params![dim],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )?;
+        let data_ver: i64 = self
+            .conn
+            .query_row("PRAGMA data_version", [], |r| r.get(0))?;
+        Ok((cnt, max_id, data_ver))
     }
 
     fn model_dimension(&self, model: &str) -> Option<usize> {
@@ -2892,43 +2921,173 @@ impl MemoryStore {
                 }
             };
 
-            {
-                let mut fvec_stmt = self.conn.prepare(
-                    "SELECT mv.record_id, mv.vector
-                     FROM memory_vectors mv
-                     JOIN facts f ON f.id = mv.record_id
-                     WHERE mv.record_type = 'fact'
-                       AND mv.dim = ?1
-                       AND (?2 IS NULL OR f.layer = ?2)
-                       AND (?3 IS NULL OR f.corpus = ?3)
-                       AND (?4 IS NULL OR (f.valid_from <= ?4 AND (f.valid_until IS NULL OR f.valid_until > ?4)))",
-                )?;
-                let mut rows = fvec_stmt.query(params![dim, layer, corpus, as_of])?;
-                while let Some(row) = rows.next()? {
-                    let fid: i64 = row.get(0)?;
-                    let blob = row.get_ref(1)?.as_blob()?;
-                    if let Some(sim) = cosine_similarity_le_bytes(qvec, blob) {
-                        consider(RecordKey::Fact(fid), sim);
+            const ANN_MIN_VECTORS: i64 = 512;
+            let fp = self.vector_fingerprint(dim).unwrap_or((0, 0, 0));
+            let has_filters = layer.is_some() || corpus.is_some() || as_of.is_some();
+            let mut used_ann = false;
+
+            if fp.0 >= ANN_MIN_VECTORS
+                && let Ok(ann_arc) = crate::ann::AnnRegistry::get_or_load(
+                    &self.db_path,
+                    qvec.len(),
+                    "",
+                    fp,
+                    |ann| {
+                        ann.reserve(fp.0.max(0) as usize);
+                        let mut load_stmt = self.conn.prepare(
+                            "SELECT record_type, record_id, vector FROM memory_vectors WHERE dim = ?1",
+                        )?;
+                        let mut rows = load_stmt.query(params![dim])?;
+                        while let Some(row) = rows.next()? {
+                            let rtype: String = row.get(0)?;
+                            let rid: i64 = row.get(1)?;
+                            let blob = row.get_ref(2)?.as_blob()?;
+                            let ktype = if rtype == "episode" {
+                                crate::ann::RECORD_TYPE_EPISODE
+                            } else {
+                                crate::ann::RECORD_TYPE_FACT
+                            };
+                            ann.upsert_le_bytes((ktype, rid), blob);
+                        }
+                        Ok(())
+                    },
+                ) {
+                    let oversample = if has_filters {
+                        (pool_cap * 8).clamp(512, 2048)
+                    } else {
+                        (pool_cap * 2).clamp(256, 1024)
+                    };
+                    let ann_cands = {
+                        let guard = ann_arc
+                            .read()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner);
+                        guard.search_candidates(qvec, pool_cap, oversample)
+                    };
+
+                    // Exact f32 SQLite rescoring for ANN candidates (with metadata/temporal filters).
+                    let mut fact_rescore = self.conn.prepare(
+                        "SELECT mv.vector
+                         FROM memory_vectors mv
+                         JOIN facts f ON f.id = mv.record_id
+                         WHERE mv.record_type = 'fact'
+                           AND mv.record_id = ?1
+                           AND mv.dim = ?2
+                           AND (?3 IS NULL OR f.layer = ?3)
+                           AND (?4 IS NULL OR f.corpus = ?4)
+                           AND (?5 IS NULL OR (f.valid_from <= ?5 AND (f.valid_until IS NULL OR f.valid_until > ?5)))",
+                    )?;
+                    let mut ep_rescore = self.conn.prepare(
+                        "SELECT mv.vector
+                         FROM memory_vectors mv
+                         JOIN episodes e ON e.id = mv.record_id
+                         WHERE mv.record_type = 'episode'
+                           AND mv.record_id = ?1
+                           AND mv.dim = ?2
+                           AND (?3 IS NULL OR e.layer = ?3)
+                           AND (?4 IS NULL OR e.corpus = ?4)",
+                    )?;
+                    let mut matched_filtered = 0usize;
+                    let mut ann_scored_keys: HashSet<RecordKey> = HashSet::new();
+                    for ((ktype, rid), _approx) in ann_cands {
+                        if ktype == crate::ann::RECORD_TYPE_FACT {
+                            let mut rows =
+                                fact_rescore.query(params![rid, dim, layer, corpus, as_of])?;
+                            if let Some(row) = rows.next()? {
+                                let blob = row.get_ref(0)?.as_blob()?;
+                                if let Some(sim) = cosine_similarity_le_bytes(qvec, blob) {
+                                    let k = RecordKey::Fact(rid);
+                                    ann_scored_keys.insert(k);
+                                    consider(k, sim);
+                                    matched_filtered += 1;
+                                }
+                            }
+                        } else {
+                            let mut rows = ep_rescore.query(params![rid, dim, layer, corpus])?;
+                            if let Some(row) = rows.next()? {
+                                let blob = row.get_ref(0)?.as_blob()?;
+                                if let Some(sim) = cosine_similarity_le_bytes(qvec, blob) {
+                                    let k = RecordKey::Episode(rid);
+                                    ann_scored_keys.insert(k);
+                                    consider(k, sim);
+                                    matched_filtered += 1;
+                                }
+                            }
+                        }
                     }
-                }
+                    // Also exact-rescore any lexical hits so exact lexical IDs retain their vector score.
+                    for &lkey in lexical_ranks.keys() {
+                        if ann_scored_keys.contains(&lkey) {
+                            continue;
+                        }
+                        match lkey {
+                            RecordKey::Fact(fid) => {
+                                let mut rows = fact_rescore
+                                    .query(params![fid, dim, layer, corpus, as_of])?;
+                                if let Some(row) = rows.next()? {
+                                    let blob = row.get_ref(0)?.as_blob()?;
+                                    if let Some(sim) = cosine_similarity_le_bytes(qvec, blob) {
+                                        consider(RecordKey::Fact(fid), sim);
+                                    }
+                                }
+                            }
+                            RecordKey::Episode(eid) => {
+                                let mut rows =
+                                    ep_rescore.query(params![eid, dim, layer, corpus])?;
+                                if let Some(row) = rows.next()? {
+                                    let blob = row.get_ref(0)?.as_blob()?;
+                                    if let Some(sim) = cosine_similarity_le_bytes(qvec, blob) {
+                                        consider(RecordKey::Episode(eid), sim);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                    // If selective metadata filters eliminated almost all ANN candidates,
+                    // fall back to exact filtered SQLite streaming scan so zero valid hits are missed.
+                    if !has_filters || matched_filtered >= capped_limit.min(10) {
+                        used_ann = true;
+                    }
             }
 
-            {
-                let mut evec_stmt = self.conn.prepare(
-                    "SELECT mv.record_id, mv.vector
-                     FROM memory_vectors mv
-                     JOIN episodes e ON e.id = mv.record_id
-                     WHERE mv.record_type = 'episode'
-                       AND mv.dim = ?1
-                       AND (?2 IS NULL OR e.layer = ?2)
-                       AND (?3 IS NULL OR e.corpus = ?3)",
-                )?;
-                let mut rows = evec_stmt.query(params![dim, layer, corpus])?;
-                while let Some(row) = rows.next()? {
-                    let eid: i64 = row.get(0)?;
-                    let blob = row.get_ref(1)?.as_blob()?;
-                    if let Some(sim) = cosine_similarity_le_bytes(qvec, blob) {
-                        consider(RecordKey::Episode(eid), sim);
+            if !used_ann {
+                {
+                    let mut fvec_stmt = self.conn.prepare(
+                        "SELECT mv.record_id, mv.vector
+                         FROM memory_vectors mv
+                         JOIN facts f ON f.id = mv.record_id
+                         WHERE mv.record_type = 'fact'
+                           AND mv.dim = ?1
+                           AND (?2 IS NULL OR f.layer = ?2)
+                           AND (?3 IS NULL OR f.corpus = ?3)
+                           AND (?4 IS NULL OR (f.valid_from <= ?4 AND (f.valid_until IS NULL OR f.valid_until > ?4)))",
+                    )?;
+                    let mut rows = fvec_stmt.query(params![dim, layer, corpus, as_of])?;
+                    while let Some(row) = rows.next()? {
+                        let fid: i64 = row.get(0)?;
+                        let blob = row.get_ref(1)?.as_blob()?;
+                        if let Some(sim) = cosine_similarity_le_bytes(qvec, blob) {
+                            consider(RecordKey::Fact(fid), sim);
+                        }
+                    }
+                }
+
+                {
+                    let mut evec_stmt = self.conn.prepare(
+                        "SELECT mv.record_id, mv.vector
+                         FROM memory_vectors mv
+                         JOIN episodes e ON e.id = mv.record_id
+                         WHERE mv.record_type = 'episode'
+                           AND mv.dim = ?1
+                           AND (?2 IS NULL OR e.layer = ?2)
+                           AND (?3 IS NULL OR e.corpus = ?3)",
+                    )?;
+                    let mut rows = evec_stmt.query(params![dim, layer, corpus])?;
+                    while let Some(row) = rows.next()? {
+                        let eid: i64 = row.get(0)?;
+                        let blob = row.get_ref(1)?.as_blob()?;
+                        if let Some(sim) = cosine_similarity_le_bytes(qvec, blob) {
+                            consider(RecordKey::Episode(eid), sim);
+                        }
                     }
                 }
             }
