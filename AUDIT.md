@@ -1,9 +1,11 @@
 # Security Audit: Thaladex Memory Engine
 
 Audit date: 2026-11-27
+Audited commit: `572f69e4f47047c084eac1645a5cfb057ebc9374`
 Target: Thaladex Memory Engine (`thaladex-memory`)
 Engine: Pure-Rust (`#![forbid(unsafe_code)]`)
 Auditor: Antigravity Swarm Security Lane
+Overall Status: PASS (zero open findings)
 
 ## 1. Executive Summary
 
@@ -28,7 +30,7 @@ All identified findings were resolved directly in the codebase and validated wit
 ### SEC-01: DOM-Based XSS in Embedded Loopback UI (High) - FIXED
 - Description: The embedded `/viewer` and `/folio` web interfaces dynamically rendered search excerpts, citations, episode titles, why_empty diagnostic codes, and folio audit logs into `.innerHTML` template literals without HTML entity escaping. An attacker could craft an indexed markdown document containing malicious payload tags (`<img src=x onerror=...>`) that execute in the operator browser upon search or folio inspection.
 - Remediation: Implemented client-side context-aware HTML entity escaping (`esc(s)`) across all dynamic fields in `/viewer` and `/folio`. Configured strict HTTP defense-in-depth headers on all UI routes:
-  - `Content-Security-Policy: default-src 'self' 'unsafe-inline'; object-src 'none'; base-uri 'none'; frame-ancestors 'none';`
+  - `Content-Security-Policy: default-src self unsafe-inline; object-src none; base-uri none; frame-ancestors none;`
   - `X-Content-Type-Options: nosniff`
   - `X-Frame-Options: DENY`
 - Validation: Added end-to-end integration tests in `crates/thaladex-memory/tests/thaladex_features.rs` verifying header enforcement and entity escaping.
@@ -57,7 +59,9 @@ All identified findings were resolved directly in the codebase and validated wit
 
 ## 4. Verification Receipts
 
+- Audited commit SHA: `572f69e4f47047c084eac1645a5cfb057ebc9374`
+- Open findings: `0`
 - `cargo test --workspace --locked`: 79 passed, 0 failed, 1 ignored (opt-in live embeddings test).
-- `cargo clippy --workspace --all-targets -- -D warnings`: PASS (0 warnings).
+- `cargo clippy --workspace --all-targets -- -D warnings`: PASS (0 warnings, `#![forbid(unsafe_code)]`).
 - `crew-scan.py`: 0 raw hits, 0 unruled hits, 0 namegrep hits.
-- Zero em dashes and zero en dashes across documentation and source code.
+- Style check: 0 em dashes and 0 en dashes across documentation and source code.
