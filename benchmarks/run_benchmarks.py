@@ -6,7 +6,7 @@ Uses Python 3 standard library only (zero external packages). Drives the compile
   Track 1: LoCoMo-style Multi-Hop Vault PPR + Conversational/Entity Memory Recall
   Track 2: LongMemEval-style Bi-Temporal Updates, Supersession & Consolidation
   Track 3: Lexical-Erasure & Exact-Identifier Stress Test + Stage-2 Rerank Check
-  Track 4: Abstention `why_empty` Diagnostics, Redaction Guard & Scale (1K/10K/50K)
+  Track 4: Abstention `why_empty` Diagnostics, Redaction Guard & Scale (1K/10K/50K/100K/250K + ANN Parity)
 """
 
 from __future__ import annotations
@@ -283,8 +283,25 @@ def deterministic_unit_vec(seed_text: str, dim: int = 384) -> list[float]:
     return [v / norm for v in vals]
 
 
-def make_scale_embed_server(model_name: str, dim: int = 384) -> LocalMockServer:
-    """Loopback deterministic 384-dim embedder for Track 4b brute-force vector scan latency."""
+def blended_unit_vec(base_vec: list[float], noise_vec: list[float], target_cos: float) -> list[float]:
+    """Build unit vector with exact cosine similarity `target_cos` to `base_vec`."""
+    dot = sum(a * b for a, b in zip(base_vec, noise_vec))
+    ortho = [b - dot * a for a, b in zip(base_vec, noise_vec)]
+    onorm = math.sqrt(sum(x * x for x in ortho)) or 1.0
+    ortho_u = [x / onorm for x in ortho]
+    sin_part = math.sqrt(max(0.0, 1.0 - target_cos * target_cos))
+    out = [target_cos * a + sin_part * o for a, o in zip(base_vec, ortho_u)]
+    norm = math.sqrt(sum(x * x for x in out)) or 1.0
+    return [x / norm for x in out]
+
+
+def make_scale_embed_server(
+    model_name: str,
+    dim: int = 384,
+    extra_query_vecs: dict[str, list[float]] | None = None,
+) -> LocalMockServer:
+    """Loopback deterministic 384-dim embedder for Track 4b vector scale & ANN recall parity."""
+    qmap = extra_query_vecs or {}
 
     class ScaleEmbedHandler(BaseHTTPRequestHandler):
         def log_message(self, format: str, *args: Any) -> None:
@@ -298,14 +315,20 @@ def make_scale_embed_server(model_name: str, dim: int = 384) -> LocalMockServer:
             length = int(self.headers.get("Content-Length", "0"))
             raw = self.rfile.read(length)
             req = json.loads(raw.decode("utf-8"))
-            text = str(req.get("input", ""))
-            key = text
-            for tok in text.split():
-                clean = tok.strip(".,;:")
-                if clean.startswith("scale_needle_"):
-                    key = clean
-                    break
-            vec = deterministic_unit_vec(key, dim)
+            text = str(req.get("input", "")).strip()
+            vec: list[float] | None = qmap.get(text)
+            if vec is None:
+                key = text
+                for tok in text.split():
+                    clean = tok.strip(".,;:")
+                    if clean in qmap:
+                        vec = qmap[clean]
+                        break
+                    if clean.startswith("scale_needle_"):
+                        key = clean
+                        break
+                if vec is None:
+                    vec = deterministic_unit_vec(key, dim)
             out = json.dumps({"model": model_name, "data": [{"index": 0, "embedding": vec}]}).encode("utf-8")
             self.send_response(200)
             self.send_header("Content-Type", "application/json")
@@ -905,7 +928,125 @@ def run_track3_rerank_check(
         except Exception:
             pass
 
+    # Memory Stage-2 Reranker check (verifies memory_records reordering + memory_reranked flag)
+    mem_rr_queries = [
+        {
+            "id": "mrr1",
+            "query": "failover drain threshold",
+            "gold_marker": "Authoritative policy for failover drain threshold",
+            "gold_stmt": "Authoritative policy for failover drain threshold: cap active sessions at 25 before draining.",
+            "distractors": [
+                "Scratchpad notes on failover drain threshold failover drain threshold pending review brainstorming.",
+                "Placeholder meeting agenda about failover drain threshold failover drain threshold placeholder.",
+            ],
+        },
+        {
+            "id": "mrr2",
+            "query": "wal checkpoint cadence",
+            "gold_marker": "Authoritative schedule for wal checkpoint cadence",
+            "gold_stmt": "Authoritative schedule for wal checkpoint cadence: truncate WAL every 1000 frames.",
+            "distractors": [
+                "Scratchpad draft discussing wal checkpoint cadence wal checkpoint cadence pending review.",
+                "Placeholder meeting agenda on wal checkpoint cadence wal checkpoint cadence brainstorming.",
+            ],
+        },
+        {
+            "id": "mrr3",
+            "query": "key rotation grace period",
+            "gold_marker": "Authoritative window for key rotation grace period",
+            "gold_stmt": "Authoritative window for key rotation grace period: retain previous signing key for 24h.",
+            "distractors": [
+                "Scratchpad brainstorming on key rotation grace period key rotation grace period placeholder.",
+                "Pending review meeting agenda for key rotation grace period key rotation grace period.",
+            ],
+        },
+    ]
+    mem_gold_markers = [q["gold_marker"] for q in mem_rr_queries]
+    mem_layer = "agent_memory"
+    mem_corpus = "rerank-mem"
+
+    def _seed_mem_rerank(srv: ThaladexServer) -> None:
+        st, ep = srv.post(
+            "/v1/memory/episodes",
+            {
+                "layer": mem_layer,
+                "corpus": mem_corpus,
+                "title": "Memory reranker fixture episode",
+                "content": "Anchors authoritative vs scratchpad facts for Stage-2 memory rerank verification.",
+                "source": "track3-mem-rerank",
+            },
+        )
+        if st != 201 or not isinstance(ep, dict):
+            raise RuntimeError(f"Memory rerank episode create failed: status={st}")
+        ep_id = int(ep["id"])
+        for mq in mem_rr_queries:
+            for d_stmt in mq["distractors"]:
+                srv.post(
+                    "/v1/memory/facts",
+                    {"episode_id": ep_id, "statement": d_stmt, "confidence": 0.95},
+                )
+            srv.post(
+                "/v1/memory/facts",
+                {"episode_id": ep_id, "statement": mq["gold_stmt"], "confidence": 0.95},
+            )
+
+    mem_baseline_top1 = 0
+    with ThaladexServer(binary, vault_pages=[], endpoints=endpoints, model=model) as srv:
+        _seed_mem_rerank(srv)
+        for mq in mem_rr_queries:
+            st, resp = srv.post(
+                "/v1/search",
+                {"query": mq["query"], "layer": mem_layer, "corpus": mem_corpus, "limit": 5},
+            )
+            if st == 200 and isinstance(resp, dict):
+                m_hits = resp.get("memory_records", [])
+                if m_hits and mq["gold_marker"].lower() in str(m_hits[0].get("excerpt", "")).lower():
+                    mem_baseline_top1 += 1
+
+    mem_mock_srv, mem_mock_stats = make_mock_rerank_server(mem_gold_markers)
+    mem_rerank_top1 = 0
+    mem_reranked_true_count = 0
+    mem_fail_open_ok = False
+    mem_mock_srv.start()
+    try:
+        mem_rr_ep = f"http://127.0.0.1:{mem_mock_srv.port}/v1/rerank"
+        with ThaladexServer(
+            binary,
+            vault_pages=[],
+            endpoints=endpoints,
+            model=model,
+            rerank_endpoint=mem_rr_ep,
+            rerank_model="mock-bge-reranker",
+        ) as srv:
+            _seed_mem_rerank(srv)
+            for mq in mem_rr_queries:
+                st, resp = srv.post(
+                    "/v1/search",
+                    {"query": mq["query"], "layer": mem_layer, "corpus": mem_corpus, "limit": 5},
+                )
+                if st == 200 and isinstance(resp, dict):
+                    m_hits = resp.get("memory_records", [])
+                    if resp.get("memory_reranked") is True:
+                        mem_reranked_true_count += 1
+                    if m_hits and mq["gold_marker"].lower() in str(m_hits[0].get("excerpt", "")).lower():
+                        mem_rerank_top1 += 1
+
+            mem_mock_srv.stop()
+            st, resp = srv.post(
+                "/v1/search",
+                {"query": mem_rr_queries[0]["query"], "layer": mem_layer, "corpus": mem_corpus, "limit": 5},
+            )
+            if st == 200 and isinstance(resp, dict):
+                if len(resp.get("memory_records", [])) > 0 and resp.get("memory_reranked") is not True:
+                    mem_fail_open_ok = True
+    finally:
+        try:
+            mem_mock_srv.stop()
+        except Exception:
+            pass
+
     n = len(rr_queries)
+    mn = len(mem_rr_queries)
     return {
         "query_count": n,
         "baseline_top1_accuracy": round(baseline_top1 / n, 4) if n else 0.0,
@@ -914,6 +1055,15 @@ def run_track3_rerank_check(
         "mock_rerank_requests_received": mock_stats["requests"],
         "stage2_wired": mock_stats["requests"] > 0 and reranked_true_count == n,
         "fail_open_verified": fail_open_ok,
+        "memory_rerank": {
+            "query_count": mn,
+            "baseline_top1_accuracy": round(mem_baseline_top1 / mn, 4) if mn else 0.0,
+            "reranked_top1_accuracy": round(mem_rerank_top1 / mn, 4) if mn else 0.0,
+            "memory_reranked_flag_true_count": mem_reranked_true_count,
+            "mock_rerank_requests_received": mem_mock_stats["requests"],
+            "memory_reranked": mem_mock_stats["requests"] > 0 and mem_reranked_true_count == mn,
+            "fail_open_verified": mem_fail_open_ok,
+        },
     }
 
 
@@ -1035,11 +1185,18 @@ def bulk_seed_remaining_facts(
     populate_vectors: bool,
     vector_model: str,
     vector_dim: int,
-) -> tuple[bool, int]:
-    """Schema-introspecting bulk loader for large scale points (10K / 50K)."""
-    conn = sqlite3.connect(str(db_path), timeout=60.0)
+    ann_probe_count: int = 10,
+) -> tuple[bool, int, dict[str, set[int]], dict[str, list[float]], float]:
+    """Fast chunked schema-introspecting bulk loader supporting up to 100K/250K+ scale."""
+    t0 = time.perf_counter()
+    conn = sqlite3.connect(str(db_path), timeout=120.0)
+    ann_ground_truth: dict[str, set[int]] = {}
+    ann_query_vecs: dict[str, list[float]] = {}
     try:
-        conn.execute("PRAGMA synchronous = NORMAL;")
+        conn.execute("PRAGMA wal_checkpoint(TRUNCATE);")
+        conn.execute("PRAGMA journal_mode = MEMORY;")
+        conn.execute("PRAGMA synchronous = OFF;")
+        conn.execute("PRAGMA cache_size = -65536;")
         conn.execute("PRAGMA temp_store = MEMORY;")
         tables = {
             row[0]
@@ -1050,32 +1207,44 @@ def bulk_seed_remaining_facts(
         now_ts = "2026-11-28T00:00:00Z"
 
         pre_fts_count = conn.execute("SELECT COUNT(*) FROM facts_fts").fetchone()[0] if has_fts else 0
-
-        batch_rows = []
-        for idx in range(start_idx, total_target):
-            topic_mod = idx % 200
-            stmt = (
-                f"Operational telemetry record {idx:06d} for subsystem unit_{topic_mod:03d}: "
-                f"nominal throughput verified at shard bucket_{idx % 37:02d}."
-            )
-            batch_rows.append(
-                (episode_id, layer, corpus, stmt, 0.9, "active", now_ts, None, now_ts, None, 0, now_ts)
-            )
-
         first_new_id = conn.execute("SELECT COALESCE(MAX(id), 0) FROM facts").fetchone()[0] + 1
         vectors_written = 0
-        with conn:
-            if batch_rows:
-                conn.executemany(
-                    """
-                    INSERT INTO facts(
-                        episode_id, layer, corpus, statement, confidence, status,
-                        valid_from, valid_until, ingested_at, supersedes_fact_id,
-                        access_count, last_accessed_at
-                    ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-                    """,
-                    batch_rows,
-                )
+
+        chunk_size = 10_000
+        if start_idx < total_target:
+            with conn:
+                for chunk_start in range(start_idx, total_target, chunk_size):
+                    chunk_end = min(chunk_start + chunk_size, total_target)
+                    batch_rows = [
+                        (
+                            episode_id,
+                            layer,
+                            corpus,
+                            (
+                                f"Operational telemetry record {idx:06d} for subsystem unit_{idx % 200:03d}: "
+                                f"nominal throughput verified at shard bucket_{idx % 37:02d}."
+                            ),
+                            0.95,
+                            "active",
+                            now_ts,
+                            None,
+                            now_ts,
+                            None,
+                            0,
+                            now_ts,
+                        )
+                        for idx in range(chunk_start, chunk_end)
+                    ]
+                    conn.executemany(
+                        """
+                        INSERT INTO facts(
+                            episode_id, layer, corpus, statement, confidence, status,
+                            valid_from, valid_until, ingested_at, supersedes_fact_id,
+                            access_count, last_accessed_at
+                        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+                        """,
+                        batch_rows,
+                    )
 
                 if has_fts:
                     post_fts_count = conn.execute("SELECT COUNT(*) FROM facts_fts").fetchone()[0]
@@ -1085,42 +1254,95 @@ def bulk_seed_remaining_facts(
                             (first_new_id,),
                         )
 
-            if populate_vectors and has_vectors:
+        if populate_vectors and has_vectors:
+            # Reset lexical-phase access_count bumps so every fact has uniform retention during ANN parity probes
+            with conn:
+                conn.execute("UPDATE facts SET access_count = 0, last_accessed_at = valid_from")
+            min_id, max_id = conn.execute("SELECT COALESCE(MIN(id), 0), COALESCE(MAX(id), 0) FROM facts").fetchone()
+            if max_id >= min_id and max_id > 0:
                 existing_ids = {
                     r[0]
                     for r in conn.execute(
                         "SELECT record_id FROM memory_vectors WHERE record_type = 'fact'"
                     ).fetchall()
                 }
-                all_facts = conn.execute("SELECT id, statement FROM facts ORDER BY id ASC").fetchall()
-                distractor_blobs = [
-                    struct.pack(f"<{vector_dim}f", *deterministic_unit_vec(f"distractor_pool_{k}", vector_dim))
-                    for k in range(64)
-                ]
-                vec_rows = []
-                for fid, stmt in all_facts:
-                    if fid in existing_ids:
-                        continue
-                    needle_tok = None
+                needle_map: dict[int, str] = {}
+                for fid, stmt in conn.execute(
+                    "SELECT id, statement FROM facts WHERE statement LIKE '%scale_needle_%'"
+                ).fetchall():
                     for tok in str(stmt).split():
                         clean = tok.strip(".,;:")
                         if clean.startswith("scale_needle_"):
-                            needle_tok = clean
+                            needle_map[int(fid)] = clean
                             break
-                    if needle_tok is not None:
-                        blob = struct.pack(f"<{vector_dim}f", *deterministic_unit_vec(needle_tok, vector_dim))
-                    else:
-                        blob = distractor_blobs[fid % len(distractor_blobs)]
-                    vec_rows.append(("fact", fid, vector_model, vector_dim, blob))
-                if vec_rows:
-                    conn.executemany(
-                        "INSERT OR REPLACE INTO memory_vectors(record_type, record_id, model, dim, vector) VALUES (?, ?, ?, ?, ?)",
-                        vec_rows,
-                    )
-                    vectors_written = len(vec_rows)
 
+                pool_size = 1024
+                pool_vecs = [deterministic_unit_vec(f"distractor_pool_{k}", vector_dim) for k in range(pool_size)]
+                pool_blobs = [struct.pack(f"<{vector_dim}f", *v) for v in pool_vecs]
+
+                planted_blobs: dict[int, bytes] = {}
+                candidate_ids = [
+                    fid for fid in range(max_id, max(min_id - 1, max_id - (ann_probe_count * 25) - 50), -1)
+                    if fid not in needle_map
+                ]
+                cursor_pos = 0
+                for p_idx in range(ann_probe_count):
+                    if cursor_pos + 20 > len(candidate_ids):
+                        break
+                    probe_key = f"ann_parity_probe_{p_idx:02d}"
+                    q_vec = deterministic_unit_vec(f"ann_parity_query_{p_idx:02d}", vector_dim)
+                    ann_query_vecs[probe_key] = q_vec
+                    top10_ids: set[int] = set()
+                    for r in range(10):
+                        fid = candidate_ids[cursor_pos]
+                        cursor_pos += 1
+                        target_cos = 0.99 - (0.02 * r)
+                        n_vec = deterministic_unit_vec(f"ann_noise_{p_idx}_{r}", vector_dim)
+                        p_vec = blended_unit_vec(q_vec, n_vec, target_cos)
+                        planted_blobs[fid] = struct.pack(f"<{vector_dim}f", *p_vec)
+                        top10_ids.add(fid)
+                    for h in range(10):
+                        fid = candidate_ids[cursor_pos]
+                        cursor_pos += 1
+                        target_cos = 0.76 - (0.015 * h)
+                        n_vec = deterministic_unit_vec(f"ann_hard_{p_idx}_{h}", vector_dim)
+                        h_vec = blended_unit_vec(q_vec, n_vec, target_cos)
+                        planted_blobs[fid] = struct.pack(f"<{vector_dim}f", *h_vec)
+                    ann_ground_truth[probe_key] = top10_ids
+
+                with conn:
+                    all_fids_cur = conn.execute("SELECT id FROM facts ORDER BY id ASC")
+                    while True:
+                        fid_rows = all_fids_cur.fetchmany(chunk_size)
+                        if not fid_rows:
+                            break
+                        vec_batch: list[tuple[str, int, str, int, bytes]] = []
+                        for (fid_val,) in fid_rows:
+                            fid = int(fid_val)
+                            if fid in existing_ids and fid not in planted_blobs:
+                                continue
+                            if fid in planted_blobs:
+                                blob = planted_blobs[fid]
+                            elif fid in needle_map:
+                                blob = struct.pack(
+                                    f"<{vector_dim}f",
+                                    *deterministic_unit_vec(needle_map[fid], vector_dim),
+                                )
+                            else:
+                                blob = pool_blobs[fid % pool_size]
+                            vec_batch.append(("fact", fid, vector_model, vector_dim, blob))
+                        if vec_batch:
+                            conn.executemany(
+                                "INSERT OR REPLACE INTO memory_vectors(record_type, record_id, model, dim, vector) VALUES (?, ?, ?, ?, ?)",
+                                vec_batch,
+                            )
+                            vectors_written += len(vec_batch)
+
+        conn.execute("PRAGMA journal_mode = WAL;")
+        conn.execute("PRAGMA synchronous = NORMAL;")
         conn.execute("PRAGMA wal_checkpoint(TRUNCATE);")
-        return has_vectors, vectors_written
+        elapsed_s = round(time.perf_counter() - t0, 2)
+        return has_vectors, vectors_written, ann_ground_truth, ann_query_vecs, elapsed_s
     finally:
         conn.close()
 
@@ -1139,7 +1361,9 @@ def run_track4b_scale(
     corpus = "scale-bench"
 
     for n_records in scales:
-        workdir = Path(tempfile.mkdtemp(prefix=f"thaladex_scale_{n_records}_"))
+        # Use /var/tmp on Linux for large (>=50K) scale DBs to avoid small /tmp tmpfs quotas
+        scale_tmp_base = "/var/tmp" if (n_records >= 50_000 and os.path.isdir("/var/tmp") and os.access("/var/tmp", os.W_OK)) else None
+        workdir = Path(tempfile.mkdtemp(prefix=f"thaladex_scale_{n_records}_", dir=scale_tmp_base))
         try:
             with ThaladexServer(binary, vault_pages=[], endpoints=[], model=model, existing_dir=workdir) as srv:
                 status, ep = srv.post(
@@ -1186,7 +1410,7 @@ def run_track4b_scale(
                                         f"Operational telemetry record {idx:06d} for subsystem unit_{idx % 200:03d}: "
                                         f"nominal throughput verified at shard bucket_{idx % 37:02d}."
                                     ),
-                                    "confidence": 0.9,
+                                    "confidence": 0.95,
                                 }
                             ).encode("utf-8")
                             conn.request(
@@ -1212,8 +1436,9 @@ def run_track4b_scale(
 
                 db_path = workdir / "state" / "memory_layers.sqlite"
                 has_vectors_table = False
+                fact_seed_s = 0.0
                 if n_records > needle_count + http_batch:
-                    has_vectors_table, _ = bulk_seed_remaining_facts(
+                    has_vectors_table, _, _, _, fact_seed_s = bulk_seed_remaining_facts(
                         db_path=db_path,
                         episode_id=ep_id,
                         start_idx=needle_count + http_batch,
@@ -1264,7 +1489,7 @@ def run_track4b_scale(
 
             vector_bench: dict[str, Any] = {"ran": False, "reason": "skipped_or_no_memory_vectors_table"}
             if run_vector_scan and has_vectors_table:
-                _, vec_written = bulk_seed_remaining_facts(
+                _, vec_written, ann_gt, ann_qvecs, vec_seed_s = bulk_seed_remaining_facts(
                     db_path=workdir / "state" / "memory_layers.sqlite",
                     episode_id=ep_id,
                     start_idx=n_records,
@@ -1276,7 +1501,7 @@ def run_track4b_scale(
                     vector_dim=vector_dim,
                 )
                 vector_db_mib = sqlite_footprint_mib(workdir / "state")
-                with make_scale_embed_server(model, vector_dim) as vec_ep_srv:
+                with make_scale_embed_server(model, vector_dim, extra_query_vecs=ann_qvecs) as vec_ep_srv:
                     ep_url = f"http://127.0.0.1:{vec_ep_srv.port}/v1/embeddings"
                     with ThaladexServer(
                         binary,
@@ -1299,11 +1524,34 @@ def run_track4b_scale(
                                 hits = resp.get("memory_records", [])
                                 if any(q_text in str(h.get("excerpt", "")) for h in hits):
                                     v_needle_hits += 1
+
+                        ann_recalls: list[float] = []
+                        ann_latencies: list[float] = []
+                        for probe_key, exact_top10 in sorted(ann_gt.items()):
+                            t0 = time.perf_counter()
+                            st, resp = srv_vec.post(
+                                "/v1/search",
+                                {"query": probe_key, "layer": layer, "corpus": corpus, "limit": 10},
+                            )
+                            ann_latencies.append((time.perf_counter() - t0) * 1000.0)
+                            if st == 200 and isinstance(resp, dict):
+                                fact_ids = [
+                                    int(h["id"])
+                                    for h in resp.get("memory_records", [])
+                                    if h.get("record_type") == "fact" and "id" in h
+                                ][:10]
+                                ann_recalls.append(len(set(fact_ids) & exact_top10) / float(len(exact_top10)))
+
                 vector_bench = {
                     "ran": True,
                     "vector_dim": vector_dim,
                     "vectors_populated": vec_written,
+                    "vector_seed_seconds": vec_seed_s,
                     "needle_recall_at_10": round(v_needle_hits / len(needles), 4),
+                    "ann_recall_at_10_vs_exact": round(statistics.mean(ann_recalls), 4) if ann_recalls else 0.0,
+                    "ann_probe_count": len(ann_recalls),
+                    "ann_probe_p50_ms": round(percentile(ann_latencies, 50), 2),
+                    "ann_probe_p95_ms": round(percentile(ann_latencies, 95), 2),
                     "p50_ms": round(percentile(v_latencies, 50), 2),
                     "p95_ms": round(percentile(v_latencies, 95), 2),
                     "p99_ms": round(percentile(v_latencies, 99), 2),
@@ -1315,6 +1563,7 @@ def run_track4b_scale(
                     "records": n_records,
                     "http_write_batch_size": written_http,
                     "http_writes_per_sec": http_writes_per_sec,
+                    "fact_bulk_seed_seconds": fact_seed_s,
                     "oldest_needle_recall_at_5": round(needle_hits / len(needles), 4),
                     "lexical_p50_ms": round(percentile(probe_latencies, 50), 2),
                     "lexical_p95_ms": round(percentile(probe_latencies, 95), 2),
@@ -1407,12 +1656,19 @@ def format_markdown_summary(report: dict[str, Any]) -> str:
             f"{hyb3['memory']['exact_id_recall_at_5']:.3f} | {hyb3['memory']['paraphrase_recall_at_5']:.3f} |"
         )
     rr = t3["stage2_rerank_check"]
+    mrr = rr.get("memory_rerank", {})
     lines.append("")
     lines.append(
-        f"- Stage-2 Mock `/v1/rerank`: baseline Top-1 = `{rr['baseline_top1_accuracy']:.3f}`, "
+        f"- Stage-2 Vault Mock `/v1/rerank`: baseline Top-1 = `{rr['baseline_top1_accuracy']:.3f}`, "
         f"reranked Top-1 = `{rr['reranked_top1_accuracy']:.3f}`, wired = `{rr['stage2_wired']}`, "
         f"fail-open = `{rr['fail_open_verified']}`"
     )
+    if mrr:
+        lines.append(
+            f"- Stage-2 Memory Mock `/v1/rerank`: baseline Top-1 = `{mrr['baseline_top1_accuracy']:.3f}`, "
+            f"reranked Top-1 = `{mrr['reranked_top1_accuracy']:.3f}`, memory_reranked = `{mrr['memory_reranked']}`, "
+            f"fail-open = `{mrr['fail_open_verified']}`"
+        )
     lines.append("")
 
     t4a = report["track4_abstention"]
@@ -1422,17 +1678,18 @@ def format_markdown_summary(report: dict[str, Any]) -> str:
         f"(`{t4a['why_empty_accuracy']:.3f}`) | Pre-write redaction 422 guard: `{t4a['redaction_guard_422_verified']}`"
     )
     lines.append("")
-    lines.append("| Records | Oldest-Needle R@5 | HTTP Writes/s | Lexical p50 (ms) | Lexical p95 (ms) | SQLite Lexical (MiB) | 384d Vector p50 (ms) | 384d Vector p95 (ms) | SQLite + Vectors (MiB) |")
-    lines.append("| :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |")
+    lines.append("| Records | Oldest-Needle R@5 | HTTP Writes/s | Lexical p50 (ms) | Lexical p95 (ms) | SQLite Lexical (MiB) | 384d Vector p50 (ms) | 384d Vector p95 (ms) | ANN R@10 vs Exact | SQLite + Vectors (MiB) |")
+    lines.append("| :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |")
     for row in report["track4_scale"]:
         vb = row["vector_scan_384d"]
         vp50 = f"{vb['p50_ms']:.2f}" if vb.get("ran") else "n/a"
         vp95 = f"{vb['p95_ms']:.2f}" if vb.get("ran") else "n/a"
+        vann = f"{vb['ann_recall_at_10_vs_exact']:.4f}" if vb.get("ran") else "n/a"
         vmb = f"{vb['sqlite_db_mib_with_vectors']:.2f}" if vb.get("ran") else "n/a"
         lines.append(
             f"| {row['records']:,} | {row['oldest_needle_recall_at_5']:.3f} | {row['http_writes_per_sec']:.1f} | "
             f"{row['lexical_p50_ms']:.2f} | {row['lexical_p95_ms']:.2f} | {row['sqlite_db_mib_lexical']:.2f} | "
-            f"{vp50} | {vp95} | {vmb} |"
+            f"{vp50} | {vp95} | {vann} | {vmb} |"
         )
     lines.append("")
     return "\n".join(lines)
@@ -1470,7 +1727,7 @@ def main() -> int:
         "--scales",
         type=str,
         default=None,
-        help="Comma-separated record counts for Track 4 scale benchmark (default: 1000,10000,50000).",
+        help="Comma-separated record counts for Track 4 scale benchmark (default: 1000,10000,50000; supports 100000,250000).",
     )
     parser.add_argument(
         "--quick",
