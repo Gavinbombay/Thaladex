@@ -1,11 +1,12 @@
 use crate::{
     chunk::Kind,
+    config::Config,
     embedding::Embedder,
     index::{Index, Page},
 };
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 
 pub const MAX_QUERY_CHARS: usize = 2048;
 
@@ -48,6 +49,14 @@ impl KindFilter {
 
 fn rank_order(a: &(usize, f64), b: &(usize, f64)) -> std::cmp::Ordering {
     b.1.total_cmp(&a.1).then(a.0.cmp(&b.0))
+}
+
+fn edge_priority(kind: &str) -> u8 {
+    match kind {
+        "superseded_by" | "supersedes" => 0,
+        "conflicts_with" => 1,
+        _ => 2,
+    }
 }
 
 /// BM25 and cosine are ranked independently, then fused by reciprocal rank.
@@ -101,6 +110,27 @@ pub fn search_with_options(
     let query_vector = embedder.embed_query(query, index.dimension)?;
     Ok(search_with_vector(
         index,
+        None,
+        query,
+        query_vector.as_deref(),
+        embedder.has_endpoints(),
+        limit,
+        opts,
+    ))
+}
+
+pub fn search_with_config(
+    index: &Index,
+    config: &Config,
+    embedder: &Embedder,
+    query: &str,
+    limit: usize,
+    opts: &SearchOptions,
+) -> anyhow::Result<Value> {
+    let query_vector = embedder.embed_query(query, index.dimension)?;
+    Ok(search_with_vector(
+        index,
+        Some(config),
         query,
         query_vector.as_deref(),
         embedder.has_endpoints(),
@@ -115,13 +145,22 @@ fn matches_corpus(path: &str, corpus: Option<&str>) -> bool {
         Some(c) => {
             let norm = path.to_ascii_lowercase();
             let needle = c.to_ascii_lowercase();
-            norm.starts_with(&format!("{needle}/")) || norm.contains(&format!("/{needle}/")) || norm == needle
+            norm.starts_with(&format!("{needle}/"))
+                || norm.contains(&format!("/{needle}/"))
+                || norm == needle
         }
     }
 }
 
+struct ExpansionMeta<'a> {
+    edge: &'a crate::chunk::Edge,
+    hop_distance: usize,
+    graph_path: &'a [String],
+}
+
 fn search_with_vector(
     index: &Index,
+    config: Option<&Config>,
     query: &str,
     query_vector: Option<&[f32]>,
     endpoints_configured: bool,
@@ -129,6 +168,7 @@ fn search_with_vector(
     opts: &SearchOptions,
 ) -> Value {
     let kind = opts.kind;
+    let effective_limit = limit.min(100);
     let (mut lexical, fts_populated) = match crate::store::lexical(index, query) {
         Ok(rows) => {
             let populated = !rows.is_empty() || crate::store::fts_populated(index).unwrap_or(false);
@@ -172,58 +212,175 @@ fn search_with_vector(
         }
     }
     fused.sort_by(rank_order);
-    let primary: Vec<_> = fused.into_iter().take(limit.min(100)).collect();
+
+    let rerank_cfg = config.filter(|c| {
+        c.rerank_endpoint
+            .as_deref()
+            .is_some_and(|ep| !ep.trim().is_empty())
+    });
+    let (primary, reranked): (Vec<(usize, f64, Option<f64>)>, bool) =
+        if let Some(cfg) = rerank_cfg
+            && effective_limit > 0
+            && !fused.is_empty()
+        {
+            let overfetch = effective_limit.saturating_mul(3).clamp(10, 100);
+            let candidates: Vec<(usize, f64)> = fused.into_iter().take(overfetch).collect();
+            let docs: Vec<String> = candidates
+                .iter()
+                .map(|(i, _)| {
+                    let c = &index.chunks[*i];
+                    crate::chunk::contextual_breadcrumb(&c.path, &c.heading_path, &c.text)
+                })
+                .collect();
+            let model = cfg
+                .rerank_model
+                .as_deref()
+                .filter(|s| !s.trim().is_empty())
+                .unwrap_or("bge-reranker");
+            if let Some(ranked) = crate::rerank::rerank_documents(
+                cfg,
+                cfg.rerank_endpoint.as_deref(),
+                model,
+                query,
+                &docs,
+                effective_limit,
+            ) {
+                let mut ordered = Vec::with_capacity(effective_limit.min(candidates.len()));
+                let mut used = HashSet::with_capacity(ranked.len());
+                for cand in ranked {
+                    if ordered.len() >= effective_limit {
+                        break;
+                    }
+                    if used.insert(cand.index) {
+                        let (chunk_idx, rrf_score) = candidates[cand.index];
+                        ordered.push((chunk_idx, rrf_score, Some(cand.score)));
+                    }
+                }
+                for (idx, &(chunk_idx, rrf_score)) in candidates.iter().enumerate() {
+                    if ordered.len() >= effective_limit {
+                        break;
+                    }
+                    if used.insert(idx) {
+                        ordered.push((chunk_idx, rrf_score, None));
+                    }
+                }
+                (ordered, true)
+            } else {
+                (
+                    candidates
+                        .into_iter()
+                        .take(effective_limit)
+                        .map(|(i, s)| (i, s, None))
+                        .collect(),
+                    false,
+                )
+            }
+        } else {
+            (
+                fused
+                    .into_iter()
+                    .take(effective_limit)
+                    .map(|(i, s)| (i, s, None))
+                    .collect(),
+                false,
+            )
+        };
+
     let mut results: Vec<_> = primary
         .iter()
-        .map(|(i, score)| result(index, *i, *score, None))
+        .map(|(i, score, rerank_score)| result(index, *i, *score, None, *rerank_score))
         .collect();
-    let seed_paths: std::collections::HashSet<_> = primary
-        .iter()
-        .map(|(i, _)| index.chunks[*i].path.as_str())
-        .collect();
-    let mut seed_weights = HashMap::new();
-    for (i, score) in &primary {
-        *seed_weights
-            .entry(index.chunks[*i].path.clone())
-            .or_insert(0.0) += score.max(0.001);
-    }
-    let graph_edges: Vec<(String, String)> = index
-        .edges
-        .iter()
-        .map(|e| (e.source.clone(), e.target.clone()))
-        .collect();
-    let ppr_scores = crate::ppr::personalized_pagerank(&graph_edges, &seed_weights, 0.85, 15);
-    let mut expanded = std::collections::HashSet::new();
-    let mut expansion_edges: Vec<_> = index.edges.iter().collect();
-    expansion_edges.sort_by_key(|e| match e.kind.as_str() {
-        "superseded_by" | "supersedes" => 0,
-        "conflicts_with" => 1,
-        _ => 2,
-    });
-    for edge in expansion_edges {
-        if !kind.matches(Kind::Vault) || limit == 0 {
-            break;
+
+    if kind.matches(Kind::Vault) && effective_limit > 0 && !primary.is_empty() {
+        let mut ordered_seeds: Vec<&str> = Vec::new();
+        let mut seed_paths: HashSet<&str> = HashSet::new();
+        let mut seed_weights: HashMap<String, f64> = HashMap::new();
+        for (i, score, _) in &primary {
+            let c = &index.chunks[*i];
+            if c.kind != Kind::Vault {
+                continue;
+            }
+            if seed_paths.insert(c.path.as_str()) {
+                ordered_seeds.push(c.path.as_str());
+            }
+            *seed_weights.entry(c.path.clone()).or_insert(0.0) += score.max(0.001);
         }
-        let target = if seed_paths.contains(edge.source.as_str()) {
-            &edge.target
-        } else if seed_paths.contains(edge.target.as_str()) {
-            &edge.source
-        } else {
-            continue;
-        };
-        if !seed_paths.contains(target.as_str())
-            && let Some(i) = index
-                .chunks
+        if !ordered_seeds.is_empty() {
+            let eligible_edges: Vec<&crate::chunk::Edge> = index
+                .edges
                 .iter()
-                .position(|c| c.kind == Kind::Vault && c.path == *target)
-            && expanded.insert(target.clone())
-        {
-            results.push(result(index, i, ppr_scores.get(target).copied().unwrap_or(0.0), Some(edge)));
-            if expanded.len() >= limit.min(100) {
-                break;
+                .filter(|e| {
+                    matches_corpus(&e.source, opts.corpus.as_deref())
+                        && matches_corpus(&e.target, opts.corpus.as_deref())
+                })
+                .collect();
+            let graph_edges: Vec<(String, String)> = eligible_edges
+                .iter()
+                .map(|e| (e.source.clone(), e.target.clone()))
+                .collect();
+            let ppr_scores =
+                crate::ppr::personalized_pagerank(&graph_edges, &seed_weights, 0.85, 15);
+            let bfs_edges: Vec<(&str, &str, u8)> = eligible_edges
+                .iter()
+                .map(|e| (e.source.as_str(), e.target.as_str(), edge_priority(&e.kind)))
+                .collect();
+            let bfs_paths = crate::ppr::bfs_shortest_paths(&bfs_edges, &ordered_seeds);
+
+            let mut first_vault_chunk: HashMap<&str, usize> = HashMap::new();
+            for (i, c) in index.chunks.iter().enumerate() {
+                if c.kind == Kind::Vault && matches_corpus(&c.path, opts.corpus.as_deref()) {
+                    first_vault_chunk.entry(c.path.as_str()).or_insert(i);
+                }
+            }
+
+            let mut candidates: Vec<(u8, f64, usize, String, usize, crate::ppr::GraphPathInfo)> =
+                Vec::new();
+            for (target_path, path_info) in bfs_paths {
+                if seed_paths.contains(target_path.as_str()) {
+                    continue;
+                }
+                let Some(&chunk_idx) = first_vault_chunk.get(target_path.as_str()) else {
+                    continue;
+                };
+                let ppr_score = ppr_scores.get(&target_path).copied().unwrap_or(0.0);
+                let edge = eligible_edges[path_info.incoming_edge_index];
+                let tier = if path_info.hop_distance == 1 {
+                    edge_priority(&edge.kind)
+                } else {
+                    2
+                };
+                if ppr_score <= 0.0 && tier >= 2 {
+                    continue;
+                }
+                candidates.push((
+                    tier,
+                    ppr_score,
+                    path_info.hop_distance,
+                    target_path,
+                    chunk_idx,
+                    path_info,
+                ));
+            }
+            candidates.sort_by(|a, b| {
+                a.0.cmp(&b.0)
+                    .then_with(|| b.1.total_cmp(&a.1))
+                    .then_with(|| a.2.cmp(&b.2))
+                    .then_with(|| a.3.cmp(&b.3))
+            });
+            for (_, ppr_score, _, _, chunk_idx, path_info) in
+                candidates.into_iter().take(effective_limit)
+            {
+                let edge = eligible_edges[path_info.incoming_edge_index];
+                let meta = ExpansionMeta {
+                    edge,
+                    hop_distance: path_info.hop_distance,
+                    graph_path: &path_info.graph_path,
+                };
+                results.push(result(index, chunk_idx, ppr_score, Some(meta), None));
             }
         }
     }
+
     let mode = match (query_vector.is_some(), fts_populated) {
         (true, true) => "hybrid",
         (true, false) => "vector-only",
@@ -263,6 +420,7 @@ fn search_with_vector(
     json!({
         "mode": mode,
         "model": index.model,
+        "reranked": reranked,
         "why_empty": why_empty,
         "cite_chips": cite_chips,
         "results": results
@@ -350,7 +508,7 @@ fn salience(index: &Index, page: &Page) -> f64 {
         .iter()
         .filter(|e| e.target == page.path)
         .map(|e| &e.source)
-        .collect::<std::collections::HashSet<_>>()
+        .collect::<HashSet<_>>()
         .len() as f64;
     let status = if matches!(meta.status.as_deref(), Some("superseded" | "retired")) {
         0.1
@@ -359,7 +517,13 @@ fn salience(index: &Index, page: &Page) -> f64 {
     };
     priority * status * (0.5 + 0.5 * 2.0_f64.powf(-age / 180.0)) * (1.0 + backlinks.ln_1p() * 0.1)
 }
-fn result(index: &Index, i: usize, score: f64, edge: Option<&crate::chunk::Edge>) -> Value {
+fn result(
+    index: &Index,
+    i: usize,
+    score: f64,
+    expansion: Option<ExpansionMeta<'_>>,
+    rerank_score: Option<f64>,
+) -> Value {
     let c = &index.chunks[i];
     let page = index
         .pages
@@ -374,12 +538,39 @@ fn result(index: &Index, i: usize, score: f64, edge: Option<&crate::chunk::Edge>
         .iter()
         .filter(|e| matches!(e.kind.as_str(), "supersedes" | "superseded_by"))
         .collect();
-    json!({"path":c.path,"kind":c.kind,"score":score,"citation":format!("{}:{}-{}",c.path,c.start_line,c.end_line),"start_line":c.start_line,"end_line":c.end_line,"heading_path":c.heading_path,"excerpt":c.text,"graph_expanded":edge.is_some(),"linking_edge":edge,"conflicts":page.map(conflicts).unwrap_or_default(),"relationships":relationships,"supersessions":supersessions,"metadata":page.map(|p|&p.metadata)})
+    let mut obj = json!({
+        "path": c.path,
+        "kind": c.kind,
+        "score": score,
+        "citation": format!("{}:{}-{}", c.path, c.start_line, c.end_line),
+        "start_line": c.start_line,
+        "end_line": c.end_line,
+        "heading_path": c.heading_path,
+        "excerpt": c.text,
+        "graph_expanded": expansion.is_some(),
+        "linking_edge": expansion.as_ref().map(|e| e.edge),
+        "conflicts": page.map(conflicts).unwrap_or_default(),
+        "relationships": relationships,
+        "supersessions": supersessions,
+        "metadata": page.map(|p| &p.metadata)
+    });
+    if let Some(map) = obj.as_object_mut() {
+        if let Some(exp) = expansion {
+            map.insert("hop_distance".to_string(), json!(exp.hop_distance));
+            map.insert("graph_path".to_string(), json!(exp.graph_path));
+        }
+        if let Some(rs) = rerank_score {
+            map.insert("rerank_score".to_string(), json!(rs));
+        }
+    }
+    obj
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::fs;
+    use tempfile::TempDir;
 
     #[test]
     fn query_limit_counts_unicode_characters() {
@@ -387,5 +578,94 @@ mod tests {
             assert!(validate_query(&ch.to_string().repeat(MAX_QUERY_CHARS)).is_ok());
             assert!(validate_query(&ch.to_string().repeat(MAX_QUERY_CHARS + 1)).is_err());
         }
+    }
+
+    #[test]
+    fn multi_hop_ppr_expansion_retrieves_2hop_and_3hop_and_respects_corpus() {
+        let dir = TempDir::new().unwrap();
+        let vault = dir.path().join("vault");
+        let state = dir.path().join("state");
+        fs::create_dir_all(vault.join("alpha")).unwrap();
+        fs::create_dir_all(vault.join("beta")).unwrap();
+        fs::create_dir_all(&state).unwrap();
+
+        fs::write(vault.join("a.md"), "# A\nseedtoken_multihop [[b]]").unwrap();
+        fs::write(vault.join("b.md"), "# B\nhop one [[c]]").unwrap();
+        fs::write(vault.join("c.md"), "# C\nhop two [[d]]").unwrap();
+        fs::write(vault.join("d.md"), "# D\nhop three leaf").unwrap();
+        fs::write(vault.join("isolated.md"), "# Isolated\nunrelated page").unwrap();
+
+        fs::write(
+            vault.join("alpha/a.md"),
+            "# Alpha A\ncorpus_seed_token [next](b.md)",
+        )
+        .unwrap();
+        fs::write(
+            vault.join("alpha/b.md"),
+            "# Alpha B\ninside alpha [out](../beta/outside.md)",
+        )
+        .unwrap();
+        fs::write(vault.join("beta/outside.md"), "# Beta\noutside corpus").unwrap();
+
+        let cfg = Config {
+            vault_root: vault,
+            state_root: state,
+            ..Config::default()
+        };
+        let index = crate::index::build(&cfg).unwrap();
+        let embedder = Embedder::new(&cfg).unwrap();
+
+        let res = search_with_config(
+            &index,
+            &cfg,
+            &embedder,
+            "seedtoken_multihop",
+            10,
+            &SearchOptions::default(),
+        )
+        .unwrap();
+        assert_eq!(res["reranked"], false);
+        let hits = res["results"].as_array().unwrap();
+        assert_eq!(hits[0]["path"], "a.md");
+        assert_eq!(hits[0]["graph_expanded"], false);
+
+        let b = hits.iter().find(|h| h["path"] == "b.md").expect("1-hop b.md");
+        let c = hits.iter().find(|h| h["path"] == "c.md").expect("2-hop c.md");
+        let d = hits.iter().find(|h| h["path"] == "d.md").expect("3-hop d.md");
+        assert!(hits.iter().all(|h| h["path"] != "isolated.md"));
+
+        assert_eq!(b["graph_expanded"], true);
+        assert_eq!(b["hop_distance"], 1);
+        assert_eq!(b["graph_path"], json!(["a.md", "b.md"]));
+
+        assert_eq!(c["graph_expanded"], true);
+        assert_eq!(c["hop_distance"], 2);
+        assert_eq!(c["graph_path"], json!(["a.md", "b.md", "c.md"]));
+
+        assert_eq!(d["graph_expanded"], true);
+        assert_eq!(d["hop_distance"], 3);
+        assert_eq!(d["graph_path"], json!(["a.md", "b.md", "c.md", "d.md"]));
+
+        assert!(b["score"].as_f64().unwrap() > c["score"].as_f64().unwrap());
+        assert!(c["score"].as_f64().unwrap() > d["score"].as_f64().unwrap());
+        assert!(d["score"].as_f64().unwrap() > 0.0);
+
+        let corpus_res = search_with_config(
+            &index,
+            &cfg,
+            &embedder,
+            "corpus_seed_token",
+            10,
+            &SearchOptions {
+                kind: KindFilter::Vault,
+                layer: None,
+                corpus: Some("alpha".to_string()),
+            },
+        )
+        .unwrap();
+        let corpus_hits = corpus_res["results"].as_array().unwrap();
+        assert!(corpus_hits.iter().any(|h| h["path"] == "alpha/a.md"));
+        assert!(corpus_hits.iter().any(|h| h["path"] == "alpha/b.md" && h["hop_distance"] == 1));
+        assert!(corpus_hits.iter().all(|h| h["path"] != "beta/outside.md"));
     }
 }

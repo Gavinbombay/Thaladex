@@ -1,6 +1,7 @@
 use crate::config::Config;
 use serde::{Deserialize, Serialize};
 use serde_json::json;
+use std::collections::HashSet;
 use std::io::Read;
 
 #[derive(Debug, Clone, Deserialize)]
@@ -32,7 +33,7 @@ pub fn rerank_documents(
     top_n: usize,
 ) -> Option<Vec<RerankCandidate>> {
     let ep = endpoint.filter(|s| !s.trim().is_empty())?;
-    if documents.is_empty() || config.validate_rerank_endpoint(ep).is_err() {
+    if documents.is_empty() || top_n == 0 || config.validate_rerank_endpoint(ep).is_err() {
         return None;
     }
     let client = reqwest::blocking::Client::builder()
@@ -75,12 +76,20 @@ pub fn rerank_documents(
         return None;
     }
     out.sort_by(|a, b| b.score.total_cmp(&a.score).then(a.index.cmp(&b.index)));
+    let mut seen = HashSet::with_capacity(out.len());
+    out.retain(|cand| seen.insert(cand.index));
+    out.truncate(top_n.min(documents.len()));
+    if out.is_empty() {
+        return None;
+    }
     Some(out)
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    use std::io::{BufRead, BufReader, Write};
+    use std::net::TcpListener;
 
     #[test]
     fn reranker_fails_open_when_unconfigured_or_untrusted() {
@@ -98,5 +107,57 @@ mod tests {
             )
             .is_none()
         );
+        assert!(rerank_documents(&cfg, Some("http://127.0.0.1:1/v1/rerank"), "bge-reranker", "q", &docs, 0).is_none());
+    }
+
+    #[test]
+    fn reranker_deduplicates_sorts_and_truncates_from_loopback_server() {
+        let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+        let addr = listener.local_addr().unwrap();
+        let handle = std::thread::spawn(move || {
+            let (mut stream, _) = listener.accept().unwrap();
+            let mut reader = BufReader::new(stream.try_clone().unwrap());
+            let mut content_len = 0usize;
+            loop {
+                let mut line = String::new();
+                reader.read_line(&mut line).unwrap();
+                if line == "\r\n" || line.is_empty() {
+                    break;
+                }
+                if let Some(rest) = line.to_ascii_lowercase().strip_prefix("content-length:") {
+                    content_len = rest.trim().parse().unwrap_or(0);
+                }
+            }
+            let mut body = vec![0u8; content_len];
+            reader.read_exact(&mut body).unwrap();
+            let payload = json!({
+                "results": [
+                    {"index": 2, "relevance_score": 0.95},
+                    {"index": 2, "relevance_score": 0.40},
+                    {"index": 0, "relevance_score": 0.80},
+                    {"index": 1, "relevance_score": 0.10},
+                    {"index": 99, "relevance_score": 1.0}
+                ]
+            })
+            .to_string();
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                payload.len(),
+                payload
+            );
+            stream.write_all(resp.as_bytes()).unwrap();
+        });
+
+        let cfg = Config::default();
+        let docs = vec!["first".into(), "second".into(), "third".into()];
+        let ep = format!("http://{addr}/v1/rerank");
+        let ranked = rerank_documents(&cfg, Some(&ep), "bge-reranker", "query", &docs, 2)
+            .expect("loopback reranker should succeed");
+        handle.join().unwrap();
+        assert_eq!(ranked.len(), 2);
+        assert_eq!(ranked[0].index, 2);
+        assert_eq!(ranked[0].score, 0.95);
+        assert_eq!(ranked[1].index, 0);
+        assert_eq!(ranked[1].score, 0.80);
     }
 }

@@ -79,8 +79,23 @@ pub(crate) fn call_with_build(
                 })
                 .transpose()?
                 .unwrap_or_default();
+            let layer = args
+                .get("layer")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .map(ToString::to_string);
+            let corpus = args
+                .get("corpus")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .map(ToString::to_string);
+            let opts = search::SearchOptions {
+                kind,
+                layer,
+                corpus,
+            };
             let index = index::load(config).or_else(|_| build(config))?;
-            search::search_filtered(&index, &Embedder::new(config)?, query, limit, kind)
+            search::search_with_config(&index, config, &Embedder::new(config)?, query, limit, &opts)
         }
         "backlinks" | "recent_changes" => {
             let index = index::load(config).or_else(|_| build(config))?;

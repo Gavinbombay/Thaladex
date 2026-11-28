@@ -982,7 +982,7 @@ fn salience_priority_recency_centrality_and_retirement_affect_ranking() {
     assert!(score("low.md") > score("retired.md"));
 }
 #[test]
-fn graph_expansion_is_one_hop_and_surfaces_relationships() {
+fn graph_expansion_is_multi_hop_ppr_and_surfaces_relationships() {
     let (_t, config) = setup();
     fs::write(config.vault_root.join("seed.md"),"---\nsuperseded_by: replacement\nconflicts_with: [dispute]\ntags: [policy]\n---\n# Seed\nexpandneedle\nCONFLICT: explicit claim\n[[support]]").unwrap();
     fs::write(
@@ -1019,8 +1019,21 @@ fn graph_expansion_is_one_hop_and_surfaces_relationships() {
         let hit = hits.iter().find(|v| v["path"] == path).unwrap();
         assert_eq!(hit["graph_expanded"], true);
         assert!(hit["linking_edge"].is_object());
+        assert_eq!(hit["hop_distance"], 1);
+        assert_eq!(hit["graph_path"], json!(["seed.md", path]));
     }
-    assert!(!hits.iter().any(|v| v["path"] == "secondhop.md"));
+    let second = hits
+        .iter()
+        .find(|v| v["path"] == "secondhop.md")
+        .expect("2-hop page should be expanded via PPR");
+    assert_eq!(second["graph_expanded"], true);
+    assert!(second["linking_edge"].is_object());
+    assert_eq!(second["hop_distance"], 2);
+    assert_eq!(
+        second["graph_path"],
+        json!(["seed.md", "support.md", "secondhop.md"])
+    );
+    assert!(second["score"].as_f64().unwrap() > 0.0);
     assert!(
         hits[0]["conflicts"]
             .as_array()
@@ -1035,6 +1048,7 @@ fn graph_expansion_is_one_hop_and_surfaces_relationships() {
     )
     .unwrap();
     assert_eq!(narrow["results"][1]["path"], "replacement.md");
+    assert_eq!(narrow["results"][1]["hop_distance"], 1);
 }
 #[test]
 fn markdown_relative_and_wiki_alias_links_resolve() {
