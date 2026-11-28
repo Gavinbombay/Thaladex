@@ -37,7 +37,7 @@ Thaladex targets three recurring failure modes in local agent memory setups:
 - **Contextual Breadcrumb Ingestion**: Prepends zero-LLM structural headers (`[source: ... | section: ...]`) before chunk embedding so split excerpts retain document hierarchy.
 - **Pre-Write Secret Redaction Guard**: Rejects writes containing common API keys, private keys, or provider tokens with HTTP `422 REDACTION_BLOCKED` and logs a sanitized event to the append-only `folio_audit` ledger.
 - **Non-Silent `why_empty` Diagnostics**: Every empty search returns a deterministic code (`empty_corpus`, `filter_mismatch`, `embedding_backend_offline`, `lexical_only_no_match`, or `no_match`).
-- **Dual MCP + HTTP Surfaces & Embedded Zero-CDN UI**: Exposes MCP stdio tools (`search`, `read_page`, `backlinks`, `recent_changes`, `append_log`, `memory_add_episode`, `memory_add_fact`, `memory_consolidate`, `memory_layers`) and a loopback-only Axum HTTP API with `/viewer` and `/folio`.
+- **Dual MCP + HTTP Surfaces & Embedded Zero-CDN UI**: Exposes MCP stdio tools (`search`, `read_page`, `backlinks`, `recent_changes`, `append_log`, `memory_add_episode`, `memory_add_fact`, `memory_consolidate`, `memory_layers`, `memory_block_get`, `memory_block_set`, `memory_sleep`, `memory_ingest_batch`) and a loopback-only Axum HTTP API with `/viewer` and `/folio`.
 
 ## Capabilities and Current Limitations
 
@@ -45,7 +45,7 @@ Thaladex is engineered for transparency. Before adopting it, review its current 
 
 | Area | Current Implementation | Known Limitation |
 | :--- | :--- | :--- |
-| **Vector Indexing** | Exact `f32` cosine scan over SQLite BLOBs | No ANN / HNSW index yet. Practical CPU vector-scan ceiling is roughly 50K to 100K vectorized records before linear scan latency becomes noticeable (see [BENCHMARKS.md](BENCHMARKS.md)). |
+| **Vector Indexing** | Cached pure-Rust two-stage quantized ANN (Binary CSA + symmetric `i8`) with exact `f32` SQLite rescoring (`src/ann.rs`) | In-memory ANN is capped at `1,000,000` vectors per DB (`MAX_ANN_VECTORS`) and `16` cached DBs (`MAX_CACHED_DBS`); benchmarked through `250,000` x 384d (`98.19 ms` p50, `1.0000` R@10 vs exact). Multi-million-record corpora will need disk-backed ANN/sharding (see [BENCHMARKS.md](BENCHMARKS.md)). |
 | **Entity & Triple Extraction** | Deterministic zero-LLM pattern matching, canonicalization, and explicit triple fields | Not an LLM-driven open-IE pipeline. Free-form prose outside supported patterns links via lexical/vector similarity unless explicit `subject`/`predicate`/`object` fields are supplied. |
 | **Temporal Decay** | Adaptive exponential retention heuristic (`exp(-t / S)`) with `procedural` exemption | A practical scoring heuristic for recency and reinforcement, not a clinically validated cognitive model. |
 | **Deployment Topology** | Single-node local SQLite (WAL mode), loopback-only HTTP + MCP stdio | Not a distributed multi-node cluster or multi-tenant cloud service. |

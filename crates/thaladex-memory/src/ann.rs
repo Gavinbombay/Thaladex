@@ -32,6 +32,7 @@ pub const RECORD_TYPE_FACT: u8 = 1;
 
 /// Maximum number of database indexes kept warm simultaneously in [`AnnRegistry`].
 pub const MAX_CACHED_DBS: usize = 16;
+pub const MAX_ANN_VECTORS: usize = 1_000_000;
 
 /// Max dimension where `dim * 127 * 127` is guaranteed to fit in `i32` without overflow.
 const I32_SAFE_MAX_DIM: usize = 65_536;

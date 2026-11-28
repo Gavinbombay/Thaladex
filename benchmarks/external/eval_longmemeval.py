@@ -29,7 +29,9 @@ import math
 import os
 import platform
 import re
+import secrets
 import shutil
+import stat
 import socket
 import sqlite3
 import statistics
@@ -45,7 +47,7 @@ from typing import Any
 
 
 REPO_ROOT = Path(__file__).resolve().parent.parent.parent
-DEFAULT_CACHE_DIR = Path("/tmp/thaladex-ext-datasets")
+DEFAULT_CACHE_DIR = Path(tempfile.gettempdir()) / f"thaladex-ext-datasets-{os.getuid()}"
 
 LONGMEMEVAL_URLS: dict[str, tuple[str, str]] = {
     "oracle": (
@@ -164,30 +166,89 @@ def parse_lme_date(raw: str | None) -> str:
     return "2023-01-01T00:00:00Z"
 
 
-def ensure_dataset(cache_dir: Path, split: str) -> tuple[Path, str]:
+MAX_DOWNLOAD_BYTES = 256 * 1024 * 1024
+
+
+def _prepare_private_cache_dir(cache_dir: Path) -> Path:
+    if cache_dir.is_symlink():
+        raise ValueError(f"Refusing to use symlinked cache directory: {cache_dir}")
     resolved_cache = cache_dir.resolve()
     try:
         resolved_cache.relative_to(REPO_ROOT.resolve())
         raise ValueError(
             f"Refusing to download external dataset inside git repository: {resolved_cache}. "
-            "Use a cache directory outside the repo (default: /tmp/thaladex-ext-datasets)."
+            "Use a private cache directory outside the repo."
         )
     except ValueError as exc:
         if "Refusing to download" in str(exc):
             raise
+    resolved_cache.mkdir(parents=True, exist_ok=True, mode=0o700)
+    st = os.lstat(resolved_cache)
+    if not stat.S_ISDIR(st.st_mode) or stat.S_ISLNK(st.st_mode):
+        raise ValueError(f"Cache path is not a regular directory: {resolved_cache}")
+    if hasattr(os, "getuid") and st.st_uid != os.getuid():
+        raise ValueError(f"Refusing to use cache directory owned by another user: {resolved_cache}")
+    try:
+        os.chmod(resolved_cache, 0o700)
+    except OSError:
+        pass
+    return resolved_cache
 
+
+def _safe_download_to(url: str, target: Path, user_agent: str, timeout: int) -> None:
+    if target.is_symlink():
+        raise ValueError(f"Refusing to overwrite symlinked dataset target: {target}")
+    tmp_name = f".{target.name}.{os.getpid()}.{secrets.token_hex(12)}.tmp"
+    tmp_path = target.parent / tmp_name
+    flags = os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0)
+    fd = os.open(tmp_path, flags, 0o600)
+    try:
+        st = os.fstat(fd)
+        if not stat.S_ISREG(st.st_mode):
+            raise ValueError(f"Temporary download path is not a regular file: {tmp_path}")
+        req = urllib.request.Request(url, headers={"User-Agent": user_agent})
+        written = 0
+        with os.fdopen(fd, "wb") as out:
+            fd = -1
+            with urllib.request.urlopen(req, timeout=timeout) as resp:
+                while True:
+                    chunk = resp.read(65536)
+                    if not chunk:
+                        break
+                    written += len(chunk)
+                    if written > MAX_DOWNLOAD_BYTES:
+                        raise ValueError(f"Download exceeded {MAX_DOWNLOAD_BYTES} byte limit")
+                    out.write(chunk)
+            out.flush()
+        if target.is_symlink():
+            raise ValueError(f"Refusing to replace symlinked dataset target: {target}")
+        os.replace(tmp_path, target)
+    except BaseException:
+        if fd >= 0:
+            try:
+                os.close(fd)
+            except OSError:
+                pass
+        try:
+            tmp_path.unlink()
+        except OSError:
+            pass
+        raise
+
+
+def ensure_dataset(cache_dir: Path, split: str) -> tuple[Path, str]:
+    resolved_cache = _prepare_private_cache_dir(cache_dir)
     url, filename = LONGMEMEVAL_URLS[split]
-    resolved_cache.mkdir(parents=True, exist_ok=True)
     target = resolved_cache / filename
-    if target.exists() and target.stat().st_size > 1024:
-        return target, url
+    if target.is_symlink():
+        raise ValueError(f"Refusing to read symlinked dataset file: {target}")
+    if target.exists():
+        st = os.lstat(target)
+        if stat.S_ISREG(st.st_mode) and st.st_size > 1024:
+            return target, url
 
     print(f"Downloading LongMemEval ({split}) to {target} ...", flush=True)
-    tmp_path = target.with_suffix(".json.tmp")
-    req = urllib.request.Request(url, headers={"User-Agent": "thaladex-eval-longmemeval/1.0"})
-    with urllib.request.urlopen(req, timeout=300) as resp, tmp_path.open("wb") as out:
-        shutil.copyfileobj(resp, out)
-    tmp_path.replace(target)
+    _safe_download_to(url, target, "thaladex-eval-longmemeval/1.0", 300)
     return target, url
 
 

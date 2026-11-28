@@ -50,12 +50,12 @@ Thaladex is a single-binary, pure-Rust (`#![forbid(unsafe_code)]`) local-first m
   - Every episode and fact write passes through `redaction::check_secrets` before persistence. Blocked payloads return HTTP `422 REDACTION_BLOCKED` and append a sanitized entry to `folio_audit`.
 
 ### 2.5 Dual Surfaces (`mcp.rs`, `http.rs`, `ui.rs`)
-- **MCP Stdio (`serve`)**: JSON-RPC 2.0 over stdin/stdout (1 MiB line cap) exposing `search` (with `layer`, `corpus`, `as_of`, and `memory_records`), `read_page`, `backlinks`, `recent_changes`, `append_log`, `memory_add_episode`, `memory_add_fact`, `memory_consolidate`, and `memory_layers`.
+- **MCP Stdio (`serve`)**: JSON-RPC 2.0 over stdin/stdout (1 MiB line cap) exposing `search` (with `layer`, `corpus`, `as_of`, and `memory_records`), `read_page`, `backlinks`, `recent_changes`, `append_log`, `memory_add_episode`, `memory_add_fact`, `memory_consolidate`, `memory_layers`, `memory_block_get`, `memory_block_set`, `memory_sleep`, and `memory_ingest_batch`.
 - **HTTP API & Embedded UI (`serve-http`)**: Loopback-only Axum server (`1 MiB` request body limit, bounded TCP connection semaphore, bounded concurrent work permits, per-request timeout) serving REST routes plus zero-CDN `/viewer` and `/folio` pages with strict CSP (`frame-ancestors 'none'`), `nosniff`, `X-Frame-Options: DENY`, and client-side HTML entity escaping.
 
 ## 3. Scaling Boundaries & Non-Goals
 
-- **Brute-Force Vector Scan Ceiling**: Both vault chunks and `memory_vectors` perform exact linear `f32` cosine scans in Rust. At 384 dimensions (`1.5 KiB` raw per vector), exact scanning is sub-10 ms for a few thousand records and stays practical up to roughly `50,000` to `100,000` records on a modern multi-core CPU, after which SQLite BLOB loading and linear dot products become the latency bottleneck. An optional ANN/HNSW index is a future milestone once corpus sizes exceed this envelope.
+- **Quantized ANN & Multi-Million Scale Envelope**: Vault chunks use exact `f32` cosine scoring, while `memory_vectors` uses the cached pure-Rust two-stage quantized ANN index (`src/ann.rs`, capped at `MAX_ANN_VECTORS = 1_000_000` per DB and `MAX_CACHED_DBS = 16`) with exact `f32` SQLite rescoring and `O(1)` `memory_meta.vec_gen` trigger invalidation. Benchmarked through `250,000` x 384d records (`98.19 ms` p50, `1.0000` R@10 vs exact); corpora exceeding `1,000,000` vectorized records fall back to bounded streaming scan until disk-backed ANN/sharding is added.
 - **Zero-LLM Extraction Scope**: Entity/triple extraction is intentionally deterministic and offline-capable. Complex multi-clause narratives without explicit triple fields are still indexed by FTS5 and embeddings, but will not automatically synthesize arbitrary open-IE relations.
 - **Single-Node Concurrency**: SQLite WAL supports concurrent readers with serialized writers. High-concurrency multi-writer workloads across separate hosts are out of scope for the embedded SQLite engine.
 

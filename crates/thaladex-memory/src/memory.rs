@@ -913,11 +913,19 @@ impl MemoryStore {
 
         let user_version: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
         if user_version < MEMORY_SCHEMA_VERSION {
-            // WAL mode must be set outside a transaction.
-            conn.execute_batch("PRAGMA journal_mode = WAL;")?;
-            let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
-            let current_ver: i64 = tx.query_row("PRAGMA user_version", [], |r| r.get(0))?;
-            if current_ver < MEMORY_SCHEMA_VERSION {
+            static SCHEMA_INIT_LOCK: std::sync::OnceLock<std::sync::Mutex<()>> =
+                std::sync::OnceLock::new();
+            let _init_guard = SCHEMA_INIT_LOCK
+                .get_or_init(|| std::sync::Mutex::new(()))
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let recheck_ver: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
+            if recheck_ver < MEMORY_SCHEMA_VERSION {
+                // WAL mode must be set outside a transaction; serialized under SCHEMA_INIT_LOCK.
+                conn.execute_batch("PRAGMA journal_mode = WAL;")?;
+                let tx = conn.transaction_with_behavior(TransactionBehavior::Immediate)?;
+                let current_ver: i64 = tx.query_row("PRAGMA user_version", [], |r| r.get(0))?;
+                if current_ver < MEMORY_SCHEMA_VERSION {
                 tx.execute_batch(
                     "CREATE TABLE IF NOT EXISTS layers (
                          name TEXT PRIMARY KEY,
@@ -1119,9 +1127,10 @@ impl MemoryStore {
                     }
                 }
 
-                tx.pragma_update(None, "user_version", MEMORY_SCHEMA_VERSION)?;
+                    tx.pragma_update(None, "user_version", MEMORY_SCHEMA_VERSION)?;
+                }
+                tx.commit()?;
             }
-            tx.commit()?;
         }
 
         Ok(Self { conn, db_path })
@@ -2970,7 +2979,10 @@ impl MemoryStore {
                                 |r| r.get(0),
                             )
                             .unwrap_or(0);
-                        ann.reserve(cnt.max(0) as usize);
+                        if cnt < 0 || cnt as usize > crate::ann::MAX_ANN_VECTORS {
+                            return Ok(());
+                        }
+                        ann.reserve(cnt as usize);
                         let mut load_stmt = self.conn.prepare(
                             "SELECT record_type, record_id, vector FROM memory_vectors WHERE dim = ?1",
                         )?;

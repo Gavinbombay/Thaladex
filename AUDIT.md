@@ -16,8 +16,8 @@ All findings (`SEC-01` through `SEC-03`) were fixed directly in the codebase and
 ## 2. Threat Model & Boundaries
 
 - **Input Boundaries**:
-  - Loopback HTTP JSON endpoints: `/v1/search`, `/v1/page`, `/v1/backlinks`, `/v1/recent`, `/v1/reindex`, `/v1/sync`, `/v1/memory/layers`, `/v1/memory/episodes`, `/v1/memory/facts`, `/v1/memory/consolidate`, `/v1/memory/graph`, `/v1/folio`.
-  - MCP stdio JSON-RPC interface: `search`, `read_page`, `backlinks`, `recent_changes`, `append_log`, `memory_add_episode`, `memory_add_fact`, `memory_consolidate`, `memory_layers`.
+  - Loopback HTTP JSON endpoints: `/v1/search`, `/v1/page`, `/v1/backlinks`, `/v1/recent`, `/v1/reindex`, `/v1/sync`, `/v1/memory/layers`, `/v1/memory/episodes`, `/v1/memory/facts`, `/v1/memory/consolidate`, `/v1/memory/sleep`, `/v1/memory/blocks`, `/v1/memory/ingest/batch`, `/v1/memory/graph`, `/v1/folio`.
+  - MCP stdio JSON-RPC interface: `search`, `read_page`, `backlinks`, `recent_changes`, `append_log`, `memory_add_episode`, `memory_add_fact`, `memory_consolidate`, `memory_layers`, `memory_block_get`, `memory_block_set`, `memory_sleep`, `memory_ingest_batch`.
   - Embedded zero-CDN web UI: `/viewer` and `/folio`.
 - **External Integration Boundaries**:
   - Upstream OpenAI-compatible `/v1/embeddings` and `/v1/rerank` endpoints (Diffuser, Ollama, llama.cpp, vLLM, or explicitly allowlisted hosts).
@@ -92,6 +92,18 @@ An independent read-only security audit was executed on commit `6ea87d8` (`a42ca
 - **Documented Deployment Boundaries (Non-Blocking)**:
   - Single-operator loopback HTTP model has no application-level authentication on shared hosts; deploy on dedicated/loopback operator environments or front with an authenticating reverse proxy.
   - Host allowlists for non-loopback embedding/rerank URLs validate hostname strings rather than pinning resolved DNS IPs at connect time.
+
+### Independent Codex Luna v0.2 Audit Pass (`gpt-6-luna`, High Reasoning, 2026-11-28)
+
+An independent read-only security audit was executed on commit `7f72732` (`a311564..7f72732`) via Codex Luna (`gpt-6-luna`, `reasoning effort: high`) covering `ann.rs`, schema v5 `memory_meta.vec_gen` triggers, `cognitive.rs`, unified memory Stage-2 reranking, HippoRAG-2 entity synonymy, `POST /v1/memory/sleep`, Core Memory Blocks, transactional batch ingest, external benchmark evaluators, and documentation alignment.
+
+- **Rust Engine Result**: `0` confirmed Critical, High, or Medium security vulnerabilities. Verified clean across `#![forbid(unsafe_code)]`, parameterized SQL, bounded batch validation and atomic rollback, memory-block size/redaction/optimistic-versioning checks, capped synonym-pair scans, and bounded LLM response/output handling.
+- **THX-2: Predictable Benchmark Download Temp Files in `benchmarks/external/` (Medium) - FIXED**
+  - **Description**: `eval_locomo.py` and `eval_longmemeval.py` previously defaulted to a shared `/tmp/thaladex-ext-datasets` directory and opened a predictable `<dataset>.json.tmp` path with `"wb"`, which could follow a pre-planted symlink on multi-user systems.
+  - **Remediation**: Switched default cache directory to a per-user `0700` directory verified non-symlink and owned by `os.getuid()`, rejected symlink targets, created unique temporary files using `os.open(..., O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, 0o600)`, verified `S_ISREG`, enforced a `256 MiB` download size cap, and atomically replaced targets via `os.replace`.
+- **Additional Hardening & Documentation Alignment Applied**:
+  - Added `MAX_ANN_VECTORS = 1_000_000` per-DB cap in `ann.rs` / `memory.rs` so oversized databases cannot exhaust RAM in `AnnRegistry`.
+  - Updated `README.md`, `DESIGN.md`, and `AUDIT.md` to reflect the v0.2 quantized ANN architecture and full 13-tool MCP / HTTP route inventory accurately.
 
 ## 4. Baseline Verification Receipts
 
