@@ -1,4 +1,6 @@
 use crate::{
+    cognitive,
+    config::Config,
     embedding::Embedder,
     ppr::personalized_pagerank,
     redaction::{self, RedactionBlocked},
@@ -26,10 +28,13 @@ pub const MAX_CONTENT_CHARS: usize = 32_768;
 pub const MAX_LABEL_CHARS: usize = 128;
 pub const MAX_TIMESTAMP_CHARS: usize = 64;
 const MAX_FTS_TERM_CHARS: usize = 128;
-const MEMORY_SCHEMA_VERSION: i64 = 3;
+const MEMORY_SCHEMA_VERSION: i64 = 4;
 const EMBED_BATCH_LIMIT: i64 = 500;
 const CONSOLIDATE_ROW_LIMIT: i64 = 5_000;
 const RRF_K: f64 = 60.0;
+pub const DEFAULT_BLOCK_MAX_CHARS: usize = 4_096;
+pub const MAX_BLOCK_CHARS_CAP: usize = 16_384;
+pub const MAX_BATCH_INGEST_ITEMS: usize = 500;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct LayerSummary {
@@ -134,6 +139,95 @@ pub struct FolioEntry {
     pub corpus: String,
     pub entity_id: String,
     pub summary: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MemoryBlock {
+    pub namespace: String,
+    pub block_key: String,
+    pub content: String,
+    pub max_chars: usize,
+    pub version: i64,
+    pub updated_at: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct UpsertMemoryBlock {
+    #[serde(default = "default_corpus")]
+    pub namespace: String,
+    pub block_key: String,
+    pub content: String,
+    #[serde(default)]
+    pub max_chars: Option<usize>,
+    #[serde(default)]
+    pub expected_version: Option<i64>,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct BlockVersionConflict {
+    pub namespace: String,
+    pub block_key: String,
+    pub expected_version: i64,
+    pub actual_version: i64,
+}
+
+impl std::fmt::Display for BlockVersionConflict {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        write!(
+            f,
+            "VERSION_CONFLICT: memory block '{}:{}' expected version {}, found {}",
+            self.namespace, self.block_key, self.expected_version, self.actual_version
+        )
+    }
+}
+
+impl std::error::Error for BlockVersionConflict {}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BatchFactInput {
+    pub statement: String,
+    #[serde(default = "default_confidence")]
+    pub confidence: f64,
+    #[serde(default = "default_status")]
+    pub status: String,
+    #[serde(default)]
+    pub valid_from: Option<String>,
+    #[serde(default)]
+    pub valid_until: Option<String>,
+    #[serde(default)]
+    pub supersedes_fact_id: Option<i64>,
+    #[serde(default)]
+    pub subject: Option<String>,
+    #[serde(default)]
+    pub predicate: Option<String>,
+    #[serde(default)]
+    pub object: Option<String>,
+    #[serde(default)]
+    pub aliases: Vec<String>,
+    #[serde(default)]
+    pub auto_supersede: bool,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BatchEpisodeInput {
+    #[serde(default = "default_layer")]
+    pub layer: String,
+    #[serde(default = "default_corpus")]
+    pub corpus: String,
+    pub title: String,
+    pub content: String,
+    #[serde(default = "default_source")]
+    pub source: String,
+    #[serde(default)]
+    pub facts: Vec<BatchFactInput>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct BatchIngestRequest {
+    #[serde(default)]
+    pub episodes: Vec<BatchEpisodeInput>,
+    #[serde(default)]
+    pub facts: Vec<NewFact>,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq, Hash, PartialOrd, Ord)]
@@ -259,6 +353,167 @@ fn cosine_similarity_le_bytes(query: &[f32], blob: &[u8]) -> Option<f64> {
     let denom = (na.sqrt() * nb.sqrt()).max(f64::EPSILON);
     let sim = dot / denom;
     sim.is_finite().then_some(sim)
+}
+
+fn cosine_similarity_le_blobs(a: &[u8], b: &[u8]) -> Option<f64> {
+    if a.is_empty() || a.len() != b.len() || !a.len().is_multiple_of(4) {
+        return None;
+    }
+    let mut dot = 0.0_f64;
+    let mut na = 0.0_f64;
+    let mut nb = 0.0_f64;
+    for (ca, cb) in a
+        .as_chunks::<4>()
+        .0
+        .iter()
+        .zip(b.as_chunks::<4>().0.iter())
+    {
+        let va = f32::from_le_bytes([ca[0], ca[1], ca[2], ca[3]]);
+        let vb = f32::from_le_bytes([cb[0], cb[1], cb[2], cb[3]]);
+        if !va.is_finite() || !vb.is_finite() {
+            return None;
+        }
+        let fa = f64::from(va);
+        let fb = f64::from(vb);
+        dot += fa * fb;
+        na += fa * fa;
+        nb += fb * fb;
+    }
+    let denom = (na.sqrt() * nb.sqrt()).max(f64::EPSILON);
+    let sim = dot / denom;
+    sim.is_finite().then_some(sim)
+}
+
+fn stem_synonym_token(tok: &str) -> String {
+    let t = tok.to_ascii_lowercase();
+    if t.len() <= 3 || t.chars().any(|c| c.is_ascii_digit()) {
+        return t;
+    }
+    if let Some(base) = t.strip_suffix("ies")
+        && base.len() >= 3
+    {
+        return format!("{base}y");
+    }
+    for suffix in ["ing", "ed", "es", "s"] {
+        if let Some(base) = t.strip_suffix(suffix)
+            && base.len() >= 3
+        {
+            return base.to_string();
+        }
+    }
+    t
+}
+
+fn entity_synonym_tokens(raw: &str) -> Vec<String> {
+    const STOP: [&str; 12] = [
+        "the", "a", "an", "of", "for", "and", "node", "host", "server", "machine", "box", "system",
+    ];
+    raw.split(|c: char| !c.is_alphanumeric())
+        .filter(|t| !t.is_empty())
+        .map(stem_synonym_token)
+        .filter(|t| !STOP.contains(&t.as_str()))
+        .collect()
+}
+
+fn entity_digit_signature(tokens: &[String]) -> Vec<String> {
+    let mut digits: Vec<String> = tokens
+        .iter()
+        .filter(|t| t.chars().any(|c| c.is_ascii_digit()))
+        .cloned()
+        .collect();
+    digits.sort();
+    digits.dedup();
+    digits
+}
+
+fn entity_acronym(raw: &str) -> Option<String> {
+    let words: Vec<&str> = raw
+        .split(|c: char| !c.is_alphabetic())
+        .filter(|w| !w.is_empty())
+        .collect();
+    if words.len() < 2 || words.len() > 6 {
+        return None;
+    }
+    let acro: String = words
+        .iter()
+        .filter_map(|w| w.chars().next())
+        .map(|c| c.to_ascii_lowercase())
+        .collect();
+    (acro.len() >= 2).then_some(acro)
+}
+
+fn lexical_entity_synonym_similarity(
+    a_canon: &str,
+    a_aliases: &[String],
+    b_canon: &str,
+    b_aliases: &[String],
+) -> Option<(f64, &'static str)> {
+    let a_forms = std::iter::once(a_canon).chain(a_aliases.iter().map(String::as_str));
+    let b_forms: Vec<&str> = std::iter::once(b_canon)
+        .chain(b_aliases.iter().map(String::as_str))
+        .collect();
+
+    let mut best: Option<(f64, &'static str)> = None;
+    for af in a_forms {
+        let a_toks = entity_synonym_tokens(af);
+        if a_toks.is_empty() {
+            continue;
+        }
+        let a_digits = entity_digit_signature(&a_toks);
+        let a_set: HashSet<&str> = a_toks.iter().map(String::as_str).collect();
+        let a_acro = entity_acronym(af);
+        let a_single = (a_toks.len() == 1 && a_toks[0].chars().all(|c| c.is_ascii_alphabetic()))
+            .then_some(a_toks[0].as_str());
+
+        for &bf in &b_forms {
+            let b_toks = entity_synonym_tokens(bf);
+            if b_toks.is_empty() {
+                continue;
+            }
+            let b_digits = entity_digit_signature(&b_toks);
+            if a_digits != b_digits {
+                continue;
+            }
+            let b_set: HashSet<&str> = b_toks.iter().map(String::as_str).collect();
+            let b_acro = entity_acronym(bf);
+            let b_single = (b_toks.len() == 1 && b_toks[0].chars().all(|c| c.is_ascii_alphabetic()))
+                .then_some(b_toks[0].as_str());
+
+            let cand = if a_set == b_set {
+                let src = if af == a_canon && bf == b_canon {
+                    "lexical_stem"
+                } else {
+                    "alias_overlap"
+                };
+                Some((0.90, src))
+            } else if a_single.is_some() && a_single == b_acro.as_deref()
+                || b_single.is_some() && b_single == a_acro.as_deref()
+            {
+                Some((0.85, "acronym"))
+            } else {
+                let inter = a_set.intersection(&b_set).count();
+                let union = a_set.union(&b_set).count();
+                if union >= 2 && inter > 0 {
+                    let jaccard = inter as f64 / union as f64;
+                    let has_substantive = a_set.intersection(&b_set).any(|t| t.len() >= 3);
+                    if has_substantive && jaccard >= 0.78 {
+                        Some((jaccard.min(0.89), "lexical_overlap"))
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
+            };
+
+            if let Some(c) = cand
+                && best.is_none_or(|b| c.0 > b.0)
+            {
+                best = Some(c);
+            }
+        }
+    }
+    best
 }
 
 #[derive(Clone, Copy, Debug)]
@@ -731,6 +986,28 @@ impl MemoryStore {
                          predicate TEXT NOT NULL,
                          object_value TEXT NOT NULL
                      );
+                     CREATE TABLE IF NOT EXISTS entity_vectors (
+                         entity_id INTEGER PRIMARY KEY REFERENCES entities(id) ON DELETE CASCADE,
+                         model TEXT NOT NULL,
+                         dim INTEGER NOT NULL,
+                         vector BLOB NOT NULL
+                     );
+                     CREATE TABLE IF NOT EXISTS entity_synonym_edges (
+                         entity_a INTEGER NOT NULL REFERENCES entities(id) ON DELETE CASCADE,
+                         entity_b INTEGER NOT NULL REFERENCES entities(id) ON DELETE CASCADE,
+                         similarity REAL NOT NULL,
+                         source TEXT NOT NULL,
+                         PRIMARY KEY(entity_a, entity_b)
+                     );
+                     CREATE TABLE IF NOT EXISTS memory_blocks (
+                         namespace TEXT NOT NULL,
+                         block_key TEXT NOT NULL,
+                         content TEXT NOT NULL,
+                         max_chars INTEGER NOT NULL,
+                         version INTEGER NOT NULL DEFAULT 1,
+                         updated_at TEXT NOT NULL,
+                         PRIMARY KEY(namespace, block_key)
+                     );
                      CREATE INDEX IF NOT EXISTS idx_episodes_layer_corpus ON episodes(layer, corpus);
                      CREATE INDEX IF NOT EXISTS idx_facts_layer_corpus ON facts(layer, corpus);
                      CREATE INDEX IF NOT EXISTS idx_facts_validity ON facts(valid_from, valid_until);
@@ -738,7 +1015,10 @@ impl MemoryStore {
                      CREATE INDEX IF NOT EXISTS idx_facts_supersedes ON facts(supersedes_fact_id);
                      CREATE INDEX IF NOT EXISTS idx_memory_vectors_type_dim ON memory_vectors(record_type, dim);
                      CREATE INDEX IF NOT EXISTS idx_fact_entities_entity ON fact_entities(entity_id);
-                     CREATE INDEX IF NOT EXISTS idx_fact_triples_subj_pred ON fact_triples(subject_entity_id, predicate);",
+                     CREATE INDEX IF NOT EXISTS idx_fact_triples_subj_pred ON fact_triples(subject_entity_id, predicate);
+                     CREATE INDEX IF NOT EXISTS idx_entity_vectors_model_dim ON entity_vectors(model, dim);
+                     CREATE INDEX IF NOT EXISTS idx_entity_synonym_b ON entity_synonym_edges(entity_b);
+                     CREATE INDEX IF NOT EXISTS idx_memory_blocks_ns ON memory_blocks(namespace);",
                 )?;
                 let now = canonical_utc_rfc3339(Utc::now());
                 for layer in DEFAULT_LAYERS {
@@ -776,7 +1056,7 @@ impl MemoryStore {
                 }
 
                 // One-time entity-graph backfill for legacy databases upgraded from user_version < 2.
-                if fact_count > 0 {
+                if current_ver < 2 && fact_count > 0 {
                     let fe_count: i64 =
                         tx.query_row("SELECT COUNT(*) FROM fact_entities", [], |r| r.get(0))?;
                     if fe_count == 0 {
@@ -1002,7 +1282,265 @@ impl MemoryStore {
             }
         }
 
+        let entity_budget = (EMBED_BATCH_LIMIT as usize)
+            .saturating_sub(embedded)
+            .min(250);
+        if entity_budget > 0 {
+            embedded += self.embed_missing_entities(embedder, model, entity_budget, expected_dim)?;
+        }
+
         Ok(embedded)
+    }
+
+    pub fn set_entity_vector(&self, entity_id: i64, model: &str, vec: &[f32]) -> Result<()> {
+        ensure!(!model.trim().is_empty(), "model must not be empty");
+        ensure!(
+            !vec.is_empty() && vec.iter().all(|x| x.is_finite()),
+            "vector must be non-empty and finite"
+        );
+        let blob = encode_vector(vec);
+        self.conn.execute(
+            "INSERT OR REPLACE INTO entity_vectors(entity_id, model, dim, vector)
+             VALUES (?1, ?2, ?3, ?4)",
+            params![entity_id, model.trim(), vec.len() as i64, blob],
+        )?;
+        Ok(())
+    }
+
+    fn embed_missing_entities(
+        &self,
+        embedder: &Embedder,
+        model: &str,
+        budget: usize,
+        mut expected_dim: Option<usize>,
+    ) -> Result<usize> {
+        if !embedder.has_endpoints() || model.trim().is_empty() || budget == 0 {
+            return Ok(0);
+        }
+        if expected_dim.is_none() {
+            expected_dim = self
+                .conn
+                .query_row(
+                    "SELECT dim FROM entity_vectors WHERE model = ?1 LIMIT 1",
+                    params![model],
+                    |r| r.get::<_, i64>(0),
+                )
+                .optional()
+                .ok()
+                .flatten()
+                .and_then(|d| usize::try_from(d).ok())
+                .filter(|&d| d > 0)
+                .or_else(|| self.model_dimension(model));
+        }
+
+        let missing_entities: Vec<(i64, String, String)> = {
+            let mut stmt = self.conn.prepare(
+                "SELECT e.id, e.display_name, e.canonical_name
+                 FROM entities e
+                 LEFT JOIN entity_vectors ev
+                   ON ev.entity_id = e.id AND ev.model = ?1
+                 WHERE ev.entity_id IS NULL
+                 ORDER BY e.id ASC
+                 LIMIT ?2",
+            )?;
+            stmt.query_map(params![model, budget as i64], |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+            })?
+            .collect::<std::result::Result<Vec<_>, _>>()?
+        };
+
+        let mut embedded = 0usize;
+        let mut consecutive_failures = 0usize;
+        for (eid, display_name, canonical_name) in missing_entities {
+            let label = if display_name.trim().is_empty() {
+                canonical_name.as_str()
+            } else {
+                display_name.as_str()
+            };
+            if let Some(vec) = embedder.embed(label, expected_dim) {
+                expected_dim = Some(vec.len());
+                self.set_entity_vector(eid, model, &vec)?;
+                embedded += 1;
+                consecutive_failures = 0;
+            } else {
+                consecutive_failures += 1;
+                if consecutive_failures >= 3 {
+                    break;
+                }
+            }
+        }
+        Ok(embedded)
+    }
+
+    fn embed_fact_entities(&self, fact_id: i64, embedder: &Embedder, model: &str) {
+        if !embedder.has_endpoints() || model.trim().is_empty() {
+            return;
+        }
+        let expected_dim = self.model_dimension(model);
+        let entities: Vec<(i64, String, String)> = match self.conn.prepare(
+            "SELECT DISTINCT e.id, e.display_name, e.canonical_name
+             FROM fact_entities fe
+             JOIN entities e ON e.id = fe.entity_id
+             LEFT JOIN entity_vectors ev
+               ON ev.entity_id = e.id AND ev.model = ?1
+             WHERE fe.fact_id = ?2 AND ev.entity_id IS NULL
+             ORDER BY e.id ASC
+             LIMIT 16",
+        ) {
+            Ok(mut stmt) => stmt
+                .query_map(params![model, fact_id], |r| {
+                    Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+                })
+                .ok()
+                .map(|rows| rows.filter_map(std::result::Result::ok).collect())
+                .unwrap_or_default(),
+            Err(_) => Vec::new(),
+        };
+
+        let mut dim = expected_dim;
+        for (eid, display_name, canonical_name) in entities {
+            let label = if display_name.trim().is_empty() {
+                canonical_name.as_str()
+            } else {
+                display_name.as_str()
+            };
+            if let Some(vec) = embedder.embed(label, dim) {
+                dim = Some(vec.len());
+                let _ = self.set_entity_vector(eid, model, &vec);
+            }
+        }
+    }
+
+    /// Build HippoRAG-2 symmetric entity synonymy edges from pairwise entity vector cosine
+    /// similarity (`>= min_similarity`) and deterministic normalized stem/alias/acronym
+    /// overlap when embeddings are absent or offline.
+    pub fn link_entity_synonyms(&self, min_similarity: f64, max_edges: usize) -> Result<usize> {
+        ensure!(
+            min_similarity.is_finite() && (0.0..=1.0).contains(&min_similarity),
+            "min_similarity must be between 0.0 and 1.0"
+        );
+        let capped_max = max_edges.min(10_000);
+        if capped_max == 0 {
+            return Ok(0);
+        }
+
+        let mut best_pairs: HashMap<(i64, i64), (f64, &'static str)> = HashMap::new();
+
+        // 1. Dense vector cosine similarity across entity_vectors grouped by (model, dim).
+        const MAX_ENTITY_SCAN: i64 = 2_000;
+        let vec_rows: Vec<(i64, String, i64, Vec<u8>)> = {
+            let mut stmt = self.conn.prepare(
+                "SELECT entity_id, model, dim, vector
+                 FROM entity_vectors
+                 ORDER BY entity_id ASC
+                 LIMIT ?1",
+            )?;
+            stmt.query_map(params![MAX_ENTITY_SCAN], |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
+            })?
+            .collect::<std::result::Result<Vec<_>, _>>()?
+        };
+
+        type EntityVecGroup = Vec<(i64, Vec<u8>)>;
+        let mut by_model_dim: HashMap<(String, i64), EntityVecGroup> = HashMap::new();
+        for (eid, model, dim, blob) in vec_rows {
+            by_model_dim.entry((model, dim)).or_default().push((eid, blob));
+        }
+
+        for group in by_model_dim.values() {
+            for i in 0..group.len() {
+                for j in (i + 1)..group.len() {
+                    let (ea, ref ba) = group[i];
+                    let (eb, ref bb) = group[j];
+                    if let Some(sim) = cosine_similarity_le_blobs(ba, bb)
+                        && sim >= min_similarity
+                    {
+                        let key = (ea.min(eb), ea.max(eb));
+                        let entry = best_pairs.entry(key).or_insert((sim, "vector"));
+                        if sim >= entry.0 {
+                            *entry = (sim, "vector");
+                        }
+                    }
+                }
+            }
+        }
+
+        // 2. Deterministic normalized stem/alias/acronym synonymy for zero-LLM / offline mode.
+        let entities: Vec<(i64, String)> = {
+            let mut stmt = self.conn.prepare(
+                "SELECT id, canonical_name FROM entities ORDER BY id ASC LIMIT ?1",
+            )?;
+            stmt.query_map(params![MAX_ENTITY_SCAN], |r| Ok((r.get(0)?, r.get(1)?)))?
+                .collect::<std::result::Result<Vec<_>, _>>()?
+        };
+
+        let mut alias_map: HashMap<i64, Vec<String>> = HashMap::new();
+        {
+            let mut stmt = self.conn.prepare(
+                "SELECT entity_id, alias FROM entity_aliases ORDER BY entity_id ASC LIMIT 10000",
+            )?;
+            let mut rows = stmt.query([])?;
+            while let Some(row) = rows.next()? {
+                let eid: i64 = row.get(0)?;
+                let alias: String = row.get(1)?;
+                alias_map.entry(eid).or_default().push(alias);
+            }
+        }
+
+        for i in 0..entities.len() {
+            let (ea, ref ca) = entities[i];
+            let aliases_a = alias_map.get(&ea).map(Vec::as_slice).unwrap_or(&[]);
+            for &(eb, ref cb) in entities.iter().skip(i + 1) {
+                let aliases_b = alias_map.get(&eb).map(Vec::as_slice).unwrap_or(&[]);
+                if let Some((sim, source)) =
+                    lexical_entity_synonym_similarity(ca, aliases_a, cb, aliases_b)
+                    && sim >= min_similarity
+                {
+                    let key = (ea.min(eb), ea.max(eb));
+                    let entry = best_pairs.entry(key).or_insert((sim, source));
+                    if sim > entry.0 {
+                        *entry = (sim, source);
+                    }
+                }
+            }
+        }
+
+        let mut ranked: Vec<((i64, i64), f64, &'static str)> = best_pairs
+            .into_iter()
+            .map(|(k, (sim, src))| (k, sim, src))
+            .collect();
+        ranked.sort_by(|a, b| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0)));
+        ranked.truncate(capped_max);
+
+        if ranked.is_empty() {
+            return Ok(0);
+        }
+
+        let tx = self.conn.unchecked_transaction()?;
+        for &((a, b), sim, src) in &ranked {
+            tx.execute(
+                "INSERT INTO entity_synonym_edges(entity_a, entity_b, similarity, source)
+                 VALUES (?1, ?2, ?3, ?4)
+                 ON CONFLICT(entity_a, entity_b) DO UPDATE SET
+                   similarity = MAX(entity_synonym_edges.similarity, excluded.similarity),
+                   source = CASE WHEN excluded.similarity >= entity_synonym_edges.similarity
+                                 THEN excluded.source
+                                 ELSE entity_synonym_edges.source END",
+                params![a, b, sim, src],
+            )?;
+            tx.execute(
+                "INSERT INTO entity_synonym_edges(entity_a, entity_b, similarity, source)
+                 VALUES (?1, ?2, ?3, ?4)
+                 ON CONFLICT(entity_a, entity_b) DO UPDATE SET
+                   similarity = MAX(entity_synonym_edges.similarity, excluded.similarity),
+                   source = CASE WHEN excluded.similarity >= entity_synonym_edges.similarity
+                                 THEN excluded.source
+                                 ELSE entity_synonym_edges.source END",
+                params![b, a, sim, src],
+            )?;
+        }
+        tx.commit()?;
+        Ok(ranked.len())
     }
 
     pub fn add_episode(&self, req: &NewEpisode) -> Result<Episode> {
@@ -1607,6 +2145,7 @@ impl MemoryStore {
             if let Some(vec) = emb.embed(&fact.statement, expected_dim) {
                 let _ = self.set_vector("fact", fact.id, model, &vec);
             }
+            self.embed_fact_entities(fact.id, emb, model);
         }
         Ok(fact)
     }
@@ -2170,6 +2709,32 @@ impl MemoryStore {
                         queue.push_back((f_node, depth + 1));
                     }
                 }
+
+                // HippoRAG-2 dense/lexical entity synonymy traversal (bounded).
+                let mut syn_stmt = self.conn.prepare(
+                    "SELECT entity_b
+                     FROM entity_synonym_edges
+                     WHERE entity_a = ?1
+                     ORDER BY similarity DESC, entity_b ASC
+                     LIMIT ?2",
+                )?;
+                let syn_ids: Vec<i64> = syn_stmt
+                    .query_map(params![ent_id, PER_NODE_LIMIT.min(16)], |r| r.get(0))?
+                    .collect::<std::result::Result<Vec<_>, _>>()?;
+                drop(syn_stmt);
+                for syn_id in syn_ids {
+                    if graph.is_full() {
+                        break;
+                    }
+                    let syn_node = format!("entity:{syn_id}");
+                    graph.add_edge(node.clone(), syn_node.clone());
+                    if depth + 1 < MAX_DEPTH
+                        && visited.len() < MAX_VISITED_NODES
+                        && visited.insert(syn_node.clone())
+                    {
+                        queue.push_back((syn_node, depth + 1));
+                    }
+                }
             }
         }
 
@@ -2653,16 +3218,1164 @@ impl MemoryStore {
                 }
             }
         }
+        if !seen_entities.is_empty() && entity_edge_count < MAX_ENTITY_EDGES {
+            let mut syn_stmt = self.conn.prepare(
+                "SELECT entity_a, entity_b, similarity, source
+                 FROM entity_synonym_edges
+                 WHERE entity_a < entity_b
+                 ORDER BY similarity DESC, entity_a ASC, entity_b ASC
+                 LIMIT 200",
+            )?;
+            let syn_rows: Vec<(i64, i64, f64, String)> = syn_stmt
+                .query_map([], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)))?
+                .collect::<std::result::Result<Vec<_>, _>>()?;
+            drop(syn_stmt);
+            for (ea, eb, sim, src_kind) in syn_rows {
+                if entity_edge_count >= MAX_ENTITY_EDGES {
+                    break;
+                }
+                if seen_entities.contains(&ea) && seen_entities.contains(&eb) {
+                    edges.push(json!({
+                        "source": format!("entity:{ea}"),
+                        "target": format!("entity:{eb}"),
+                        "kind": "synonym",
+                        "similarity": sim,
+                        "edge_source": src_kind
+                    }));
+                    entity_edge_count += 1;
+                }
+            }
+        }
+
         Ok(json!({
             "layers": layers,
             "nodes": nodes,
             "edges": edges
         }))
     }
+
+    /// Sleep-time consolidation pipeline:
+    /// 1. Deterministic chronological triple contradiction consolidation.
+    /// 2. Backfill missing episode/fact/entity vectors (when embedder online) and link HippoRAG-2 synonyms.
+    /// 3. Near-duplicate active fact detection (cosine >= 0.95 within same layer+corpus), superseding older duplicates when apply=true.
+    /// 4. Optional LLM semantic contradiction detection & cited reflection synthesis (fail-open, redaction-guarded).
+    pub fn sleep_consolidate(
+        &self,
+        config: &Config,
+        embedder: Option<&Embedder>,
+        layer: Option<&str>,
+        corpus: Option<&str>,
+        apply: bool,
+    ) -> Result<Value> {
+        if let Some(l) = layer {
+            validate_label(l, "layer")?;
+        }
+        if let Some(c) = corpus {
+            validate_label(c, "corpus")?;
+        }
+
+        // Step 1: Deterministic triple consolidation.
+        let deterministic = self.consolidate(layer, corpus, apply)?;
+
+        // Step 2: Backfill missing vectors + HippoRAG-2 entity synonym linking.
+        let vectors_embedded = if let Some(emb) = embedder
+            && emb.has_endpoints()
+            && !config.model.trim().is_empty()
+        {
+            self.embed_missing(emb, &config.model).unwrap_or(0)
+        } else {
+            0
+        };
+        let synonym_edges_linked = self.link_entity_synonyms(0.78, 2_000)?;
+
+        // Step 3: Near-duplicate fact detection (cosine >= 0.95 within same (layer, corpus) and active status).
+        struct FactVecRow {
+            id: i64,
+            layer: String,
+            corpus: String,
+            valid_from: String,
+            supersedes_fact_id: Option<i64>,
+            model: String,
+            dim: i64,
+            blob: Vec<u8>,
+        }
+        let fact_vecs: Vec<FactVecRow> = {
+            let mut stmt = self.conn.prepare(
+                "SELECT f.id, f.layer, f.corpus, f.valid_from, f.supersedes_fact_id,
+                        mv.model, mv.dim, mv.vector
+                 FROM facts f
+                 JOIN memory_vectors mv
+                   ON mv.record_type = 'fact' AND mv.record_id = f.id
+                 WHERE f.status = 'active'
+                   AND (?1 IS NULL OR f.layer = ?1)
+                   AND (?2 IS NULL OR f.corpus = ?2)
+                 ORDER BY f.valid_from ASC, f.id ASC
+                 LIMIT 1000",
+            )?;
+            stmt.query_map(params![layer, corpus], |r| {
+                Ok(FactVecRow {
+                    id: r.get(0)?,
+                    layer: r.get(1)?,
+                    corpus: r.get(2)?,
+                    valid_from: r.get(3)?,
+                    supersedes_fact_id: r.get(4)?,
+                    model: r.get(5)?,
+                    dim: r.get(6)?,
+                    blob: r.get(7)?,
+                })
+            })?
+            .collect::<std::result::Result<Vec<_>, _>>()?
+        };
+
+        let mut dedup_groups: BTreeMap<(String, String, String, i64), Vec<FactVecRow>> =
+            BTreeMap::new();
+        for row in fact_vecs {
+            dedup_groups
+                .entry((
+                    row.layer.clone(),
+                    row.corpus.clone(),
+                    row.model.clone(),
+                    row.dim,
+                ))
+                .or_default()
+                .push(row);
+        }
+
+        let mut near_duplicates = Vec::new();
+        let mut near_duplicates_applied = 0usize;
+        let mut superseded_ids: HashSet<i64> = HashSet::new();
+
+        {
+            let tx = if apply {
+                Some(self.conn.unchecked_transaction()?)
+            } else {
+                None
+            };
+            for group in dedup_groups.values() {
+                if group.len() < 2 {
+                    continue;
+                }
+                for i in 0..(group.len() - 1) {
+                    let older = &group[i];
+                    if superseded_ids.contains(&older.id) {
+                        continue;
+                    }
+                    for newer in &group[(i + 1)..] {
+                        if let Some(sim) = cosine_similarity_le_blobs(&older.blob, &newer.blob)
+                            && sim >= 0.95
+                        {
+                            near_duplicates.push(json!({
+                                "layer": newer.layer,
+                                "corpus": newer.corpus,
+                                "older_fact_id": older.id,
+                                "newer_fact_id": newer.id,
+                                "similarity": sim
+                            }));
+                            superseded_ids.insert(older.id);
+                            if let Some(ref tx) = tx {
+                                tx.execute(
+                                    "UPDATE facts SET status = 'superseded', valid_until = COALESCE(valid_until, ?1)
+                                     WHERE id = ?2 AND layer = ?3 AND corpus = ?4 AND status = 'active'",
+                                    params![newer.valid_from, older.id, newer.layer, newer.corpus],
+                                )?;
+                                if newer.supersedes_fact_id.is_none() {
+                                    tx.execute(
+                                        "UPDATE facts SET supersedes_fact_id = COALESCE(supersedes_fact_id, ?1)
+                                         WHERE id = ?2",
+                                        params![older.id, newer.id],
+                                    )?;
+                                }
+                                Self::record_audit_on(
+                                    tx,
+                                    "sleep_dedup_supersede",
+                                    &newer.layer,
+                                    &newer.corpus,
+                                    &format!("fact:{}", newer.id),
+                                    &format!(
+                                        "Superseded near-duplicate fact:{} (cosine={sim:.3})",
+                                        older.id
+                                    ),
+                                )?;
+                                near_duplicates_applied += 1;
+                            }
+                            break;
+                        }
+                    }
+                }
+            }
+            if let Some(tx) = tx {
+                tx.commit()?;
+            }
+        }
+
+        // Step 4: Opt-in LLM semantic contradictions & reflection synthesis (fail-open).
+        let mut llm_used = false;
+        let mut semantic_contradictions = Vec::new();
+        let mut semantic_supersessions_applied = 0usize;
+        let mut reflections = Vec::new();
+        let mut reflections_created = Vec::new();
+
+        if config
+            .llm_endpoint
+            .as_deref()
+            .is_some_and(|ep| !ep.trim().is_empty())
+        {
+            struct ActiveFactLite {
+                id: i64,
+                episode_id: i64,
+                layer: String,
+                corpus: String,
+                statement: String,
+                valid_from: String,
+            }
+            let scoped_facts: Vec<ActiveFactLite> = {
+                let mut stmt = self.conn.prepare(
+                    "SELECT id, episode_id, layer, corpus, statement, valid_from
+                     FROM facts
+                     WHERE status = 'active'
+                       AND (?1 IS NULL OR layer = ?1)
+                       AND (?2 IS NULL OR corpus = ?2)
+                     ORDER BY valid_from ASC, id ASC
+                     LIMIT 60",
+                )?;
+                stmt.query_map(params![layer, corpus], |r| {
+                    Ok(ActiveFactLite {
+                        id: r.get(0)?,
+                        episode_id: r.get(1)?,
+                        layer: r.get(2)?,
+                        corpus: r.get(3)?,
+                        statement: r.get(4)?,
+                        valid_from: r.get(5)?,
+                    })
+                })?
+                .collect::<std::result::Result<Vec<_>, _>>()?
+            };
+
+            if !scoped_facts.is_empty() {
+                let fact_map: HashMap<i64, &ActiveFactLite> =
+                    scoped_facts.iter().map(|f| (f.id, f)).collect();
+                let payload_json = Value::Array(
+                    scoped_facts
+                        .iter()
+                        .map(|f| {
+                            json!({
+                                "id": f.id,
+                                "episode_id": f.episode_id,
+                                "layer": f.layer,
+                                "corpus": f.corpus,
+                                "statement": f.statement,
+                                "valid_from": f.valid_from
+                            })
+                        })
+                        .collect(),
+                )
+                .to_string();
+
+                if let Some(sleep_refl) =
+                    cognitive::detect_semantic_contradictions_and_reflections(config, &payload_json)
+                {
+                    llm_used = true;
+
+                    // Apply/report paraphrased contradictions strictly within same (layer, corpus).
+                    let tx = if apply {
+                        Some(self.conn.unchecked_transaction()?)
+                    } else {
+                        None
+                    };
+                    for c in sleep_refl.contradictions {
+                        let (Some(older), Some(newer)) =
+                            (fact_map.get(&c.older_fact_id), fact_map.get(&c.newer_fact_id))
+                        else {
+                            continue;
+                        };
+                        if older.layer != newer.layer || older.corpus != newer.corpus {
+                            continue;
+                        }
+                        let safe_reason = if redaction::check_secrets(&c.reason).is_err() {
+                            "[REDACTED]".to_string()
+                        } else {
+                            c.reason.clone()
+                        };
+                        semantic_contradictions.push(json!({
+                            "layer": newer.layer,
+                            "corpus": newer.corpus,
+                            "older_fact_id": older.id,
+                            "newer_fact_id": newer.id,
+                            "reason": safe_reason
+                        }));
+                        if let Some(ref tx) = tx {
+                            let changed = tx.execute(
+                                "UPDATE facts SET status = 'superseded', valid_until = COALESCE(valid_until, ?1)
+                                 WHERE id = ?2 AND layer = ?3 AND corpus = ?4 AND status = 'active'",
+                                params![newer.valid_from, older.id, newer.layer, newer.corpus],
+                            )?;
+                            if changed == 1 {
+                                tx.execute(
+                                    "UPDATE facts SET supersedes_fact_id = COALESCE(supersedes_fact_id, ?1)
+                                     WHERE id = ?2 AND layer = ?3 AND corpus = ?4",
+                                    params![older.id, newer.id, newer.layer, newer.corpus],
+                                )?;
+                                Self::record_audit_on(
+                                    tx,
+                                    "sleep_semantic_supersede",
+                                    &newer.layer,
+                                    &newer.corpus,
+                                    &format!("fact:{}", newer.id),
+                                    &format!(
+                                        "Semantic contradiction superseded fact:{} ({})",
+                                        older.id, safe_reason
+                                    ),
+                                )?;
+                                semantic_supersessions_applied += 1;
+                            }
+                        }
+                    }
+                    if let Some(tx) = tx {
+                        tx.commit()?;
+                    }
+
+                    // Process reflection facts with pre-write redaction checks.
+                    for r in sleep_refl.reflections {
+                        let mut redaction_ok = redaction::check_secrets(&r.statement);
+                        if redaction_ok.is_ok()
+                            && let Some(ref s) = r.subject
+                        {
+                            redaction_ok = redaction::check_secrets(s);
+                        }
+                        if redaction_ok.is_ok()
+                            && let Some(ref p) = r.predicate
+                        {
+                            redaction_ok = redaction::check_secrets(p);
+                        }
+                        if redaction_ok.is_ok()
+                            && let Some(ref o) = r.object
+                        {
+                            redaction_ok = redaction::check_secrets(o);
+                        }
+                        if let Err(blocked) = redaction_ok {
+                            let _ = self.record_audit(
+                                "redaction_blocked",
+                                layer.unwrap_or("semantic"),
+                                corpus.unwrap_or("default"),
+                                "sleep:reflection",
+                                &format!("Blocked sleep reflection by rule {}", blocked.rule),
+                            );
+                            continue;
+                        }
+
+                        let cited: Vec<i64> = r
+                            .source_fact_ids
+                            .iter()
+                            .copied()
+                            .filter(|id| fact_map.contains_key(id))
+                            .collect();
+                        let anchor = cited
+                            .first()
+                            .and_then(|id| fact_map.get(id).copied())
+                            .or_else(|| scoped_facts.last());
+                        let Some(anchor) = anchor else {
+                            continue;
+                        };
+                        let target_layer = r
+                            .layer
+                            .as_deref()
+                            .filter(|l| matches!(*l, "semantic" | "procedural"))
+                            .unwrap_or("semantic");
+                        let cited_label = if cited.is_empty() {
+                            format!("fact:{}", anchor.id)
+                        } else {
+                            cited
+                                .iter()
+                                .map(|id| format!("fact:{id}"))
+                                .collect::<Vec<_>>()
+                                .join(",")
+                        };
+                        reflections.push(json!({
+                            "statement": r.statement,
+                            "layer": target_layer,
+                            "corpus": anchor.corpus,
+                            "episode_id": anchor.episode_id,
+                            "source_fact_ids": cited,
+                            "confidence": r.confidence
+                        }));
+
+                        if apply {
+                            // Ensure a reflection episode exists in target_layer if different from anchor layer.
+                            let ep_id = if anchor.layer == target_layer {
+                                anchor.episode_id
+                            } else {
+                                let ep = self.add_episode_with_embedder(
+                                    &NewEpisode {
+                                        layer: target_layer.to_string(),
+                                        corpus: anchor.corpus.clone(),
+                                        title: "Sleep consolidation reflection".to_string(),
+                                        content: format!(
+                                            "Distilled reflection synthesized from {cited_label}."
+                                        ),
+                                        source: "sleep".to_string(),
+                                    },
+                                    embedder,
+                                    &config.model,
+                                )?;
+                                ep.id
+                            };
+                            if let Ok(created) = self.add_fact_with_embedder(
+                                &NewFact {
+                                    episode_id: ep_id,
+                                    statement: r.statement.clone(),
+                                    confidence: r.confidence,
+                                    subject: r.subject.clone(),
+                                    predicate: r.predicate.clone(),
+                                    object: r.object.clone(),
+                                    ..Default::default()
+                                },
+                                embedder,
+                                &config.model,
+                            ) {
+                                let _ = self.record_audit(
+                                    "sleep_reflection",
+                                    &created.layer,
+                                    &created.corpus,
+                                    &format!("fact:{}", created.id),
+                                    &format!(
+                                        "Synthesized reflection fact:{} citing [{}]",
+                                        created.id, cited_label
+                                    ),
+                                );
+                                reflections_created.push(serde_json::to_value(&created)?);
+                            }
+                        }
+                    }
+                }
+            }
+        }
+
+        let _ = self.record_audit(
+            "sleep_consolidate",
+            layer.unwrap_or("all"),
+            corpus.unwrap_or("all"),
+            "sleep",
+            &format!(
+                "Sleep consolidation (apply={apply}): vectors={vectors_embedded}, synonyms={synonym_edges_linked}, near_dups={}",
+                near_duplicates.len()
+            ),
+        );
+
+        Ok(json!({
+            "applied": apply,
+            "layer": layer,
+            "corpus": corpus,
+            "deterministic": deterministic,
+            "vectors_embedded": vectors_embedded,
+            "synonym_edges_linked": synonym_edges_linked,
+            "near_duplicates_detected": near_duplicates.len(),
+            "near_duplicates_superseded": near_duplicates_applied,
+            "near_duplicates": near_duplicates,
+            "llm_used": llm_used,
+            "semantic_contradictions": semantic_contradictions,
+            "semantic_supersessions_applied": semantic_supersessions_applied,
+            "reflections": reflections,
+            "reflections_created": reflections_created
+        }))
+    }
+
+    /// List pinned Letta/MemGPT-style Core Memory Blocks filtered by optional namespace / block_key.
+    pub fn list_memory_blocks(
+        &self,
+        namespace: Option<&str>,
+        block_key: Option<&str>,
+    ) -> Result<Vec<MemoryBlock>> {
+        if let Some(ns) = namespace {
+            validate_label(ns, "namespace")?;
+        }
+        if let Some(key) = block_key {
+            validate_label(key, "block_key")?;
+        }
+        let mut stmt = self.conn.prepare(
+            "SELECT namespace, block_key, content, max_chars, version, updated_at
+             FROM memory_blocks
+             WHERE (?1 IS NULL OR namespace = ?1)
+               AND (?2 IS NULL OR block_key = ?2)
+             ORDER BY namespace ASC, block_key ASC
+             LIMIT 200",
+        )?;
+        let rows = stmt
+            .query_map(params![namespace, block_key], |r| {
+                let max_chars_i64: i64 = r.get(3)?;
+                Ok(MemoryBlock {
+                    namespace: r.get(0)?,
+                    block_key: r.get(1)?,
+                    content: r.get(2)?,
+                    max_chars: usize::try_from(max_chars_i64).unwrap_or(DEFAULT_BLOCK_MAX_CHARS),
+                    version: r.get(4)?,
+                    updated_at: r.get(5)?,
+                })
+            })?
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        Ok(rows)
+    }
+
+    pub fn get_memory_block(
+        &self,
+        namespace: &str,
+        block_key: &str,
+    ) -> Result<Option<MemoryBlock>> {
+        validate_label(namespace, "namespace")?;
+        validate_label(block_key, "block_key")?;
+        self.conn
+            .query_row(
+                "SELECT namespace, block_key, content, max_chars, version, updated_at
+                 FROM memory_blocks
+                 WHERE namespace = ?1 AND block_key = ?2",
+                params![namespace, block_key],
+                |r| {
+                    let max_chars_i64: i64 = r.get(3)?;
+                    Ok(MemoryBlock {
+                        namespace: r.get(0)?,
+                        block_key: r.get(1)?,
+                        content: r.get(2)?,
+                        max_chars: usize::try_from(max_chars_i64)
+                            .unwrap_or(DEFAULT_BLOCK_MAX_CHARS),
+                        version: r.get(4)?,
+                        updated_at: r.get(5)?,
+                    })
+                },
+            )
+            .optional()
+            .map_err(Into::into)
+    }
+
+    /// Upsert a pinned Core Memory Block with label validation, pre-write secret redaction,
+    /// max_chars enforcement, optimistic concurrency (`expected_version`), and audit logging.
+    pub fn set_memory_block(&self, req: &UpsertMemoryBlock) -> Result<MemoryBlock> {
+        validate_label(&req.namespace, "namespace")?;
+        validate_label(&req.block_key, "block_key")?;
+
+        if let Err(blocked) = redaction::check_secrets(&req.namespace)
+            .and_then(|()| redaction::check_secrets(&req.block_key))
+            .and_then(|()| redaction::check_secrets(&req.content))
+        {
+            let safe_ns = if redaction::check_secrets(&req.namespace).is_err() {
+                "[REDACTED]"
+            } else {
+                req.namespace.as_str()
+            };
+            let safe_key = if redaction::check_secrets(&req.block_key).is_err() {
+                "[REDACTED]"
+            } else {
+                req.block_key.as_str()
+            };
+            let _ = self.record_audit(
+                "redaction_blocked",
+                "core_memory",
+                safe_ns,
+                &format!("block:{safe_ns}:{safe_key}"),
+                &format!("Blocked core memory block write by rule {}", blocked.rule),
+            );
+            return Err(blocked.into());
+        }
+
+        let max_chars = req.max_chars.unwrap_or(DEFAULT_BLOCK_MAX_CHARS);
+        ensure!(
+            (1..=MAX_BLOCK_CHARS_CAP).contains(&max_chars),
+            "max_chars must be in 1..={MAX_BLOCK_CHARS_CAP}"
+        );
+        ensure!(
+            req.content.chars().count() <= max_chars,
+            "block content exceeds max_chars ({max_chars})"
+        );
+
+        let tx = self.conn.unchecked_transaction()?;
+        let existing_version: Option<i64> = tx
+            .query_row(
+                "SELECT version FROM memory_blocks WHERE namespace = ?1 AND block_key = ?2",
+                params![req.namespace, req.block_key],
+                |r| r.get(0),
+            )
+            .optional()?;
+
+        if let Some(expected) = req.expected_version {
+            let actual = existing_version.unwrap_or(0);
+            if actual != expected {
+                return Err(BlockVersionConflict {
+                    namespace: req.namespace.clone(),
+                    block_key: req.block_key.clone(),
+                    expected_version: expected,
+                    actual_version: actual,
+                }
+                .into());
+            }
+        }
+
+        let new_version = existing_version.map(|v| v + 1).unwrap_or(1);
+        let now = canonical_utc_rfc3339(Utc::now());
+        tx.execute(
+            "INSERT INTO memory_blocks(namespace, block_key, content, max_chars, version, updated_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6)
+             ON CONFLICT(namespace, block_key) DO UPDATE SET
+               content = excluded.content,
+               max_chars = excluded.max_chars,
+               version = excluded.version,
+               updated_at = excluded.updated_at",
+            params![
+                req.namespace,
+                req.block_key,
+                req.content,
+                max_chars as i64,
+                new_version,
+                now
+            ],
+        )?;
+        Self::record_audit_on(
+            &tx,
+            "block_write",
+            "core_memory",
+            &req.namespace,
+            &format!("block:{}:{}", req.namespace, req.block_key),
+            &format!(
+                "Updated core memory block '{}:{}' to v{new_version}",
+                req.namespace, req.block_key
+            ),
+        )?;
+        tx.commit()?;
+
+        Ok(MemoryBlock {
+            namespace: req.namespace.clone(),
+            block_key: req.block_key.clone(),
+            content: req.content.clone(),
+            max_chars,
+            version: new_version,
+            updated_at: now,
+        })
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn validate_fact_fields(
+        statement: &str,
+        confidence: f64,
+        status: &str,
+        subject: Option<&str>,
+        predicate: Option<&str>,
+        object: Option<&str>,
+        aliases: &[String],
+        valid_from: Option<&str>,
+        valid_until: Option<&str>,
+        now: &str,
+    ) -> Result<(String, Option<String>)> {
+        ensure!(
+            !statement.trim().is_empty() && statement.chars().count() <= 4096,
+            "statement must be 1..=4096 chars"
+        );
+        ensure!(
+            confidence.is_finite() && (0.0..=1.0).contains(&confidence),
+            "confidence must be between 0.0 and 1.0"
+        );
+        ensure!(
+            matches!(status, "active" | "superseded" | "draft"),
+            "status must be active, superseded, or draft"
+        );
+        if let Some(s) = subject {
+            ensure!(s.chars().count() <= 256, "subject must be <= 256 chars");
+        }
+        if let Some(p) = predicate {
+            ensure!(p.chars().count() <= 128, "predicate must be <= 128 chars");
+        }
+        if let Some(o) = object {
+            ensure!(o.chars().count() <= 1024, "object must be <= 1024 chars");
+        }
+        ensure!(aliases.len() <= 32, "aliases must have <= 32 entries");
+        for alias in aliases {
+            ensure!(alias.chars().count() <= 256, "alias must be <= 256 chars");
+        }
+        let vf = match valid_from {
+            Some(ts) => validate_timestamp(ts, "valid_from")?,
+            None => now.to_string(),
+        };
+        let vu = match valid_until {
+            Some(ts) => Some(validate_timestamp(ts, "valid_until")?),
+            None => None,
+        };
+        Ok((vf, vu))
+    }
+
+    fn check_fact_redaction(
+        statement: &str,
+        subject: Option<&str>,
+        predicate: Option<&str>,
+        object: Option<&str>,
+        aliases: &[String],
+    ) -> std::result::Result<(), RedactionBlocked> {
+        redaction::check_secrets(statement)?;
+        if let Some(s) = subject {
+            redaction::check_secrets(s)?;
+        }
+        if let Some(p) = predicate {
+            redaction::check_secrets(p)?;
+        }
+        if let Some(o) = object {
+            redaction::check_secrets(o)?;
+        }
+        for alias in aliases {
+            redaction::check_secrets(alias)?;
+        }
+        Ok(())
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn insert_fact_on(
+        tx: &Connection,
+        episode_id: i64,
+        layer: &str,
+        corpus: &str,
+        statement: &str,
+        confidence: f64,
+        status: &str,
+        valid_from: &str,
+        valid_until: Option<&str>,
+        supersedes_fact_id: Option<i64>,
+        subject: Option<&str>,
+        predicate: Option<&str>,
+        object: Option<&str>,
+        aliases: &[String],
+        auto_supersede: bool,
+        now: &str,
+    ) -> Result<Fact> {
+        let statement = statement.trim();
+        if let Some(old_id) = supersedes_fact_id {
+            let updated = tx.execute(
+                "UPDATE facts SET status = 'superseded', valid_until = COALESCE(valid_until, ?1)
+                 WHERE id = ?2 AND layer = ?3 AND corpus = ?4",
+                params![valid_from, old_id, layer, corpus],
+            )?;
+            ensure!(
+                updated == 1,
+                "supersedes_fact_id {old_id} not found in layer '{layer}' corpus '{corpus}'"
+            );
+        }
+
+        tx.execute(
+            "INSERT INTO facts(episode_id, layer, corpus, statement, confidence, status, valid_from, valid_until, ingested_at, supersedes_fact_id, access_count, last_accessed_at)
+             VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, 0, ?9)",
+            params![
+                episode_id,
+                layer,
+                corpus,
+                statement,
+                confidence,
+                status,
+                valid_from,
+                valid_until,
+                now,
+                supersedes_fact_id
+            ],
+        )?;
+        let id = tx.last_insert_rowid();
+        tx.execute(
+            "INSERT INTO facts_fts(rowid, statement) VALUES (?1, ?2)",
+            params![id, statement],
+        )?;
+
+        let triple_info = Self::index_fact_entities_and_triple_on(
+            tx, id, statement, subject, predicate, object, aliases,
+        )?;
+
+        let mut final_supersedes = supersedes_fact_id;
+        if auto_supersede
+            && status == "active"
+            && let Some((subj_id, subj_canon, pred, new_obj)) = triple_info
+        {
+            let new_obj_cmp = normalize_object_compare(&new_obj);
+            let candidates: Vec<(i64, String, String)> = {
+                let mut stmt = tx.prepare(
+                    "SELECT f.id, f.valid_from, t.object_value
+                     FROM fact_triples t
+                     JOIN facts f ON f.id = t.fact_id
+                     WHERE t.subject_entity_id = ?1
+                       AND t.predicate = ?2
+                       AND f.layer = ?3
+                       AND f.corpus = ?4
+                       AND f.status = 'active'
+                       AND f.id != ?5
+                     ORDER BY f.valid_from DESC, f.id DESC",
+                )?;
+                stmt.query_map(params![subj_id, pred, layer, corpus, id], |r| {
+                    Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+                })?
+                .collect::<std::result::Result<Vec<_>, _>>()?
+            };
+
+            let mut newest_superseded: Option<i64> = None;
+            for (old_id, old_valid_from, old_obj) in candidates {
+                if normalize_object_compare(&old_obj) == new_obj_cmp || old_valid_from.as_str() > valid_from {
+                    continue;
+                }
+                tx.execute(
+                    "UPDATE facts SET status = 'superseded', valid_until = COALESCE(valid_until, ?1)
+                     WHERE id = ?2 AND layer = ?3 AND corpus = ?4",
+                    params![valid_from, old_id, layer, corpus],
+                )?;
+                if newest_superseded.is_none() {
+                    newest_superseded = Some(old_id);
+                }
+                Self::record_audit_on(
+                    tx,
+                    "consolidation_supersede",
+                    layer,
+                    corpus,
+                    &format!("fact:{id}"),
+                    &format!(
+                        "Auto-superseded conflicting fact:{old_id} on ({subj_canon} {pred}: '{old_obj}' -> '{new_obj}')"
+                    ),
+                )?;
+            }
+            if final_supersedes.is_none()
+                && let Some(old_id) = newest_superseded
+            {
+                tx.execute(
+                    "UPDATE facts SET supersedes_fact_id = ?1 WHERE id = ?2",
+                    params![old_id, id],
+                )?;
+                final_supersedes = Some(old_id);
+            }
+        }
+
+        Self::record_audit_on(
+            tx,
+            "fact_write",
+            layer,
+            corpus,
+            &format!("fact:{id}"),
+            &format!("Linked bi-temporal fact to episode:{episode_id}"),
+        )?;
+
+        let retention = ebbinghaus_retention(now, 0, layer);
+        Ok(Fact {
+            id,
+            episode_id,
+            layer: layer.to_string(),
+            corpus: corpus.to_string(),
+            statement: statement.to_string(),
+            confidence,
+            status: status.to_string(),
+            citation: format!("episode:{episode_id}#fact:{id}"),
+            valid_from: valid_from.to_string(),
+            valid_until: valid_until.map(ToString::to_string),
+            ingested_at: now.to_string(),
+            supersedes_fact_id: final_supersedes,
+            access_count: 0,
+            last_accessed_at: now.to_string(),
+            retention,
+        })
+    }
+
+    /// Transactional batch ingest for up to 500 episodes and/or facts.
+    /// Validates and runs pre-write secret redaction on EVERY item before writing anything,
+    /// commits all writes in a single SQLite transaction, and optionally embeds created records.
+    pub fn ingest_batch(
+        &self,
+        req: &BatchIngestRequest,
+        embedder: Option<&Embedder>,
+        model: &str,
+    ) -> Result<Value> {
+        let nested_facts: usize = req.episodes.iter().map(|e| e.facts.len()).sum();
+        let total_items = req.episodes.len() + nested_facts + req.facts.len();
+        ensure!(
+            (1..=MAX_BATCH_INGEST_ITEMS).contains(&total_items),
+            "batch must contain 1..={MAX_BATCH_INGEST_ITEMS} items"
+        );
+
+        let now = canonical_utc_rfc3339(Utc::now());
+
+        // Pre-validate & run secret redaction on EVERY episode and fact BEFORE starting writes.
+        let mut prepared_nested_ts: Vec<Vec<(String, Option<String>)>> =
+            Vec::with_capacity(req.episodes.len());
+        for ep in &req.episodes {
+            validate_label(&ep.layer, "layer")?;
+            validate_label(&ep.corpus, "corpus")?;
+            ensure!(
+                !ep.title.trim().is_empty() && ep.title.chars().count() <= 256,
+                "title must be 1..=256 chars"
+            );
+            ensure!(
+                !ep.content.trim().is_empty() && ep.content.chars().count() <= MAX_CONTENT_CHARS,
+                "content must be 1..={MAX_CONTENT_CHARS} chars"
+            );
+            ensure!(
+                ep.source.chars().count() <= MAX_LABEL_CHARS,
+                "source must be <= {MAX_LABEL_CHARS} chars"
+            );
+            if let Err(blocked) = redaction::check_secrets(&ep.layer)
+                .and_then(|()| redaction::check_secrets(&ep.corpus))
+                .and_then(|()| redaction::check_secrets(&ep.title))
+                .and_then(|()| redaction::check_secrets(&ep.content))
+                .and_then(|()| redaction::check_secrets(&ep.source))
+            {
+                let safe_layer = if redaction::check_secrets(&ep.layer).is_err() {
+                    "[REDACTED]"
+                } else {
+                    ep.layer.as_str()
+                };
+                let safe_corpus = if redaction::check_secrets(&ep.corpus).is_err() {
+                    "[REDACTED]"
+                } else {
+                    ep.corpus.as_str()
+                };
+                let _ = self.record_audit(
+                    "redaction_blocked",
+                    safe_layer,
+                    safe_corpus,
+                    "batch:blocked",
+                    &format!("Blocked batch episode write by rule {}", blocked.rule),
+                );
+                return Err(blocked.into());
+            }
+
+            let mut fact_ts = Vec::with_capacity(ep.facts.len());
+            for f in &ep.facts {
+                if let Err(blocked) = Self::check_fact_redaction(
+                    &f.statement,
+                    f.subject.as_deref(),
+                    f.predicate.as_deref(),
+                    f.object.as_deref(),
+                    &f.aliases,
+                ) {
+                    let _ = self.record_audit(
+                        "redaction_blocked",
+                        &ep.layer,
+                        &ep.corpus,
+                        "batch:blocked",
+                        &format!("Blocked batch fact write by rule {}", blocked.rule),
+                    );
+                    return Err(blocked.into());
+                }
+                let ts = Self::validate_fact_fields(
+                    &f.statement,
+                    f.confidence,
+                    &f.status,
+                    f.subject.as_deref(),
+                    f.predicate.as_deref(),
+                    f.object.as_deref(),
+                    &f.aliases,
+                    f.valid_from.as_deref(),
+                    f.valid_until.as_deref(),
+                    &now,
+                )?;
+                fact_ts.push(ts);
+            }
+            prepared_nested_ts.push(fact_ts);
+        }
+
+        let mut prepared_top_fact_ts: Vec<(String, Option<String>)> =
+            Vec::with_capacity(req.facts.len());
+        for f in &req.facts {
+            if let Err(blocked) = Self::check_fact_redaction(
+                &f.statement,
+                f.subject.as_deref(),
+                f.predicate.as_deref(),
+                f.object.as_deref(),
+                &f.aliases,
+            ) {
+                let _ = self.record_audit(
+                    "redaction_blocked",
+                    "batch",
+                    "batch",
+                    &format!("episode:{}", f.episode_id),
+                    &format!("Blocked batch fact write by rule {}", blocked.rule),
+                );
+                return Err(blocked.into());
+            }
+            let ts = Self::validate_fact_fields(
+                &f.statement,
+                f.confidence,
+                &f.status,
+                f.subject.as_deref(),
+                f.predicate.as_deref(),
+                f.object.as_deref(),
+                &f.aliases,
+                f.valid_from.as_deref(),
+                f.valid_until.as_deref(),
+                &now,
+            )?;
+            prepared_top_fact_ts.push(ts);
+        }
+
+        // Single atomic SQLite transaction for all episodes and facts.
+        let tx = self.conn.unchecked_transaction()?;
+        let mut created_episodes = Vec::with_capacity(req.episodes.len());
+        let mut created_facts = Vec::with_capacity(nested_facts + req.facts.len());
+
+        for (ep_idx, ep_in) in req.episodes.iter().enumerate() {
+            let title = ep_in.title.trim();
+            let content = ep_in.content.trim();
+            let source = if ep_in.source.trim().is_empty() {
+                "api"
+            } else {
+                ep_in.source.trim()
+            };
+            tx.execute(
+                "INSERT OR IGNORE INTO layers(name, created_at) VALUES (?1, ?2)",
+                params![ep_in.layer, now],
+            )?;
+            tx.execute(
+                "INSERT INTO episodes(layer, corpus, title, content, source, created_at)
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
+                params![ep_in.layer, ep_in.corpus, title, content, source, now],
+            )?;
+            let ep_id = tx.last_insert_rowid();
+            tx.execute(
+                "INSERT INTO episodes_fts(rowid, title, content) VALUES (?1, ?2, ?3)",
+                params![ep_id, title, content],
+            )?;
+            Self::record_audit_on(
+                &tx,
+                "episode_write",
+                &ep_in.layer,
+                &ep_in.corpus,
+                &format!("episode:{ep_id}"),
+                &format!("Recorded episode '{title}'"),
+            )?;
+            let ep = Episode {
+                id: ep_id,
+                layer: ep_in.layer.clone(),
+                corpus: ep_in.corpus.clone(),
+                title: title.to_string(),
+                content: content.to_string(),
+                source: source.to_string(),
+                created_at: now.clone(),
+            };
+            for (f_idx, f_in) in ep_in.facts.iter().enumerate() {
+                let (ref vf, ref vu) = prepared_nested_ts[ep_idx][f_idx];
+                let fact = Self::insert_fact_on(
+                    &tx,
+                    ep.id,
+                    &ep.layer,
+                    &ep.corpus,
+                    &f_in.statement,
+                    f_in.confidence,
+                    &f_in.status,
+                    vf,
+                    vu.as_deref(),
+                    f_in.supersedes_fact_id,
+                    f_in.subject.as_deref(),
+                    f_in.predicate.as_deref(),
+                    f_in.object.as_deref(),
+                    &f_in.aliases,
+                    f_in.auto_supersede,
+                    &now,
+                )?;
+                created_facts.push(fact);
+            }
+            created_episodes.push(ep);
+        }
+
+        for (f_idx, f_in) in req.facts.iter().enumerate() {
+            let (layer, corpus): (String, String) = tx
+                .query_row(
+                    "SELECT layer, corpus FROM episodes WHERE id = ?1",
+                    params![f_in.episode_id],
+                    |r| Ok((r.get(0)?, r.get(1)?)),
+                )
+                .with_context(|| format!("episode {} not found", f_in.episode_id))?;
+            let (ref vf, ref vu) = prepared_top_fact_ts[f_idx];
+            let fact = Self::insert_fact_on(
+                &tx,
+                f_in.episode_id,
+                &layer,
+                &corpus,
+                &f_in.statement,
+                f_in.confidence,
+                &f_in.status,
+                vf,
+                vu.as_deref(),
+                f_in.supersedes_fact_id,
+                f_in.subject.as_deref(),
+                f_in.predicate.as_deref(),
+                f_in.object.as_deref(),
+                &f_in.aliases,
+                f_in.auto_supersede,
+                &now,
+            )?;
+            created_facts.push(fact);
+        }
+
+        Self::record_audit_on(
+            &tx,
+            "batch_ingest",
+            "all",
+            "all",
+            "batch",
+            &format!(
+                "Committed batch ingest: {} episodes, {} facts",
+                created_episodes.len(),
+                created_facts.len()
+            ),
+        )?;
+        tx.commit()?;
+
+        // Optional embedding outside the transaction so network calls never hold SQLite locks.
+        let mut vectors_embedded = 0usize;
+        if let Some(emb) = embedder
+            && emb.has_endpoints()
+            && !model.trim().is_empty()
+        {
+            let mut expected_dim = self.model_dimension(model);
+            let mut consecutive_failures = 0usize;
+            for ep in &created_episodes {
+                let text = format!("{}
+{}", ep.title, ep.content);
+                if let Some(vec) = emb.embed(&text, expected_dim) {
+                    expected_dim = Some(vec.len());
+                    if self.set_vector("episode", ep.id, model, &vec).is_ok() {
+                        vectors_embedded += 1;
+                    }
+                    consecutive_failures = 0;
+                } else {
+                    consecutive_failures += 1;
+                    if consecutive_failures >= 3 {
+                        break;
+                    }
+                }
+            }
+            if consecutive_failures < 3 {
+                for fact in &created_facts {
+                    if let Some(vec) = emb.embed(&fact.statement, expected_dim) {
+                        expected_dim = Some(vec.len());
+                        if self.set_vector("fact", fact.id, model, &vec).is_ok() {
+                            vectors_embedded += 1;
+                        }
+                        consecutive_failures = 0;
+                    } else {
+                        consecutive_failures += 1;
+                        if consecutive_failures >= 3 {
+                            break;
+                        }
+                    }
+                }
+            }
+            if consecutive_failures < 3 {
+                vectors_embedded += self
+                    .embed_missing_entities(emb, model, 128, expected_dim)
+                    .unwrap_or(0);
+            }
+        }
+
+        Ok(json!({
+            "ok": true,
+            "episodes_created": created_episodes.len(),
+            "facts_created": created_facts.len(),
+            "vectors_embedded": vectors_embedded,
+            "episodes": created_episodes,
+            "facts": created_facts
+        }))
+    }
 }
 
 pub fn is_redaction_blocked(err: &anyhow::Error) -> Option<&RedactionBlocked> {
     err.downcast_ref::<RedactionBlocked>()
+}
+
+pub fn is_version_conflict(err: &anyhow::Error) -> Option<&BlockVersionConflict> {
+    err.downcast_ref::<BlockVersionConflict>()
 }
 
 #[cfg(test)]
@@ -3498,5 +5211,376 @@ mod tests {
         assert_eq!(migrated.len(), 1);
         assert_eq!(migrated[0].id, f_tz1.id);
         assert_eq!(migrated[0].valid_from, "2026-05-31T21:00:00.000000000Z");
+    }
+
+    #[test]
+    fn hipporag2_dense_and_offline_entity_synonymy_enables_2hop_ppr_recall() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = MemoryStore::open(tmp.path()).unwrap();
+
+        // Separate episodes so facts ONLY connect through entity_synonym_edges.
+        let ep1 = store
+            .add_episode(&NewEpisode {
+                layer: "semantic".into(),
+                corpus: "syn".into(),
+                title: "Codename registry".into(),
+                content: "First independent note.".into(),
+                source: "test".into(),
+            })
+            .unwrap();
+        let ep2 = store
+            .add_episode(&NewEpisode {
+                layer: "semantic".into(),
+                corpus: "syn".into(),
+                title: "Deployment log".into(),
+                content: "Second independent note.".into(),
+                source: "test".into(),
+            })
+            .unwrap();
+
+        // Vector-based synonymy: completely distinct lexical names ("Kestrel" vs "Falcon").
+        let f_a = store
+            .add_fact(&NewFact {
+                episode_id: ep1.id,
+                statement: "Kestrel handles ingress routing.".into(),
+                subject: Some("Kestrel".into()),
+                predicate: Some("role".into()),
+                object: Some("ingress routing".into()),
+                ..Default::default()
+            })
+            .unwrap();
+        let f_b = store
+            .add_fact(&NewFact {
+                episode_id: ep2.id,
+                statement: "Falcon terminates TLS on port 443.".into(),
+                subject: Some("Falcon".into()),
+                predicate: Some("tls_port".into()),
+                object: Some("443".into()),
+                ..Default::default()
+            })
+            .unwrap();
+
+        let kestrel_id: i64 = store
+            .conn
+            .query_row(
+                "SELECT id FROM entities WHERE canonical_name = 'kestrel'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+        let falcon_id: i64 = store
+            .conn
+            .query_row(
+                "SELECT id FROM entities WHERE canonical_name = 'falcon'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap();
+
+        store
+            .set_entity_vector(kestrel_id, "test-embed", &[0.99, 0.14, 0.0])
+            .unwrap();
+        store
+            .set_entity_vector(falcon_id, "test-embed", &[0.98, 0.19, 0.0])
+            .unwrap();
+
+        let linked = store.link_entity_synonyms(0.78, 500).unwrap();
+        assert!(linked >= 1);
+
+        // Query mentions only Kestrel; zero lexical overlap with Falcon.
+        // PPR traverses f_a -> entity:kestrel -> entity:falcon -> f_b!
+        let hits = store
+            .search_records("Kestrel", Some("semantic"), Some("syn"), None, 10)
+            .unwrap();
+        assert_eq!(hits[0]["id"].as_i64().unwrap(), f_a.id);
+        let f_b_hit = hits
+            .iter()
+            .find(|h| h["id"].as_i64() == Some(f_b.id))
+            .expect("2-hop dense synonym fact f_b must be recalled via PPR");
+        assert_eq!(f_b_hit["graph_expanded"], true);
+
+        // Offline zero-LLM deterministic synonymy: acronym ("GPU" <-> "Graphics Processing Unit").
+        let ep3 = store
+            .add_episode(&NewEpisode {
+                layer: "semantic".into(),
+                corpus: "offline_syn".into(),
+                title: "Hardware A".into(),
+                content: "Alpha.".into(),
+                source: "test".into(),
+            })
+            .unwrap();
+        let ep4 = store
+            .add_episode(&NewEpisode {
+                layer: "semantic".into(),
+                corpus: "offline_syn".into(),
+                title: "Hardware B".into(),
+                content: "Beta.".into(),
+                source: "test".into(),
+            })
+            .unwrap();
+        let f_gpu = store
+            .add_fact(&NewFact {
+                episode_id: ep3.id,
+                statement: "GPU runs quantized models.".into(),
+                subject: Some("GPU".into()),
+                predicate: Some("workload".into()),
+                object: Some("quantized models".into()),
+                ..Default::default()
+            })
+            .unwrap();
+        let f_full = store
+            .add_fact(&NewFact {
+                episode_id: ep4.id,
+                statement: "Graphics Processing Unit uses 130W cap.".into(),
+                subject: Some("Graphics Processing Unit".into()),
+                predicate: Some("power_cap".into()),
+                object: Some("130W".into()),
+                ..Default::default()
+            })
+            .unwrap();
+
+        let linked_offline = store.link_entity_synonyms(0.78, 500).unwrap();
+        assert!(linked_offline >= 1);
+
+        let offline_hits = store
+            .search_records("GPU", Some("semantic"), Some("offline_syn"), None, 10)
+            .unwrap();
+        assert_eq!(offline_hits[0]["id"].as_i64().unwrap(), f_gpu.id);
+        assert!(
+            offline_hits
+                .iter()
+                .any(|h| h["id"].as_i64() == Some(f_full.id) && h["graph_expanded"] == true),
+            "offline acronym synonym fact must be recalled via PPR"
+        );
+
+        // graph_snapshot surfaces synonym edges too.
+        let snap = store.graph_snapshot(Some("semantic"), Some("syn")).unwrap();
+        assert!(
+            snap["edges"]
+                .as_array()
+                .unwrap()
+                .iter()
+                .any(|e| e["kind"] == "synonym")
+        );
+    }
+
+    #[test]
+    fn core_memory_blocks_enforce_concurrency_bounds_and_redaction() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = MemoryStore::open(tmp.path()).unwrap();
+
+        let v1 = store
+            .set_memory_block(&UpsertMemoryBlock {
+                namespace: "agent_alpha".into(),
+                block_key: "persona".into(),
+                content: "Concise systems engineer.".into(),
+                max_chars: Some(256),
+                expected_version: Some(0),
+            })
+            .unwrap();
+        assert_eq!(v1.version, 1);
+
+        let v2 = store
+            .set_memory_block(&UpsertMemoryBlock {
+                namespace: "agent_alpha".into(),
+                block_key: "persona".into(),
+                content: "Concise distributed systems engineer.".into(),
+                max_chars: Some(256),
+                expected_version: Some(1),
+            })
+            .unwrap();
+        assert_eq!(v2.version, 2);
+
+        // Stale expected_version fails with BlockVersionConflict
+        let err = store
+            .set_memory_block(&UpsertMemoryBlock {
+                namespace: "agent_alpha".into(),
+                block_key: "persona".into(),
+                content: "Stale update.".into(),
+                max_chars: None,
+                expected_version: Some(1),
+            })
+            .unwrap_err();
+        let conflict = is_version_conflict(&err).expect("expected BlockVersionConflict");
+        assert_eq!(conflict.expected_version, 1);
+        assert_eq!(conflict.actual_version, 2);
+
+        // Exceeding max_chars rejected
+        assert!(
+            store
+                .set_memory_block(&UpsertMemoryBlock {
+                    namespace: "agent_alpha".into(),
+                    block_key: "tiny".into(),
+                    content: "0123456789".into(),
+                    max_chars: Some(5),
+                    expected_version: None,
+                })
+                .is_err()
+        );
+
+        // Secret blocked by redaction
+        let fake_secret = format!("{}{}", "sk-", "1234567890abcdefghijklmnop");
+        let blocked = store
+            .set_memory_block(&UpsertMemoryBlock {
+                namespace: "agent_alpha".into(),
+                block_key: "secrets".into(),
+                content: format!("token={fake_secret}"),
+                max_chars: None,
+                expected_version: None,
+            })
+            .unwrap_err();
+        assert!(is_redaction_blocked(&blocked).is_some());
+        assert!(
+            store
+                .get_memory_block("agent_alpha", "secrets")
+                .unwrap()
+                .is_none()
+        );
+
+        let audit = store.folio_entries(20).unwrap();
+        assert!(audit.iter().any(|a| a.action == "block_write"));
+        assert!(audit.iter().any(|a| a.action == "redaction_blocked"));
+    }
+
+    #[test]
+    fn transactional_batch_ingest_commits_atomically_and_rolls_back_on_secret() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = MemoryStore::open(tmp.path()).unwrap();
+
+        let good_batch = BatchIngestRequest {
+            episodes: vec![BatchEpisodeInput {
+                layer: "semantic".into(),
+                corpus: "batch_ok".into(),
+                title: "Batch Ep 1".into(),
+                content: "Batch content one.".into(),
+                source: "test".into(),
+                facts: vec![
+                    BatchFactInput {
+                        statement: "Alpha port is 5820.".into(),
+                        confidence: 0.95,
+                        status: "active".into(),
+                        valid_from: None,
+                        valid_until: None,
+                        supersedes_fact_id: None,
+                        subject: None,
+                        predicate: None,
+                        object: None,
+                        aliases: Vec::new(),
+                        auto_supersede: false,
+                    },
+                    BatchFactInput {
+                        statement: "Beta port is 5900.".into(),
+                        confidence: 0.92,
+                        status: "active".into(),
+                        valid_from: None,
+                        valid_until: None,
+                        supersedes_fact_id: None,
+                        subject: None,
+                        predicate: None,
+                        object: None,
+                        aliases: Vec::new(),
+                        auto_supersede: false,
+                    },
+                ],
+            }],
+            facts: Vec::new(),
+        };
+        let res = store.ingest_batch(&good_batch, None, "test-model").unwrap();
+        assert_eq!(res["episodes_created"], 1);
+        assert_eq!(res["facts_created"], 2);
+
+        // Batch containing a secret in item #2 must fail atomically with 0 items written!
+        let fake_gh = format!("{}{}", "ghp_", "1234567890abcdefghijklmnop");
+        let poisoned = BatchIngestRequest {
+            episodes: vec![BatchEpisodeInput {
+                layer: "semantic".into(),
+                corpus: "batch_poison".into(),
+                title: "Clean first episode".into(),
+                content: "Clean content.".into(),
+                source: "test".into(),
+                facts: vec![BatchFactInput {
+                    statement: format!("Leaked {fake_gh}"),
+                    confidence: 0.9,
+                    status: "active".into(),
+                    valid_from: None,
+                    valid_until: None,
+                    supersedes_fact_id: None,
+                    subject: None,
+                    predicate: None,
+                    object: None,
+                    aliases: Vec::new(),
+                    auto_supersede: false,
+                }],
+            }],
+            facts: Vec::new(),
+        };
+        let err = store.ingest_batch(&poisoned, None, "test-model").unwrap_err();
+        assert!(is_redaction_blocked(&err).is_some());
+        assert!(
+            store
+                .list_episodes(Some("semantic"), Some("batch_poison"), 10)
+                .unwrap()
+                .is_empty()
+        );
+    }
+
+    #[test]
+    fn sleep_consolidate_supersedes_near_duplicates_without_llm() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = MemoryStore::open(tmp.path()).unwrap();
+        let cfg = Config {
+            state_root: tmp.path().to_path_buf(),
+            ..Config::default()
+        };
+
+        let ep = store
+            .add_episode(&NewEpisode {
+                layer: "semantic".into(),
+                corpus: "dedup".into(),
+                title: "Redundant notes".into(),
+                content: "Duplicate facts test.".into(),
+                source: "test".into(),
+            })
+            .unwrap();
+        let f1 = store
+            .add_fact(&NewFact {
+                episode_id: ep.id,
+                statement: "Beacon listens on loopback port 5900.".into(),
+                valid_from: Some("2026-01-01T00:00:00Z".into()),
+                ..Default::default()
+            })
+            .unwrap();
+        let f2 = store
+            .add_fact(&NewFact {
+                episode_id: ep.id,
+                statement: "Beacon admin API binds to 127.0.0.1:5900.".into(),
+                valid_from: Some("2026-02-01T00:00:00Z".into()),
+                ..Default::default()
+            })
+            .unwrap();
+        store.set_vector("fact", f1.id, "test", &[1.0, 0.01, 0.0]).unwrap();
+        store.set_vector("fact", f2.id, "test", &[1.0, 0.02, 0.0]).unwrap();
+
+        let dry = store
+            .sleep_consolidate(&cfg, None, Some("semantic"), Some("dedup"), false)
+            .unwrap();
+        assert_eq!(dry["near_duplicates_detected"], 1);
+        assert_eq!(dry["near_duplicates_superseded"], 0);
+        assert_eq!(dry["llm_used"], false);
+
+        let applied = store
+            .sleep_consolidate(&cfg, None, Some("semantic"), Some("dedup"), true)
+            .unwrap();
+        assert_eq!(applied["near_duplicates_detected"], 1);
+        assert_eq!(applied["near_duplicates_superseded"], 1);
+
+        let facts = store
+            .list_facts(Some("semantic"), Some("dedup"), None, None, 10)
+            .unwrap();
+        let f1_after = facts.iter().find(|f| f.id == f1.id).unwrap();
+        let f2_after = facts.iter().find(|f| f.id == f2.id).unwrap();
+        assert_eq!(f1_after.status, "superseded");
+        assert_eq!(f2_after.status, "active");
+        assert_eq!(f2_after.supersedes_fact_id, Some(f1.id));
     }
 }

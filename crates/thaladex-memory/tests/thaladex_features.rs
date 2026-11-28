@@ -986,3 +986,504 @@ fn http_consolidate_hybrid_embedding_and_reindex_backfill() {
     );
 }
 
+
+#[test]
+fn memory_records_stage2_reranker_reorders_and_fails_open() {
+    let dir = TempDir::new().unwrap();
+    let vault = dir.path().join("vault");
+    let state = dir.path().join("state");
+    fs::create_dir_all(&vault).unwrap();
+    fs::create_dir_all(&state).unwrap();
+
+    // Local loopback mock /v1/rerank that prefers documents mentioning "TARGET_WINNER".
+    let rerank_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let rerank_addr = rerank_listener.local_addr().unwrap();
+    let stop = Arc::new(AtomicBool::new(false));
+    let stop_clone = stop.clone();
+    let rerank_thread = thread::spawn(move || {
+        rerank_listener.set_nonblocking(true).unwrap();
+        while !stop_clone.load(Ordering::Relaxed) {
+            match rerank_listener.accept() {
+                Ok((mut stream, _)) => {
+                    let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+                    let mut buf = vec![0u8; 65536];
+                    let n = stream.read(&mut buf).unwrap_or(0);
+                    let req_str = String::from_utf8_lossy(&buf[..n]);
+                    let body_str = req_str.split("\r\n\r\n").nth(1).unwrap_or("{}");
+                    let req_json: Value = serde_json::from_str(body_str).unwrap_or(json!({}));
+                    let docs = req_json["documents"]
+                        .as_array()
+                        .cloned()
+                        .unwrap_or_default();
+                    let mut results = Vec::new();
+                    for (idx, doc) in docs.iter().enumerate() {
+                        let text = doc.as_str().unwrap_or("");
+                        let score = if text.contains("TARGET_WINNER") {
+                            0.99
+                        } else {
+                            0.10 + (idx as f64) * 0.001
+                        };
+                        results.push(json!({"index": idx, "relevance_score": score}));
+                    }
+                    let resp_body = json!({"results": results}).to_string();
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        resp_body.len(),
+                        resp_body
+                    );
+                    let _ = stream.write_all(resp.as_bytes());
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    thread::sleep(Duration::from_millis(10));
+                }
+                Err(_) => break,
+            }
+        }
+    });
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    drop(listener);
+
+    let cfg = Config {
+        vault_root: vault.clone(),
+        state_root: state.clone(),
+        endpoints: vec![],
+        rerank_endpoint: Some(format!("http://{rerank_addr}/v1/rerank")),
+        rerank_model: Some("bge-reranker-v2".into()),
+        bind: addr,
+        ..Config::default()
+    };
+    index::build(&cfg).unwrap();
+
+    let store = memory::MemoryStore::open(&state).unwrap();
+    let ep = store
+        .add_episode(&memory::NewEpisode {
+            layer: "semantic".into(),
+            corpus: "rerank_mem".into(),
+            title: "Telemetry notes".into(),
+            content: "Baseline container.".into(),
+            source: "test".into(),
+        })
+        .unwrap();
+    let _f_decoy = store
+        .add_fact(&memory::NewFact {
+            episode_id: ep.id,
+            statement: "Zephyr cluster latency latency latency metrics baseline.".into(),
+            confidence: 0.99,
+            ..Default::default()
+        })
+        .unwrap();
+    let f_winner = store
+        .add_fact(&memory::NewFact {
+            episode_id: ep.id,
+            statement: "Zephyr TARGET_WINNER latency root cause fix.".into(),
+            confidence: 0.50,
+            ..Default::default()
+        })
+        .unwrap();
+    drop(store);
+
+    let cfg_clone = cfg.clone();
+    thread::spawn(move || {
+        let _ = http::serve(cfg_clone);
+    });
+    let base = format!("http://{addr}");
+    let client = reqwest::blocking::Client::builder()
+        .no_proxy()
+        .build()
+        .unwrap();
+    for _ in 0..40 {
+        if client.get(format!("{base}/health")).send().is_ok() {
+            break;
+        }
+        thread::sleep(Duration::from_millis(25));
+    }
+
+    // 1. Online reranker promotes f_winner to rank #1 with rerank_score and memory_reranked: true.
+    let resp: Value = client
+        .post(format!("{base}/v1/search"))
+        .json(&json!({
+            "query": "Zephyr latency",
+            "layer": "semantic",
+            "corpus": "rerank_mem",
+            "limit": 2
+        }))
+        .send()
+        .unwrap()
+        .json()
+        .unwrap();
+    assert_eq!(resp["memory_reranked"], true);
+    let mems = resp["memory_records"].as_array().unwrap();
+    assert!(!mems.is_empty());
+    assert_eq!(mems[0]["id"].as_i64().unwrap(), f_winner.id);
+    assert!((mems[0]["rerank_score"].as_f64().unwrap() - 0.99).abs() < 1e-6);
+
+    // 2. Stop mock reranker -> fails open gracefully preserving Stage-1 order with memory_reranked: false.
+    stop.store(true, Ordering::Relaxed);
+    let _ = rerank_thread.join();
+
+    let fallback: Value = client
+        .post(format!("{base}/v1/search"))
+        .json(&json!({
+            "query": "Zephyr latency",
+            "layer": "semantic",
+            "corpus": "rerank_mem",
+            "limit": 2
+        }))
+        .send()
+        .unwrap()
+        .json()
+        .unwrap();
+    assert_eq!(fallback["memory_reranked"], false);
+    assert!(!fallback["memory_records"].as_array().unwrap().is_empty());
+    assert!(fallback["memory_records"][0].get("rerank_score").is_none());
+}
+
+#[test]
+fn cognitive_llm_extract_sleep_blocks_batch_and_temporal_hints_end_to_end() {
+    let dir = TempDir::new().unwrap();
+    let vault = dir.path().join("vault");
+    let state = dir.path().join("state");
+    fs::create_dir_all(&vault).unwrap();
+    fs::create_dir_all(&state).unwrap();
+
+    // Local loopback mock /v1/chat/completions handling both OpenIE extraction and sleep reflection.
+    let llm_listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let llm_addr = llm_listener.local_addr().unwrap();
+    let stop = Arc::new(AtomicBool::new(false));
+    let stop_clone = stop.clone();
+    let fake_leaked = format!("{}{}", "sk-", "9999999999abcdefghijklmnop");
+    let fake_leaked_srv = fake_leaked.clone();
+
+    let llm_thread = thread::spawn(move || {
+        llm_listener.set_nonblocking(true).unwrap();
+        while !stop_clone.load(Ordering::Relaxed) {
+            match llm_listener.accept() {
+                Ok((mut stream, _)) => {
+                    let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+                    let mut buf = vec![0u8; 65536];
+                    let n = stream.read(&mut buf).unwrap_or(0);
+                    let req_str = String::from_utf8_lossy(&buf[..n]);
+                    let body_str = req_str.split("\r\n\r\n").nth(1).unwrap_or("{}");
+                    let req_json: Value = serde_json::from_str(body_str).unwrap_or(json!({}));
+                    let sys = req_json["messages"][0]["content"].as_str().unwrap_or("");
+                    let usr = req_json["messages"][1]["content"].as_str().unwrap_or("");
+
+                    let content = if sys.contains("OpenIE") {
+                        // Return one valid fact and one secret-tainted fact (which MUST be redacted).
+                        json!({
+                            "facts": [
+                                {
+                                    "statement": "Orion gateway routes TLS traffic on port 443.",
+                                    "subject": "Orion",
+                                    "predicate": "tls_port",
+                                    "object": "443",
+                                    "aliases": ["orion-edge"],
+                                    "layer": "semantic",
+                                    "confidence": 0.93
+                                },
+                                {
+                                    "statement": format!("Orion token is {}", fake_leaked_srv),
+                                    "subject": "Orion",
+                                    "predicate": "token",
+                                    "object": "secret",
+                                    "confidence": 0.9
+                                }
+                            ]
+                        })
+                        .to_string()
+                    } else {
+                        // Sleep consolidation reflection: detect paraphrased contradiction between oldest two active facts.
+                        let facts: Vec<Value> = serde_json::from_str(usr).unwrap_or_default();
+                        let mut contradictions = Vec::new();
+                        let mut reflections = Vec::new();
+                        let old_f = facts
+                            .iter()
+                            .find(|f| f["statement"].as_str().unwrap_or("").contains("legacy_512"));
+                        let new_f = facts
+                            .iter()
+                            .find(|f| f["statement"].as_str().unwrap_or("").contains("upgraded_1024"));
+                        if let (Some(o), Some(n)) = (old_f, new_f) {
+                            let oid = o["id"].as_i64().unwrap();
+                            let nid = n["id"].as_i64().unwrap();
+                            contradictions.push(json!({
+                                "older_fact_id": oid,
+                                "newer_fact_id": nid,
+                                "reason": "Paraphrased buffer ceiling increased from 512 to 1024"
+                            }));
+                            reflections.push(json!({
+                                "statement": "Orion buffer capacity has doubled to 1024 slots.",
+                                "layer": "procedural",
+                                "source_fact_ids": [nid],
+                                "confidence": 0.92
+                            }));
+                        }
+                        json!({
+                            "contradictions": contradictions,
+                            "reflections": reflections
+                        })
+                        .to_string()
+                    };
+
+                    let resp_body = json!({
+                        "choices": [{"message": {"content": content}}]
+                    })
+                    .to_string();
+                    let resp = format!(
+                        "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                        resp_body.len(),
+                        resp_body
+                    );
+                    let _ = stream.write_all(resp.as_bytes());
+                }
+                Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                    thread::sleep(Duration::from_millis(10));
+                }
+                Err(_) => break,
+            }
+        }
+    });
+
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    drop(listener);
+
+    let cfg = Config {
+        vault_root: vault.clone(),
+        state_root: state.clone(),
+        endpoints: vec![],
+        llm_endpoint: Some(format!("http://{llm_addr}/v1/chat/completions")),
+        llm_model: Some("local-llm".into()),
+        bind: addr,
+        ..Config::default()
+    };
+    index::build(&cfg).unwrap();
+
+    let cfg_srv = cfg.clone();
+    thread::spawn(move || {
+        let _ = http::serve(cfg_srv);
+    });
+    let base = format!("http://{addr}");
+    let client = reqwest::blocking::Client::builder()
+        .no_proxy()
+        .build()
+        .unwrap();
+    for _ in 0..40 {
+        if client.get(format!("{base}/health")).send().is_ok() {
+            break;
+        }
+        thread::sleep(Duration::from_millis(25));
+    }
+
+    // 1. POST /v1/memory/episodes with extract: true persists clean fact and blocks secret fact.
+    let ep_resp: Value = client
+        .post(format!("{base}/v1/memory/episodes"))
+        .json(&json!({
+            "layer": "semantic",
+            "corpus": "cog_e2e",
+            "title": "Orion TLS config",
+            "content": "Orion gateway handles TLS on 443.",
+            "extract": true
+        }))
+        .send()
+        .unwrap()
+        .json()
+        .unwrap();
+    let extracted = ep_resp["extracted_facts"].as_array().unwrap();
+    assert_eq!(extracted.len(), 1);
+    assert!(
+        extracted[0]["statement"]
+            .as_str()
+            .unwrap()
+            .contains("port 443")
+    );
+
+    // 2. Transactional Batch Ingest (POST /v1/memory/ingest/batch) with bi-temporal facts
+    //    using differing phrasings for paraphrased contradiction + temporal hint test.
+    let batch_resp = client
+        .post(format!("{base}/v1/memory/ingest/batch"))
+        .json(&json!({
+            "episodes": [{
+                "layer": "semantic",
+                "corpus": "cog_e2e",
+                "title": "Buffer timeline",
+                "content": "Historical buffer sizing.",
+                "facts": [
+                    {
+                        "statement": "Orion queue cap is legacy_512 slots.",
+                        "valid_from": "2025-01-01T00:00:00Z"
+                    },
+                    {
+                        "statement": "Maximum Orion ring capacity became upgraded_1024 slots.",
+                        "valid_from": "2025-07-01T00:00:00Z"
+                    }
+                ]
+            }]
+        }))
+        .send()
+        .unwrap();
+    assert_eq!(batch_resp.status(), 201);
+    let batch_json: Value = batch_resp.json().unwrap();
+    assert_eq!(batch_json["episodes_created"], 1);
+    assert_eq!(batch_json["facts_created"], 2);
+    let old_fact_id = batch_json["facts"][0]["id"].as_i64().unwrap();
+    let new_fact_id = batch_json["facts"][1]["id"].as_i64().unwrap();
+
+    // 3. POST /v1/memory/sleep resolves paraphrased contradiction + records cited reflection!
+    let sleep_json: Value = client
+        .post(format!("{base}/v1/memory/sleep"))
+        .json(&json!({
+            "layer": "semantic",
+            "corpus": "cog_e2e",
+            "apply": true
+        }))
+        .send()
+        .unwrap()
+        .json()
+        .unwrap();
+    assert_eq!(sleep_json["llm_used"], true);
+    assert_eq!(sleep_json["semantic_supersessions_applied"], 1);
+    assert_eq!(sleep_json["reflections_created"].as_array().unwrap().len(), 1);
+
+    // 4. Natural-language temporal query hinting:
+    //    - Without auto_temporal: inferred_as_of is populated, does NOT restrict results.
+    let no_auto: Value = client
+        .post(format!("{base}/v1/search"))
+        .json(&json!({
+            "query": "Orion capacity in March 2025",
+            "layer": "semantic",
+            "corpus": "cog_e2e"
+        }))
+        .send()
+        .unwrap()
+        .json()
+        .unwrap();
+    assert_eq!(no_auto["inferred_as_of"], "2025-03-31T23:59:59.000000000Z");
+    let no_auto_ids: Vec<i64> = no_auto["memory_records"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|h| h["record_type"] == "fact")
+        .filter_map(|h| h["id"].as_i64())
+        .collect();
+    assert!(no_auto_ids.contains(&new_fact_id));
+
+    //    - With auto_temporal: true -> automatically applies inferred_as_of (March 2025 sees old_fact_id only!).
+    let with_auto: Value = client
+        .post(format!("{base}/v1/search"))
+        .json(&json!({
+            "query": "Orion capacity in March 2025",
+            "layer": "semantic",
+            "corpus": "cog_e2e",
+            "auto_temporal": true
+        }))
+        .send()
+        .unwrap()
+        .json()
+        .unwrap();
+    assert_eq!(with_auto["inferred_as_of"], "2025-03-31T23:59:59.000000000Z");
+    let auto_fact_ids: Vec<i64> = with_auto["memory_records"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|h| h["record_type"] == "fact")
+        .filter_map(|h| h["id"].as_i64())
+        .collect();
+    assert!(auto_fact_ids.contains(&old_fact_id));
+    assert!(!auto_fact_ids.contains(&new_fact_id));
+
+    // 5. Core Memory Blocks HTTP PUT/GET + 409 Conflict + 422 Redaction + MCP tools
+    let b1: Value = client
+        .put(format!("{base}/v1/memory/blocks"))
+        .json(&json!({
+            "namespace": "fleet",
+            "block_key": "operator_rules",
+            "content": "Always bind dashboards to loopback behind Beacon.",
+            "max_chars": 1024,
+            "expected_version": 0
+        }))
+        .send()
+        .unwrap()
+        .json()
+        .unwrap();
+    assert_eq!(b1["version"], 1);
+
+    // Stale version returns HTTP 409 CONFLICT
+    let conflict_resp = client
+        .put(format!("{base}/v1/memory/blocks"))
+        .json(&json!({
+            "namespace": "fleet",
+            "block_key": "operator_rules",
+            "content": "Conflicting write.",
+            "expected_version": 0
+        }))
+        .send()
+        .unwrap();
+    assert_eq!(conflict_resp.status(), 409);
+
+    // Secret in block returns HTTP 422 REDACTION_BLOCKED
+    let red_resp = client
+        .put(format!("{base}/v1/memory/blocks"))
+        .json(&json!({
+            "namespace": "fleet",
+            "block_key": "bad_block",
+            "content": format!("leaked={fake_leaked}")
+        }))
+        .send()
+        .unwrap();
+    assert_eq!(red_resp.status(), 422);
+
+    let blocks_get: Value = client
+        .get(format!("{base}/v1/memory/blocks?namespace=fleet"))
+        .send()
+        .unwrap()
+        .json()
+        .unwrap();
+    assert_eq!(blocks_get["blocks"].as_array().unwrap().len(), 1);
+
+    // MCP tools list includes all new cognitive tools & dispatch works
+    let tools_list = mcp::dispatch(
+        &cfg,
+        &json!({"jsonrpc":"2.0","id":1,"method":"tools/list"}),
+    )
+    .unwrap();
+    let tool_names: Vec<&str> = tools_list["result"]["tools"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|t| t["name"].as_str())
+        .collect();
+    for expected in [
+        "memory_block_get",
+        "memory_block_set",
+        "memory_sleep",
+        "memory_ingest_batch",
+    ] {
+        assert!(tool_names.contains(&expected), "missing MCP tool {expected}");
+    }
+
+    let mcp_get = mcp::dispatch(
+        &cfg,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": 2,
+            "method": "tools/call",
+            "params": {
+                "name": "memory_block_get",
+                "arguments": {"namespace": "fleet", "block_key": "operator_rules"}
+            }
+        }),
+    )
+    .unwrap();
+    assert_eq!(mcp_get["result"]["isError"], false);
+    assert!(
+        mcp_get["result"]["content"][0]["text"]
+            .as_str()
+            .unwrap()
+            .contains("Beacon")
+    );
+
+    stop.store(true, Ordering::Relaxed);
+    let _ = llm_thread.join();
+}

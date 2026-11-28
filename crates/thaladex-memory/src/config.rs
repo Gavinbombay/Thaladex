@@ -44,6 +44,12 @@ pub struct Config {
     pub rerank_endpoint: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rerank_model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub llm_endpoint: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub llm_model: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub llm_api_key_env: Option<String>,
 }
 
 impl Default for Config {
@@ -73,6 +79,9 @@ impl Default for Config {
             http_request_timeout_secs: default_http_request_timeout_secs(),
             rerank_endpoint: None,
             rerank_model: None,
+            llm_endpoint: None,
+            llm_model: None,
+            llm_api_key_env: None,
         }
     }
 }
@@ -120,6 +129,10 @@ impl Config {
 
     pub fn validate_rerank_endpoint(&self, endpoint: &str) -> Result<()> {
         self.validate_service_endpoint(endpoint, "/v1/rerank")
+    }
+
+    pub fn validate_chat_endpoint(&self, endpoint: &str) -> Result<()> {
+        self.validate_service_endpoint(endpoint, "/v1/chat/completions")
     }
 
     fn is_forbidden_ip(ip: std::net::IpAddr) -> bool {
@@ -270,6 +283,9 @@ impl Config {
         if let Some(ref endpoint) = self.rerank_endpoint {
             self.validate_rerank_endpoint(endpoint)?;
         }
+        if let Some(ref endpoint) = self.llm_endpoint {
+            self.validate_chat_endpoint(endpoint)?;
+        }
         Ok(())
     }
 }
@@ -314,6 +330,58 @@ mod tests {
         assert!(cfg.validate().is_err());
 
         cfg.rerank_endpoint = Some("http://127.0.0.1:5820/v1/rerank".into());
+        assert!(cfg.validate().is_ok());
+    }
+
+    #[test]
+    fn chat_endpoint_inherits_full_ssrf_and_path_guards() {
+        let mut cfg = Config::default();
+        cfg.allowed_embedding_hosts = vec![
+            "metadata.google.internal".into(),
+            "100.100.100.200".into(),
+            "[fe80::1]".into(),
+            "[::ffff:169.254.169.254]".into(),
+            "[fd00:ec2::254]".into(),
+        ];
+        cfg.allow_insecure_http_hosts = cfg.allowed_embedding_hosts.clone();
+
+        for blocked in [
+            "http://[fe80::1]/v1/chat/completions",
+            "http://[::ffff:169.254.169.254]/v1/chat/completions",
+            "http://[fd00:ec2::254]/v1/chat/completions",
+            "http://100.100.100.200/v1/chat/completions",
+            "http://metadata.google.internal./v1/chat/completions",
+            "http://169.254.169.254/v1/chat/completions",
+            "http://127.0.0.1:5820/v1/rerank",
+            "http://127.0.0.1:5820/v1/chat/completions?foo=bar",
+            "https://untrusted.example/v1/chat/completions",
+        ] {
+            assert!(
+                cfg.validate_chat_endpoint(blocked).is_err(),
+                "expected blocked chat endpoint: {blocked}"
+            );
+        }
+
+        assert!(
+            cfg.validate_chat_endpoint("http://127.0.0.1:5820/v1/chat/completions")
+                .is_ok()
+        );
+        assert!(
+            cfg.validate_chat_endpoint("http://[::1]:5820/v1/chat/completions")
+                .is_ok()
+        );
+        assert!(
+            cfg.validate_chat_endpoint("http://localhost:5820/v1/chat/completions")
+                .is_ok()
+        );
+
+        cfg.llm_endpoint = Some("http://[::ffff:169.254.169.254]/v1/chat/completions".into());
+        assert!(cfg.validate().is_err());
+
+        let with_creds = format!("http://{}:{}@127.0.0.1:5820/v1/chat/completions", "u", "p");
+        assert!(cfg.validate_chat_endpoint(&with_creds).is_err());
+
+        cfg.llm_endpoint = Some("http://127.0.0.1:5820/v1/chat/completions".into());
         assert!(cfg.validate().is_ok());
     }
 }

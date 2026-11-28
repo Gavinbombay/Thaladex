@@ -1,20 +1,22 @@
 use crate::{
+    cognitive,
     config::Config,
     embedding::Embedder,
     index,
-    memory::{self, MemoryStore, NewEpisode, NewFact},
+    memory::{self, BatchIngestRequest, MemoryStore, NewEpisode, NewFact, UpsertMemoryBlock},
     search,
 };
 use anyhow::{Context, Result, bail, ensure};
 use fs2::FileExt;
 use serde_json::{Value, json};
+use std::collections::HashSet;
 use std::io::Write;
 
 pub fn tools() -> Value {
     json!([
         {
             "name": "search",
-            "description": "Hybrid Vault, code, and cognitive memory search with source citations and explicit conflict markers",
+            "description": "Hybrid Vault, code, and cognitive memory search with source citations, Stage-2 reranking, temporal query hinting, and explicit conflict markers",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -23,7 +25,8 @@ pub fn tools() -> Value {
                     "kind": {"type": "string", "enum": ["all", "vault", "code"], "default": "all"},
                     "layer": {"type": "string", "maxLength": memory::MAX_LABEL_CHARS},
                     "corpus": {"type": "string", "maxLength": memory::MAX_LABEL_CHARS},
-                    "as_of": {"type": "string", "maxLength": 64}
+                    "as_of": {"type": "string", "maxLength": 64},
+                    "auto_temporal": {"type": "boolean", "default": false}
                 },
                 "required": ["query"],
                 "additionalProperties": false
@@ -35,7 +38,7 @@ pub fn tools() -> Value {
         {"name":"append_log","description":"Append timestamped text under Notes/History; never overwrite existing bytes","inputSchema":{"type":"object","properties":{"path":{"type":"string"},"text":{"type":"string"}},"required":["path","text"],"additionalProperties":false}},
         {
             "name": "memory_add_episode",
-            "description": "Record an episodic memory in a cognitive layer with pre-write secret redaction",
+            "description": "Record an episodic memory in a cognitive layer with pre-write secret redaction and optional LLM OpenIE fact extraction",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -43,7 +46,8 @@ pub fn tools() -> Value {
                     "corpus": {"type": "string", "maxLength": memory::MAX_LABEL_CHARS, "default": "default"},
                     "title": {"type": "string", "maxLength": 256},
                     "content": {"type": "string", "maxLength": memory::MAX_CONTENT_CHARS},
-                    "source": {"type": "string", "maxLength": memory::MAX_LABEL_CHARS, "default": "mcp"}
+                    "source": {"type": "string", "maxLength": memory::MAX_LABEL_CHARS, "default": "mcp"},
+                    "extract": {"type": "boolean", "default": false}
                 },
                 "required": ["title", "content"],
                 "additionalProperties": false
@@ -86,6 +90,59 @@ pub fn tools() -> Value {
             }
         },
         {
+            "name": "memory_sleep",
+            "description": "Run sleep-time consolidation: deterministic supersession, vector and entity synonymy backfill, near-duplicate cleanup, and opt-in LLM semantic reflection",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "layer": {"type": "string", "maxLength": memory::MAX_LABEL_CHARS},
+                    "corpus": {"type": "string", "maxLength": memory::MAX_LABEL_CHARS},
+                    "apply": {"type": "boolean", "default": false}
+                },
+                "additionalProperties": false
+            }
+        },
+        {
+            "name": "memory_block_get",
+            "description": "Read pinned Core Memory Blocks by optional namespace and block_key",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "namespace": {"type": "string", "maxLength": memory::MAX_LABEL_CHARS},
+                    "block_key": {"type": "string", "maxLength": memory::MAX_LABEL_CHARS}
+                },
+                "additionalProperties": false
+            }
+        },
+        {
+            "name": "memory_block_set",
+            "description": "Upsert a pinned Core Memory Block with pre-write redaction, max_chars bounds, and optimistic concurrency",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "namespace": {"type": "string", "maxLength": memory::MAX_LABEL_CHARS, "default": "default"},
+                    "block_key": {"type": "string", "maxLength": memory::MAX_LABEL_CHARS},
+                    "content": {"type": "string", "maxLength": memory::MAX_BLOCK_CHARS_CAP},
+                    "max_chars": {"type": "integer", "minimum": 1, "maximum": memory::MAX_BLOCK_CHARS_CAP},
+                    "expected_version": {"type": "integer", "minimum": 0}
+                },
+                "required": ["block_key", "content"],
+                "additionalProperties": false
+            }
+        },
+        {
+            "name": "memory_ingest_batch",
+            "description": "Transactionally ingest up to 500 episodes and facts with pre-write secret redaction on every item",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "episodes": {"type": "array", "maxItems": memory::MAX_BATCH_INGEST_ITEMS},
+                    "facts": {"type": "array", "maxItems": memory::MAX_BATCH_INGEST_ITEMS}
+                },
+                "additionalProperties": false
+            }
+        },
+        {
             "name": "memory_layers",
             "description": "List cognitive memory layers with episode and fact counts",
             "inputSchema": {
@@ -101,6 +158,44 @@ fn string<'a>(args: &'a Value, key: &str) -> Result<&'a str> {
     args.get(key)
         .and_then(Value::as_str)
         .with_context(|| format!("missing string {key}"))
+}
+
+pub(crate) fn add_episode_with_optional_extract(
+    config: &Config,
+    req: &NewEpisode,
+    extract: bool,
+) -> Result<Value> {
+    let store = MemoryStore::open(&config.state_root)?;
+    let embedder = Embedder::new(config).ok();
+    let ep = store.add_episode_with_embedder(req, embedder.as_ref(), &config.model)?;
+    let mut out = serde_json::to_value(&ep)?;
+    if extract {
+        let mut extracted_facts = Vec::new();
+        if let Some(candidates) = cognitive::extract_facts_from_episode(config, &ep.title, &ep.content)
+        {
+            for cand in candidates {
+                let fact_req = NewFact {
+                    episode_id: ep.id,
+                    statement: cand.statement,
+                    confidence: cand.confidence,
+                    subject: cand.subject,
+                    predicate: cand.predicate,
+                    object: cand.object,
+                    aliases: cand.aliases,
+                    ..Default::default()
+                };
+                if let Ok(created) =
+                    store.add_fact_with_embedder(&fact_req, embedder.as_ref(), &config.model)
+                {
+                    extracted_facts.push(serde_json::to_value(created)?);
+                }
+            }
+        }
+        if let Some(obj) = out.as_object_mut() {
+            obj.insert("extracted_facts".to_string(), Value::Array(extracted_facts));
+        }
+    }
+    Ok(out)
 }
 
 fn attach_memory_search(
@@ -119,19 +214,28 @@ fn attach_memory_search(
         .get("corpus")
         .and_then(Value::as_str)
         .filter(|s| !s.is_empty());
-    let as_of = args
+    let explicit_as_of = args
         .get("as_of")
         .and_then(Value::as_str)
         .filter(|s| !s.is_empty());
+    let auto_temporal = args
+        .get("auto_temporal")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
     if let Some(l) = layer {
         memory::validate_label(l, "layer")?;
     }
     if let Some(c) = corpus {
         memory::validate_label(c, "corpus")?;
     }
-    let as_of_canon = as_of
-        .map(|ts| memory::validate_timestamp(ts, "as_of"))
-        .transpose()?;
+    let temporal_hint = cognitive::parse_temporal_hint(query);
+    let as_of_canon = if let Some(ts) = explicit_as_of {
+        Some(memory::validate_timestamp(ts, "as_of")?)
+    } else if auto_temporal {
+        temporal_hint.as_ref().map(|h| h.as_of.clone())
+    } else {
+        None
+    };
     let as_of = as_of_canon.as_deref();
     let store = MemoryStore::open(&config.state_root)?;
     let query_vector = if store.has_vectors()? {
@@ -145,14 +249,87 @@ fn attach_memory_search(
     } else {
         None
     };
-    let mem_hits = store.search_records_hybrid(
+
+    let rerank_enabled = config
+        .rerank_endpoint
+        .as_deref()
+        .is_some_and(|ep| !ep.trim().is_empty());
+    let fetch_limit = if rerank_enabled {
+        limit.saturating_mul(3).clamp(10, 60)
+    } else {
+        limit
+    };
+
+    let mut mem_hits = store.search_records_hybrid(
         query,
         query_vector.as_deref(),
         layer,
         corpus,
         as_of,
-        limit,
+        fetch_limit,
     )?;
+
+    let mut memory_reranked = false;
+    if rerank_enabled && mem_hits.len() > 1 {
+        let docs: Vec<String> = mem_hits
+            .iter()
+            .map(|h| {
+                let excerpt = h.get("excerpt").and_then(Value::as_str).unwrap_or("");
+                if let Some(title) = h
+                    .get("title")
+                    .and_then(Value::as_str)
+                    .filter(|t| !t.trim().is_empty())
+                {
+                    format!("{title}: {excerpt}")
+                } else {
+                    excerpt.to_string()
+                }
+            })
+            .collect();
+        let model = config
+            .rerank_model
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or("bge-reranker");
+        if let Some(ranked) = crate::rerank::rerank_documents(
+            config,
+            config.rerank_endpoint.as_deref(),
+            model,
+            query,
+            &docs,
+            limit,
+        ) {
+            let mut reordered = Vec::with_capacity(limit.min(mem_hits.len()));
+            let mut used = HashSet::with_capacity(ranked.len());
+            for cand in ranked {
+                if reordered.len() >= limit {
+                    break;
+                }
+                if used.insert(cand.index) {
+                    let mut item = mem_hits[cand.index].clone();
+                    if let Some(map) = item.as_object_mut() {
+                        map.insert("rerank_score".to_string(), json!(cand.score));
+                    }
+                    reordered.push(item);
+                }
+            }
+            for (idx, item) in mem_hits.iter().enumerate() {
+                if reordered.len() >= limit {
+                    break;
+                }
+                if used.insert(idx) {
+                    reordered.push(item.clone());
+                }
+            }
+            mem_hits = reordered;
+            memory_reranked = true;
+        } else {
+            mem_hits.truncate(limit);
+        }
+    } else {
+        mem_hits.truncate(limit);
+    }
+
     let audit_query = if crate::redaction::check_secrets(query).is_err() {
         "[REDACTED QUERY]"
     } else {
@@ -185,6 +362,13 @@ fn attach_memory_search(
             }
             obj.insert("cite_chips".to_string(), Value::Array(chips));
         }
+        obj.insert("memory_reranked".to_string(), Value::Bool(memory_reranked));
+        obj.insert(
+            "inferred_as_of".to_string(),
+            temporal_hint
+                .map(|h| Value::String(h.as_of))
+                .unwrap_or(Value::Null),
+        );
         obj.insert("memory_records".to_string(), Value::Array(mem_hits));
     }
     Ok(())
@@ -279,15 +463,16 @@ pub(crate) fn call_with_build(
             Ok(json!({"layers": layers}))
         }
         "memory_add_episode" => {
+            let extract = args
+                .get("extract")
+                .and_then(Value::as_bool)
+                .unwrap_or(false);
             let mut req: NewEpisode =
                 serde_json::from_value(args.clone()).context("invalid episode arguments")?;
             if args.get("source").is_none() {
                 req.source = "mcp".to_string();
             }
-            let store = MemoryStore::open(&config.state_root)?;
-            let embedder = Embedder::new(config).ok();
-            let ep = store.add_episode_with_embedder(&req, embedder.as_ref(), &config.model)?;
-            Ok(serde_json::to_value(ep)?)
+            add_episode_with_optional_extract(config, &req, extract)
         }
         "memory_add_fact" => {
             let req: NewFact =
@@ -309,6 +494,53 @@ pub(crate) fn call_with_build(
             let apply = args.get("apply").and_then(Value::as_bool).unwrap_or(false);
             let store = MemoryStore::open(&config.state_root)?;
             store.consolidate(layer, corpus, apply)
+        }
+        "memory_sleep" => {
+            let layer = args
+                .get("layer")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty());
+            let corpus = args
+                .get("corpus")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty());
+            let apply = args.get("apply").and_then(Value::as_bool).unwrap_or(false);
+            let store = MemoryStore::open(&config.state_root)?;
+            let embedder = Embedder::new(config).ok();
+            store.sleep_consolidate(config, embedder.as_ref(), layer, corpus, apply)
+        }
+        "memory_block_get" => {
+            let namespace = args
+                .get("namespace")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty());
+            let block_key = args
+                .get("block_key")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty());
+            let store = MemoryStore::open(&config.state_root)?;
+            if let (Some(ns), Some(key)) = (namespace, block_key) {
+                let block = store.get_memory_block(ns, key)?;
+                let blocks: Vec<_> = block.iter().cloned().collect();
+                Ok(json!({"block": block, "blocks": blocks}))
+            } else {
+                let blocks = store.list_memory_blocks(namespace, block_key)?;
+                Ok(json!({"blocks": blocks}))
+            }
+        }
+        "memory_block_set" => {
+            let req: UpsertMemoryBlock =
+                serde_json::from_value(args.clone()).context("invalid memory block arguments")?;
+            let store = MemoryStore::open(&config.state_root)?;
+            let block = store.set_memory_block(&req)?;
+            Ok(serde_json::to_value(block)?)
+        }
+        "memory_ingest_batch" => {
+            let req: BatchIngestRequest =
+                serde_json::from_value(args.clone()).context("invalid batch ingest arguments")?;
+            let store = MemoryStore::open(&config.state_root)?;
+            let embedder = Embedder::new(config).ok();
+            store.ingest_batch(&req, embedder.as_ref(), &config.model)
         }
         "backlinks" | "recent_changes" => {
             let index = index::load(config).or_else(|_| build(config))?;
@@ -360,6 +592,8 @@ pub fn dispatch(config: &Config, request: &Value) -> Option<Value> {
                     eprintln!("MCP tool failed: {error:#}");
                     let msg = if memory::is_redaction_blocked(&error).is_some() {
                         "REDACTION_BLOCKED: Content blocked by secret redaction policy."
+                    } else if memory::is_version_conflict(&error).is_some() {
+                        "VERSION_CONFLICT: Memory block version mismatch."
                     } else {
                         "TOOL_FAILED: Unable to complete tool request."
                     };

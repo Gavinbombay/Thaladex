@@ -2,7 +2,10 @@ use crate::{
     config::Config,
     embedding::{Embedder, QueryBusy},
     index, mcp,
-    memory::{MemoryStore, NewEpisode, NewFact, is_redaction_blocked},
+    memory::{
+        BatchIngestRequest, MemoryStore, NewEpisode, NewFact, UpsertMemoryBlock,
+        is_redaction_blocked, is_version_conflict,
+    },
     ui,
 };
 use axum::{
@@ -179,15 +182,18 @@ async fn memory_add_episode(
         Ok(b) => b,
         Err(_) => return error(StatusCode::PAYLOAD_TOO_LARGE),
     };
-    let req: NewEpisode = match serde_json::from_slice(&bytes) {
+    let raw: Value = match serde_json::from_slice(&bytes) {
+        Ok(v) => v,
+        Err(_) => return error(StatusCode::BAD_REQUEST),
+    };
+    let extract = raw.get("extract").and_then(Value::as_bool).unwrap_or(false);
+    let req: NewEpisode = match serde_json::from_value(raw) {
         Ok(v) => v,
         Err(_) => return error(StatusCode::BAD_REQUEST),
     };
     match tokio::task::spawn_blocking(move || {
         let _permit = permit;
-        let store = MemoryStore::open(&config.state_root)?;
-        let embedder = Embedder::new(&config).ok();
-        store.add_episode_with_embedder(&req, embedder.as_ref(), &config.model)
+        mcp::add_episode_with_optional_extract(&config, &req, extract)
     }).await {
         Ok(Ok(ep)) => (StatusCode::CREATED, Json(ep)).into_response(),
         Ok(Err(err)) => {
@@ -292,6 +298,150 @@ async fn memory_consolidate(
     {
         Ok(Ok(report)) => Json(report).into_response(),
         Ok(Err(_)) => error(StatusCode::BAD_REQUEST),
+        Err(_) => error(StatusCode::INTERNAL_SERVER_ERROR),
+    }
+}
+
+async fn memory_sleep(
+    State(config): State<Shared>,
+    Extension(permit): Extension<WorkPermit>,
+    request: Request,
+) -> Response {
+    let bytes = match to_bytes(request.into_body(), BODY_LIMIT).await {
+        Ok(b) => b,
+        Err(_) => return error(StatusCode::PAYLOAD_TOO_LARGE),
+    };
+    let req: ConsolidateRequest = if bytes.is_empty() {
+        ConsolidateRequest::default()
+    } else {
+        match serde_json::from_slice(&bytes) {
+            Ok(v) => v,
+            Err(_) => return error(StatusCode::BAD_REQUEST),
+        }
+    };
+    let layer = req.layer.filter(|s| !s.is_empty());
+    let corpus = req.corpus.filter(|s| !s.is_empty());
+    match tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        let store = MemoryStore::open(&config.state_root)?;
+        let embedder = Embedder::new(&config).ok();
+        store.sleep_consolidate(
+            &config,
+            embedder.as_ref(),
+            layer.as_deref(),
+            corpus.as_deref(),
+            req.apply,
+        )
+    })
+    .await
+    {
+        Ok(Ok(report)) => Json(report).into_response(),
+        Ok(Err(_)) => error(StatusCode::BAD_REQUEST),
+        Err(_) => error(StatusCode::INTERNAL_SERVER_ERROR),
+    }
+}
+
+async fn memory_list_blocks(
+    State(config): State<Shared>,
+    Extension(permit): Extension<WorkPermit>,
+    Query(q): Query<std::collections::HashMap<String, String>>,
+) -> Response {
+    let namespace = q.get("namespace").filter(|s| !s.is_empty()).cloned();
+    let block_key = q.get("block_key").filter(|s| !s.is_empty()).cloned();
+    match tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        MemoryStore::open(&config.state_root)?
+            .list_memory_blocks(namespace.as_deref(), block_key.as_deref())
+    })
+    .await
+    {
+        Ok(Ok(blocks)) => Json(json!({"blocks": blocks})).into_response(),
+        Ok(Err(_)) => error(StatusCode::BAD_REQUEST),
+        Err(_) => error(StatusCode::INTERNAL_SERVER_ERROR),
+    }
+}
+
+async fn memory_set_block(
+    State(config): State<Shared>,
+    Extension(permit): Extension<WorkPermit>,
+    request: Request,
+) -> Response {
+    let bytes = match to_bytes(request.into_body(), BODY_LIMIT).await {
+        Ok(b) => b,
+        Err(_) => return error(StatusCode::PAYLOAD_TOO_LARGE),
+    };
+    let req: UpsertMemoryBlock = match serde_json::from_slice(&bytes) {
+        Ok(v) => v,
+        Err(_) => return error(StatusCode::BAD_REQUEST),
+    };
+    match tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        MemoryStore::open(&config.state_root)?.set_memory_block(&req)
+    })
+    .await
+    {
+        Ok(Ok(block)) => Json(block).into_response(),
+        Ok(Err(err)) => {
+            if let Some(blocked) = is_redaction_blocked(&err) {
+                (
+                    StatusCode::UNPROCESSABLE_ENTITY,
+                    Json(json!({"error":"REDACTION_BLOCKED","code":"REDACTION_BLOCKED","rule":blocked.rule})),
+                )
+                    .into_response()
+            } else if let Some(conflict) = is_version_conflict(&err) {
+                (
+                    StatusCode::CONFLICT,
+                    Json(json!({
+                        "error": "VERSION_CONFLICT",
+                        "code": "VERSION_CONFLICT",
+                        "namespace": conflict.namespace,
+                        "block_key": conflict.block_key,
+                        "expected_version": conflict.expected_version,
+                        "actual_version": conflict.actual_version
+                    })),
+                )
+                    .into_response()
+            } else {
+                error(StatusCode::BAD_REQUEST)
+            }
+        }
+        Err(_) => error(StatusCode::INTERNAL_SERVER_ERROR),
+    }
+}
+
+async fn memory_ingest_batch(
+    State(config): State<Shared>,
+    Extension(permit): Extension<WorkPermit>,
+    request: Request,
+) -> Response {
+    let bytes = match to_bytes(request.into_body(), BODY_LIMIT).await {
+        Ok(b) => b,
+        Err(_) => return error(StatusCode::PAYLOAD_TOO_LARGE),
+    };
+    let req: BatchIngestRequest = match serde_json::from_slice(&bytes) {
+        Ok(v) => v,
+        Err(_) => return error(StatusCode::BAD_REQUEST),
+    };
+    match tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        let store = MemoryStore::open(&config.state_root)?;
+        let embedder = Embedder::new(&config).ok();
+        store.ingest_batch(&req, embedder.as_ref(), &config.model)
+    })
+    .await
+    {
+        Ok(Ok(report)) => (StatusCode::CREATED, Json(report)).into_response(),
+        Ok(Err(err)) => {
+            if let Some(blocked) = is_redaction_blocked(&err) {
+                (
+                    StatusCode::UNPROCESSABLE_ENTITY,
+                    Json(json!({"error":"REDACTION_BLOCKED","code":"REDACTION_BLOCKED","rule":blocked.rule})),
+                )
+                    .into_response()
+            } else {
+                error(StatusCode::BAD_REQUEST)
+            }
+        }
         Err(_) => error(StatusCode::INTERNAL_SERVER_ERROR),
     }
 }
@@ -412,6 +562,9 @@ pub fn router(config: Config) -> anyhow::Result<Router> {
         .route("/v1/memory/episodes", get(memory_list_episodes).post(memory_add_episode))
         .route("/v1/memory/facts", get(memory_list_facts).post(memory_add_fact))
         .route("/v1/memory/consolidate", post(memory_consolidate))
+        .route("/v1/memory/sleep", post(memory_sleep))
+        .route("/v1/memory/blocks", get(memory_list_blocks).put(memory_set_block))
+        .route("/v1/memory/ingest/batch", post(memory_ingest_batch))
         .route("/v1/memory/graph", get(memory_graph))
         .route("/v1/folio", get(folio_api))
         .fallback(|| async { error(StatusCode::NOT_FOUND) })

@@ -1,6 +1,7 @@
 #![forbid(unsafe_code)]
 pub mod chunk;
 pub mod code;
+pub mod cognitive;
 pub mod config;
 pub mod embedding;
 pub mod http;
