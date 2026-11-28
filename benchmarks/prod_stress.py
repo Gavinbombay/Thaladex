@@ -319,9 +319,9 @@ def make_forwarding_embed_proxy(
                 if auth_header:
                     headers["Authorization"] = auth_header
                 elif auth_env_var:
-                    token_val = os.environ.get(auth_env_var, "").strip()
-                    if token_val:
-                        headers["Authorization"] = f"Bearer {token_val}"
+                    auth_val = os.environ.get(auth_env_var, "").strip()
+                    if auth_val:
+                        headers["Authorization"] = f"Bearer {auth_val}"
                 conn.request("POST", up_path, body=raw, headers=headers)
                 resp = conn.getresponse()
                 resp_body = resp.read()
@@ -354,9 +354,9 @@ def probe_endpoint_model(endpoint: str, auth_env_var: str | None) -> str | None:
     conn_cls = http.client.HTTPSConnection if parsed.scheme == "https" else http.client.HTTPConnection
     headers: dict[str, str] = {"Accept": "application/json"}
     if auth_env_var:
-        token_val = os.environ.get(auth_env_var, "").strip()
-        if token_val:
-            headers["Authorization"] = f"Bearer {token_val}"
+        auth_val = os.environ.get(auth_env_var, "").strip()
+        if auth_val:
+            headers["Authorization"] = f"Bearer {auth_val}"
 
     # 1. Try GET /v1/models
     conn = conn_cls(host, port, timeout=5.0)
@@ -1046,13 +1046,13 @@ def gate_4_adversarial_http_chaos(binary: Path) -> dict[str, Any]:
             ),
         ]
         secret_statuses: list[int] = []
-        echoed_secret = False
+        canary_echoed = False
         for path, payload in secret_payloads:
             st, body = http_json("127.0.0.1", server.port, "POST", path, payload)
             secret_statuses.append(st)
             serialized = json.dumps(body)
             if any(c in serialized for c in canaries):
-                echoed_secret = True
+                canary_echoed = True
 
         # Verify zero secret canaries persisted in SQLite.
         conn = sqlite3.connect(str(server.state_root / "memory_layers.sqlite"))
@@ -1068,7 +1068,7 @@ def gate_4_adversarial_http_chaos(binary: Path) -> dict[str, Any]:
                         leaked_in_db = True
         finally:
             conn.close()
-        redaction_ok = all(s == 422 for s in secret_statuses) and not echoed_secret and not leaked_in_db
+        redaction_ok = all(s == 422 for s in secret_statuses) and not canary_echoed and not leaked_in_db
 
         # 4. FTS5 syntax bombs -> 200 OK
         fts_bombs = [
@@ -1114,7 +1114,7 @@ def gate_4_adversarial_http_chaos(binary: Path) -> dict[str, Any]:
             "redaction_422": {
                 "ok": redaction_ok,
                 "statuses": secret_statuses,
-                "echoed_secret": echoed_secret,
+                "canary_echoed": canary_echoed,
                 "leaked_in_db": leaked_in_db,
             },
             "fts5_bombs_200": {"ok": fts_ok, "statuses": fts_statuses},

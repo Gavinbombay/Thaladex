@@ -1265,7 +1265,7 @@ fn database_reopen_durability_and_wal_integrity() {
     fs::create_dir_all(&state).expect("mkdir state");
 
     let total_records = 500usize;
-    let oldest_needle_token = "oldest_needle_anchor_omega_0001";
+    let oldest_needle_marker = "oldest_needle_anchor_omega_0001";
     let oldest_fact_id: i64;
     let mut superseded_ids: Vec<i64> = Vec::new();
     let latest_chain_ids: Vec<i64>;
@@ -1285,7 +1285,7 @@ fn database_reopen_durability_and_wal_integrity() {
                 corpus: "durability".to_string(),
                 title: "Origin episode 0001".to_string(),
                 content: format!(
-                    "Historical baseline anchor {oldest_needle_token} established on genesis node."
+                    "Historical baseline anchor {oldest_needle_marker} established on genesis node."
                 ),
                 source: "wal_test".to_string(),
             })
@@ -1294,14 +1294,14 @@ fn database_reopen_durability_and_wal_integrity() {
             .add_fact(&NewFact {
                 episode_id: ep1.id,
                 statement: format!(
-                    "Genesis anchor {oldest_needle_token} verifies cold-start WAL durability."
+                    "Genesis anchor {oldest_needle_marker} verifies cold-start WAL durability."
                 ),
                 confidence: 0.99,
                 status: "active".to_string(),
                 valid_from: Some("2024-01-01T00:00:00Z".to_string()),
                 subject: Some("genesis_node".to_string()),
-                predicate: Some("anchor_token".to_string()),
-                object: Some(oldest_needle_token.to_string()),
+                predicate: Some("anchor_marker".to_string()),
+                object: Some(oldest_needle_marker.to_string()),
                 ..NewFact::default()
             })
             .expect("add fact 1");
@@ -1415,7 +1415,7 @@ fn database_reopen_durability_and_wal_integrity() {
 
     // Recall Oldest-Needle #1 in Top-5 via MemoryStore search.
     let hits = reopened
-        .search_records_hybrid(oldest_needle_token, None, None, Some("durability"), None, 5)
+        .search_records_hybrid(oldest_needle_marker, None, None, Some("durability"), None, 5)
         .expect("recall oldest needle");
     assert!(!hits.is_empty(), "expected recall hits for oldest needle");
     assert!(
@@ -1424,7 +1424,7 @@ fn database_reopen_durability_and_wal_integrity() {
             .any(|h| h["id"].as_i64() == Some(oldest_fact_id)
                 || h["excerpt"]
                     .as_str()
-                    .is_some_and(|s| s.contains(oldest_needle_token))),
+                    .is_some_and(|s| s.contains(oldest_needle_marker))),
         "Oldest-Needle #1 (fact {oldest_fact_id}) not recalled in Top-5: {hits:?}"
     );
 }
