@@ -1,7 +1,7 @@
 use crate::{
     cognitive,
     compiler,
-    config::Config,
+    config::{Config, McpProfile},
     embedding::Embedder,
     index,
     memory::{self, BatchIngestRequest, MemoryStore, NewEpisode, NewFact, UpsertMemoryBlock},
@@ -155,7 +155,7 @@ pub fn tools() -> Value {
         },
         {
             "name": "memory_compile_context",
-            "description": "Compile a token-budgeted, MMR-diversified context pack from pinned Core Memory Blocks, hybrid cognitive memory, proactive foresight states, memory scenes, agent trajectories, and optional vault chunks with full drop explanations",
+            "description": "Start here before answering: compiles a single token-budgeted context pack from Core Blocks, active Foresight reminders, Memory Scenes, Procedural Trajectories, hybrid Facts/Episodes, and Vault docs with citations and why_dropped diagnostics.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -249,6 +249,43 @@ pub fn tools() -> Value {
             }
         }
     ])
+}
+
+/// The 5 essential everyday tools advertised when `mcp_profile = "lean"`.
+pub const LEAN_MCP_TOOLS: &[&str] = &[
+    "memory_compile_context",
+    "memory_add_episode",
+    "memory_foresight",
+    "memory_trajectories",
+    "memory_sleep",
+];
+
+/// Return the MCP tool catalog filtered for the configured `mcp_profile`.
+///
+/// `McpProfile::Full` advertises all 18 tools (backwards-compatible default).
+/// `McpProfile::Lean` advertises only the 5 essential everyday tools to reduce
+/// tool-schema token overhead for smaller local LLMs. Direct `tools/call`
+/// requests continue to dispatch all valid tools cleanly for compatibility.
+pub fn tools_for_config(config: &Config) -> Value {
+    match config.mcp_profile {
+        McpProfile::Full => tools(),
+        McpProfile::Lean => {
+            let all = tools();
+            let Some(arr) = all.as_array() else {
+                return Value::Array(Vec::new());
+            };
+            let mut filtered = Vec::with_capacity(LEAN_MCP_TOOLS.len());
+            for wanted in LEAN_MCP_TOOLS {
+                if let Some(tool) = arr
+                    .iter()
+                    .find(|t| t.get("name").and_then(Value::as_str) == Some(*wanted))
+                {
+                    filtered.push(tool.clone());
+                }
+            }
+            Value::Array(filtered)
+        }
+    }
 }
 
 fn string<'a>(args: &'a Value, key: &str) -> Result<&'a str> {
@@ -873,7 +910,7 @@ pub fn dispatch(config: &Config, request: &Value) -> Option<Value> {
             json!({"protocolVersion":"2024-11-05","capabilities":{"tools":{"listChanged":false}},"serverInfo":{"name":"crew-vault-mcp","version":env!("CARGO_PKG_VERSION")}})
         }
         "ping" => json!({}),
-        "tools/list" => json!({"tools":tools()}),
+        "tools/list" => json!({"tools":tools_for_config(config)}),
         "tools/call" => {
             let params = &request["params"];
             let outcome = call(

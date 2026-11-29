@@ -142,6 +142,7 @@ fn setup() -> (tempfile::TempDir, Config) {
         llm_endpoint: None,
         llm_model: None,
         llm_api_key_env: None,
+        mcp_profile: thaladex_memory::config::McpProfile::Full,
     };
     (temp, config)
 }
