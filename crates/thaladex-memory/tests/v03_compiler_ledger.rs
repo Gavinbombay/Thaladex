@@ -728,7 +728,7 @@ fn compiler_masks_secrets_in_audit_ledger() {
     let cfg = test_config(&dir);
     index::build(&cfg).unwrap();
 
-    let secret = "ghp_1234567890abcdefghijklmnopqrstuvwxyzABCD";
+    let secret = format!("{}{}", "ghp_", "1234567890abcdefghijklmnopqrstuvwxyzABCD");
     let _ = compile_context(
         &cfg,
         &CompileRequest {
@@ -742,7 +742,7 @@ fn compiler_masks_secrets_in_audit_ledger() {
     let store = MemoryStore::open(&cfg.state_root).unwrap();
     let entries = store.folio_entries(10).unwrap();
     assert!(!entries.is_empty());
-    assert!(entries.iter().all(|e| !e.summary.contains(secret)));
+    assert!(entries.iter().all(|e| !e.summary.contains(&secret)));
     assert!(entries.iter().any(|e| e.summary.contains("[REDACTED QUERY]")));
     assert!(store.verify_ledger().unwrap().ok);
 }

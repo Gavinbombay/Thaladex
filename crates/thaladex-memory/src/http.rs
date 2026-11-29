@@ -74,10 +74,95 @@ async fn limited(
         Err(_) => error(StatusCode::GATEWAY_TIMEOUT),
     }
 }
+fn is_loopback_host_str(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+    let host_only = if let Some(rest) = trimmed.strip_prefix('[') {
+        match rest.split_once(']') {
+            Some((inner, after)) if after.is_empty() || after.starts_with(':') => inner,
+            _ => return false,
+        }
+    } else if trimmed.matches(':').count() == 1 {
+        trimmed.split_once(':').map(|(h, _)| h).unwrap_or(trimmed)
+    } else {
+        trimmed
+    };
+    host_only.eq_ignore_ascii_case("localhost")
+        || host_only == "127.0.0.1"
+        || host_only == "::1"
+}
+
+fn is_loopback_origin_str(raw: &str) -> bool {
+    let trimmed = raw.trim();
+    let rest = if let Some(r) = trimmed.strip_prefix("http://") {
+        r
+    } else if let Some(r) = trimmed.strip_prefix("https://") {
+        r
+    } else {
+        return false;
+    };
+    let authority = rest.split('/').next().unwrap_or("");
+    if authority.contains('@') || authority.is_empty() {
+        return false;
+    }
+    is_loopback_host_str(authority)
+}
+
+fn validate_loopback_headers(parts: &axum::http::request::Parts) -> Result<(), StatusCode> {
+    if let Some(host_val) = parts.headers.get(axum::http::header::HOST) {
+        let host_str = host_val.to_str().map_err(|_| StatusCode::FORBIDDEN)?;
+        if !is_loopback_host_str(host_str) {
+            return Err(StatusCode::FORBIDDEN);
+        }
+    }
+    if let Some(sfs_val) = parts.headers.get("sec-fetch-site") {
+        let sfs = sfs_val.to_str().map_err(|_| StatusCode::FORBIDDEN)?;
+        if sfs.trim().eq_ignore_ascii_case("cross-site") {
+            return Err(StatusCode::FORBIDDEN);
+        }
+    }
+    if let Some(origin_val) = parts.headers.get(axum::http::header::ORIGIN) {
+        let origin = origin_val.to_str().map_err(|_| StatusCode::FORBIDDEN)?;
+        if !is_loopback_origin_str(origin) {
+            return Err(StatusCode::FORBIDDEN);
+        }
+    }
+    Ok(())
+}
+
+fn is_mutating_method(method: &axum::http::Method) -> bool {
+    matches!(
+        *method,
+        axum::http::Method::POST
+            | axum::http::Method::PUT
+            | axum::http::Method::PATCH
+            | axum::http::Method::DELETE
+    )
+}
+
+fn has_json_content_type(parts: &axum::http::request::Parts) -> bool {
+    let Some(ct_val) = parts.headers.get(axum::http::header::CONTENT_TYPE) else {
+        return false;
+    };
+    let Ok(ct_str) = ct_val.to_str() else {
+        return false;
+    };
+    let media_type = ct_str.split(';').next().unwrap_or("").trim();
+    media_type.eq_ignore_ascii_case("application/json")
+}
+
 async fn bounded(request: Request, next: axum::middleware::Next) -> Response {
     let (parts, body) = request.into_parts();
+    if let Err(code) = validate_loopback_headers(&parts) {
+        return error(code);
+    }
     match to_bytes(body, BODY_LIMIT).await {
         Ok(bytes) => {
+            if is_mutating_method(&parts.method) && !bytes.is_empty() && !has_json_content_type(&parts) {
+                return error(StatusCode::UNSUPPORTED_MEDIA_TYPE);
+            }
             next.run(Request::from_parts(parts, axum::body::Body::from(bytes)))
                 .await
         }
@@ -609,14 +694,17 @@ async fn memory_foresight_list(
         .get("horizon_secs")
         .and_then(|s| s.parse::<i64>().ok())
         .unwrap_or(scenes::DEFAULT_FORESIGHT_HORIZON_SECS);
-    let auto_expire = q
+    let auto_expire_requested = q
         .get("auto_expire")
         .is_some_and(|s| matches!(s.as_str(), "true" | "1" | "yes"));
+    if auto_expire_requested {
+        return error(StatusCode::BAD_REQUEST);
+    }
     let limit = q.get("limit").and_then(|s| s.parse().ok()).unwrap_or(50);
     match tokio::task::spawn_blocking(move || {
         let _permit = permit;
         let store = MemoryStore::open(&config.state_root)?;
-        if query.is_some() || as_of.is_some() || auto_expire {
+        if query.is_some() || as_of.is_some() {
             let matches = scenes::query_active_foresight_with_options(
                 store.connection(),
                 query.as_deref().unwrap_or(""),
@@ -624,7 +712,7 @@ async fn memory_foresight_list(
                 corpus.as_deref(),
                 limit,
                 horizon_secs,
-                auto_expire,
+                false,
             )?;
             let items: Vec<_> = matches.iter().map(|m| m.foresight.clone()).collect();
             Ok::<Value, anyhow::Error>(json!({"foresight": items, "matches": matches}))
@@ -637,6 +725,49 @@ async fn memory_foresight_list(
             )?;
             Ok::<Value, anyhow::Error>(json!({"foresight": items}))
         }
+    })
+    .await
+    {
+        Ok(Ok(val)) => Json(val).into_response(),
+        Ok(Err(_)) => error(StatusCode::BAD_REQUEST),
+        Err(_) => error(StatusCode::INTERNAL_SERVER_ERROR),
+    }
+}
+
+#[derive(Debug, Deserialize)]
+struct ExpireForesightBody {
+    corpus: String,
+}
+
+async fn memory_foresight_expire(
+    State(config): State<Shared>,
+    Extension(permit): Extension<WorkPermit>,
+    request: Request,
+) -> Response {
+    let bytes = match to_bytes(request.into_body(), BODY_LIMIT).await {
+        Ok(b) => b,
+        Err(_) => return error(StatusCode::PAYLOAD_TOO_LARGE),
+    };
+    let req: ExpireForesightBody = match serde_json::from_slice(&bytes) {
+        Ok(v) => v,
+        Err(_) => return error(StatusCode::BAD_REQUEST),
+    };
+    let corpus = req.corpus.trim().to_string();
+    if corpus.is_empty() {
+        return error(StatusCode::BAD_REQUEST);
+    }
+    match tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        let store = MemoryStore::open(&config.state_root)?;
+        let expired = scenes::expire_overdue_foresight(store.connection(), None, Some(&corpus))?;
+        let _ = store.record_audit(
+            "foresight_expire",
+            "all",
+            &corpus,
+            "foresight",
+            &format!("Expired {expired} overdue foresight state(s) in corpus '{corpus}'"),
+        );
+        Ok::<Value, anyhow::Error>(json!({"corpus": corpus, "expired_count": expired}))
     })
     .await
     {
@@ -929,6 +1060,7 @@ pub fn router(config: Config) -> anyhow::Result<Router> {
         .route("/v1/memory/scenes/rebuild", post(memory_scenes_rebuild))
         .route("/v1/memory/scenes", get(memory_scenes_list))
         .route("/v1/memory/foresight", get(memory_foresight_list).post(memory_foresight_add))
+        .route("/v1/memory/foresight/expire", post(memory_foresight_expire))
         .route("/v1/memory/foresight/{id}/resolve", post(memory_foresight_resolve))
         .route("/v1/memory/trajectories", get(memory_trajectories_list).post(memory_trajectories_record))
         .route("/v1/folio", get(folio_api))

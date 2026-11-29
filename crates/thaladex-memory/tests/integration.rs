@@ -1161,6 +1161,7 @@ fn http_limits_errors_and_methods_are_sanitized() {
         assert!(response.json::<Value>().unwrap()["error"].is_string());
         let response = client
             .post(format!("{base}{route}"))
+            .header("content-type", "application/json")
             .body("{")
             .send()
             .unwrap();

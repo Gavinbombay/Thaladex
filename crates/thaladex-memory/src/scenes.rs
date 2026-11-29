@@ -1571,9 +1571,24 @@ pub fn expire_overdue_foresight(
 ) -> Result<usize> {
     ensure_scenes_schema(conn)?;
     let corpus = validate_optional_corpus(corpus)?;
-    let as_of_canon = match as_of.map(str::trim).filter(|s| !s.is_empty()) {
-        Some(ts) => validate_timestamp(ts, "as_of")?,
-        None => canonical_utc_rfc3339(Utc::now()),
+    let server_now = Utc::now();
+    let server_now_canon = canonical_utc_rfc3339(server_now);
+    // Bound cutoff to real server UTC clock so callers can never forge future
+    // timestamps to prematurely expire active foresight items, and always stamp
+    // updated_at with the authoritative server clock.
+    let cutoff_canon = match as_of.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(ts) => {
+            let parsed_canon = validate_timestamp(ts, "as_of")?;
+            let parsed_dt = DateTime::parse_from_rfc3339(&parsed_canon)
+                .context("parse canonical as_of")?
+                .with_timezone(&Utc);
+            if parsed_dt > server_now {
+                server_now_canon.clone()
+            } else {
+                parsed_canon
+            }
+        }
+        None => server_now_canon.clone(),
     };
 
     let tx = ImmediateTx::begin(conn)?;
@@ -1582,9 +1597,9 @@ pub fn expire_overdue_foresight(
          SET status = 'expired', updated_at = ?1
          WHERE status = 'open'
            AND due_at IS NOT NULL
-           AND due_at < ?1
-           AND (?2 IS NULL OR corpus = ?2)",
-        params![as_of_canon, corpus],
+           AND due_at < ?2
+           AND (?3 IS NULL OR corpus = ?3)",
+        params![server_now_canon, cutoff_canon, corpus],
     )?;
     tx.commit()?;
     Ok(changed)

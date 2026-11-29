@@ -1032,3 +1032,145 @@ fn http_and_mcp_end_to_end_roundtrip_and_sleep_integration() {
     assert_eq!(tr_matched["matches"].as_array().unwrap().len(), 1);
     assert_eq!(tr_matched["matches"][0]["trajectory"]["success_count"], 2);
 }
+
+#[test]
+fn v03_security_remediation_csrf_host_and_readonly_foresight_get() {
+    let (_dir, cfg, base) = spawn_server();
+    let client = reqwest::blocking::Client::builder()
+        .no_proxy()
+        .build()
+        .unwrap();
+
+    // Seed two future foresight items across two corpora
+    for (corpus, title) in [("alpha", "Future item A"), ("beta", "Future item B")] {
+        let resp = client
+            .post(format!("{base}/v1/memory/foresight"))
+            .header("content-type", "application/json")
+            .json(&json!({
+                "corpus": corpus,
+                "title": title,
+                "description": "Must stay open until actually overdue",
+                "due_at": "2099-01-01T00:00:00Z",
+                "priority": 4
+            }))
+            .send()
+            .unwrap();
+        assert_eq!(resp.status(), 201);
+    }
+
+    // Seed one genuinely past-due foresight item in corpus alpha
+    let resp = client
+        .post(format!("{base}/v1/memory/foresight"))
+        .header("content-type", "application/json")
+        .json(&json!({
+            "corpus": "alpha",
+            "title": "Past-due item A",
+            "description": "Already past due in 2020",
+            "due_at": "2020-01-01T00:00:00Z",
+            "priority": 3
+        }))
+        .send()
+        .unwrap();
+    assert_eq!(resp.status(), 201);
+
+    // 1. THX-V03-HTTP-LOOPBACK-CROSS-SITE-WRITE:
+    //    (a) text/plain simple cross-origin POST rejected with 415
+    let r_tp = client
+        .post(format!("{base}/v1/memory/foresight"))
+        .header("content-type", "text/plain")
+        .body(r#"{"title":"csrf","corpus":"alpha"}"#)
+        .send()
+        .unwrap();
+    assert_eq!(r_tp.status(), 415);
+
+    //    (b) Foreign Origin header rejected with 403
+    let r_orig = client
+        .post(format!("{base}/v1/memory/foresight"))
+        .header("content-type", "application/json")
+        .header("origin", "http://evil.example")
+        .body(r#"{"title":"csrf","corpus":"alpha"}"#)
+        .send()
+        .unwrap();
+    assert_eq!(r_orig.status(), 403);
+
+    //    (c) Sec-Fetch-Site: cross-site rejected with 403
+    let r_sfs = client
+        .post(format!("{base}/v1/memory/foresight"))
+        .header("content-type", "application/json")
+        .header("sec-fetch-site", "cross-site")
+        .body(r#"{"title":"csrf","corpus":"alpha"}"#)
+        .send()
+        .unwrap();
+    assert_eq!(r_sfs.status(), 403);
+
+    //    (d) DNS rebinding Host header rejected with 403 on GET
+    let r_host = client
+        .get(format!("{base}/v1/memory/foresight"))
+        .header("host", "rebind.example:5890")
+        .send()
+        .unwrap();
+    assert_eq!(r_host.status(), 403);
+
+    // 2. THX-V03-FORESIGHT-GET-AUTOEXPIRE-CALLER-CLOCK:
+    //    (a) GET with auto_expire=true&as_of=9999-... is rejected (400) and mutates nothing
+    let r_get_exp = client
+        .get(format!(
+            "{base}/v1/memory/foresight?auto_expire=true&as_of=9999-12-31T23:59:59Z"
+        ))
+        .send()
+        .unwrap();
+    assert_eq!(r_get_exp.status(), 400);
+
+    //    (b) MCP match with auto_expire=true is rejected
+    let mcp_bad = mcp::call(
+        &cfg,
+        "memory_foresight",
+        &json!({
+            "action": "match",
+            "query": "Future",
+            "as_of": "9999-12-31T23:59:59Z",
+            "auto_expire": true
+        }),
+    );
+    assert!(mcp_bad.is_err());
+
+    //    (c) Future items remain open in both corpora
+    let open_all: Value = client
+        .get(format!("{base}/v1/memory/foresight?status=open"))
+        .send()
+        .unwrap()
+        .json()
+        .unwrap();
+    assert_eq!(open_all["foresight"].as_array().unwrap().len(), 3);
+
+    //    (d) Dedicated POST /v1/memory/foresight/expire requires explicit corpus
+    let r_exp_no_corpus = client
+        .post(format!("{base}/v1/memory/foresight/expire"))
+        .header("content-type", "application/json")
+        .json(&json!({"corpus": ""}))
+        .send()
+        .unwrap();
+    assert_eq!(r_exp_no_corpus.status(), 400);
+
+    //    (e) POST /v1/memory/foresight/expire expires only past-due items in corpus alpha
+    //        using authoritative server clock and writes a folio_audit row
+    let r_exp_ok: Value = client
+        .post(format!("{base}/v1/memory/foresight/expire"))
+        .header("content-type", "application/json")
+        .json(&json!({"corpus": "alpha"}))
+        .send()
+        .unwrap()
+        .json()
+        .unwrap();
+    assert_eq!(r_exp_ok["expired_count"], json!(1));
+
+    let store = MemoryStore::open(&cfg.state_root).unwrap();
+    let audit_rows = store.folio_entries(20).unwrap();
+    assert!(audit_rows.iter().any(|e| e.action == "foresight_expire" && e.corpus == "alpha"));
+
+    //    (f) Even direct library call with future as_of clamps cutoff to server Utc::now()
+    let future_attempt =
+        scenes::expire_overdue_foresight(store.connection(), Some("9999-12-31T23:59:59Z"), None)
+            .unwrap();
+    assert_eq!(future_attempt, 0);
+}

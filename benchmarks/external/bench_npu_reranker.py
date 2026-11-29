@@ -54,6 +54,10 @@ DEFAULT_MODELS_DIR = Path.home() / "models" / "embed-bench"
 DEFAULT_LLAMA_VULKAN_BIN = Path("/opt/llama-cpp-vulkan/bin/llama-server")
 MAX_DOWNLOAD_BYTES = 256 * 1024 * 1024
 MAX_HTTP_BODY_BYTES = 4 * 1024 * 1024
+MAX_SERVE_RERANK_DOCS = 256
+MAX_SERVE_DOC_CHARS = 16384
+MAX_SERVE_QUERY_CHARS = 4096
+CPU_GPU_INFER_BATCH_SIZE = 20
 
 DIA_ID_RE = re.compile(r"D\d+:\d+")
 SID_TAG_RE = re.compile(r"\[SID:([^\]]+)\]")
@@ -884,17 +888,22 @@ class OpenVinoCrossEncoder:
                     all_scores.extend(float(x) for x in logits[:real_n])
                 return all_scores
 
-            enc = self.text_encoder(
-                [query] * len(docs),
-                docs,
-                padding=True,
-                truncation=True,
-                max_length=self.max_length,
-                return_tensors="np",
-            )
-            feed = {k: enc[k].astype(np.int64) for k in self.input_names}
-            logits = self.compiled(feed)[0].reshape(-1)
-            return [float(x) for x in logits]
+            all_scores: list[float] = []
+            bs = CPU_GPU_INFER_BATCH_SIZE
+            for start in range(0, len(docs), bs):
+                batch_docs = docs[start : start + bs]
+                enc = self.text_encoder(
+                    [query] * len(batch_docs),
+                    batch_docs,
+                    padding=True,
+                    truncation=True,
+                    max_length=self.max_length,
+                    return_tensors="np",
+                )
+                feed = {k: enc[k].astype(np.int64) for k in self.input_names}
+                logits = self.compiled(feed)[0].reshape(-1)
+                all_scores.extend(float(x) for x in logits[: len(batch_docs)])
+            return all_scores
 
 
 class LlamaServerReranker:
@@ -1124,9 +1133,51 @@ def serve_openvino_reranker(model_dir: Path, device: str, port: int, max_length:
                 return
             self._send_json(404, {"error": "not found"})
 
+        def _check_loopback_headers(self) -> bool:
+            host = (self.headers.get("Host") or "").strip()
+            if host:
+                if host.startswith("["):
+                    host_only = host[1:].split("]", 1)[0]
+                elif host.count(":") == 1:
+                    host_only = host.split(":", 1)[0]
+                else:
+                    host_only = host
+                if host_only.lower() not in ("127.0.0.1", "localhost", "::1"):
+                    self._send_json(403, {"error": "forbidden host"})
+                    return False
+            sfs = (self.headers.get("Sec-Fetch-Site") or "").strip().lower()
+            if sfs == "cross-site":
+                self._send_json(403, {"error": "cross-site request rejected"})
+                return False
+            origin = (self.headers.get("Origin") or "").strip()
+            if origin:
+                if not (origin.startswith("http://") or origin.startswith("https://")):
+                    self._send_json(403, {"error": "forbidden origin"})
+                    return False
+                auth = origin.split("://", 1)[1].split("/", 1)[0]
+                if "@" in auth or not auth:
+                    self._send_json(403, {"error": "forbidden origin"})
+                    return False
+                if auth.startswith("["):
+                    orig_host = auth[1:].split("]", 1)[0]
+                elif auth.count(":") == 1:
+                    orig_host = auth.split(":", 1)[0]
+                else:
+                    orig_host = auth
+                if orig_host.lower() not in ("127.0.0.1", "localhost", "::1"):
+                    self._send_json(403, {"error": "forbidden origin"})
+                    return False
+            return True
+
         def do_POST(self) -> None:
+            if not self._check_loopback_headers():
+                return
             if self.path != "/v1/rerank":
                 self._send_json(404, {"error": "not found"})
+                return
+            ct = (self.headers.get("Content-Type") or "").split(";", 1)[0].strip().lower()
+            if ct != "application/json":
+                self._send_json(415, {"error": "Content-Type must be application/json"})
                 return
             try:
                 length = int(self.headers.get("Content-Length", "0"))
@@ -1142,13 +1193,26 @@ def serve_openvino_reranker(model_dir: Path, device: str, port: int, max_length:
             except Exception:
                 self._send_json(400, {"error": "invalid json"})
                 return
+            if not isinstance(req, dict):
+                self._send_json(400, {"error": "request body must be a JSON object"})
+                return
             query = str(req.get("query", ""))
+            if len(query) > MAX_SERVE_QUERY_CHARS:
+                self._send_json(400, {"error": f"query exceeds {MAX_SERVE_QUERY_CHARS} chars"})
+                return
             docs = req.get("documents", [])
             if not isinstance(docs, list):
                 self._send_json(400, {"error": "documents must be a list"})
                 return
-            doc_strs = [str(d) for d in docs]
-            top_n = int(req.get("top_n", len(doc_strs)))
+            if len(docs) > MAX_SERVE_RERANK_DOCS:
+                self._send_json(400, {"error": f"documents count exceeds max {MAX_SERVE_RERANK_DOCS}"})
+                return
+            doc_strs = [str(d)[:MAX_SERVE_DOC_CHARS] for d in docs]
+            try:
+                top_n = int(req.get("top_n", len(doc_strs)))
+            except (TypeError, ValueError):
+                self._send_json(400, {"error": "invalid top_n"})
+                return
             if top_n <= 0:
                 top_n = len(doc_strs)
             scores = encoder.score_pairs(query, doc_strs)

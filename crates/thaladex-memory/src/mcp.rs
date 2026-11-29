@@ -207,7 +207,7 @@ pub fn tools() -> Value {
             "inputSchema": {
                 "type": "object",
                 "properties": {
-                    "action": {"type": "string", "enum": ["add", "list", "resolve", "match"]},
+                    "action": {"type": "string", "enum": ["add", "list", "resolve", "match", "expire"]},
                     "id": {"type": "integer", "minimum": 1},
                     "corpus": {"type": "string", "maxLength": memory::MAX_LABEL_CHARS},
                     "title": {"type": "string", "maxLength": scenes::MAX_FORESIGHT_TITLE_CHARS},
@@ -757,10 +757,9 @@ pub(crate) fn call_with_build(
                         .get("horizon_secs")
                         .and_then(Value::as_i64)
                         .unwrap_or(scenes::DEFAULT_FORESIGHT_HORIZON_SECS);
-                    let auto_expire = args
-                        .get("auto_expire")
-                        .and_then(Value::as_bool)
-                        .unwrap_or(false);
+                    if args.get("auto_expire").and_then(Value::as_bool).unwrap_or(false) {
+                        bail!("auto_expire is not allowed on read-only match; use action=expire with an explicit corpus");
+                    }
                     let matches = scenes::query_active_foresight_with_options(
                         store.connection(),
                         query,
@@ -768,10 +767,29 @@ pub(crate) fn call_with_build(
                         corpus,
                         limit,
                         horizon_secs,
-                        auto_expire,
+                        false,
                     )?;
                     let items: Vec<_> = matches.iter().map(|m| m.foresight.clone()).collect();
                     Ok(json!({"foresight": items, "matches": matches}))
+                }
+                "expire" => {
+                    let corpus = string(args, "corpus")?.trim();
+                    if corpus.is_empty() {
+                        bail!("corpus is required for action=expire");
+                    }
+                    let expired = scenes::expire_overdue_foresight(
+                        store.connection(),
+                        None,
+                        Some(corpus),
+                    )?;
+                    let _ = store.record_audit(
+                        "foresight_expire",
+                        "all",
+                        corpus,
+                        "foresight",
+                        &format!("Expired {expired} overdue foresight state(s) in corpus '{corpus}'"),
+                    );
+                    Ok(json!({"corpus": corpus, "expired_count": expired}))
                 }
                 _ => bail!("invalid memory_foresight action"),
             }
