@@ -11,10 +11,17 @@ use chrono::{DateTime, Utc};
 use rusqlite::{Connection, OptionalExtension, TransactionBehavior, params};
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
 use std::{
     collections::{BTreeMap, BinaryHeap, HashMap, HashSet, VecDeque},
+    fs,
+    io::Write as _,
     path::{Path, PathBuf},
-    time::Duration,
+    sync::{
+        Arc, Mutex, OnceLock, RwLock,
+        atomic::{AtomicU64, Ordering as AtomicOrdering},
+    },
+    time::{Duration, Instant},
 };
 
 pub const DEFAULT_LAYERS: [&str; 5] = [
@@ -28,7 +35,10 @@ pub const MAX_CONTENT_CHARS: usize = 32_768;
 pub const MAX_LABEL_CHARS: usize = 128;
 pub const MAX_TIMESTAMP_CHARS: usize = 64;
 const MAX_FTS_TERM_CHARS: usize = 128;
-const MEMORY_SCHEMA_VERSION: i64 = 6;
+const MEMORY_SCHEMA_VERSION: i64 = 7;
+pub const DISK_ANN_AUTO_COMPACT_THRESHOLD: i64 = 500_000;
+const DISK_ANN_CACHE_RAM_BYTES: usize = crate::ann_disk::DEFAULT_MAX_RAM_BYTES;
+const MAX_CACHED_DISK_STORES: usize = 8;
 const EMBED_BATCH_LIMIT: i64 = 500;
 const CONSOLIDATE_ROW_LIMIT: i64 = 5_000;
 const RRF_K: f64 = 60.0;
@@ -41,6 +51,24 @@ pub struct LayerSummary {
     pub name: String,
     pub episodes: i64,
     pub facts: i64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DiskAnnCompactReport {
+    pub model: String,
+    pub dim: usize,
+    pub vectors_compacted: u64,
+    pub segment_bytes: u64,
+    pub vec_gen: i64,
+    pub elapsed_ms: f64,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct DiskAnnStatus {
+    pub segment_count: usize,
+    pub vectors_on_disk: u64,
+    pub disk_bytes: u64,
+    pub estimated_ram_bytes: usize,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -894,6 +922,291 @@ fn extract_triple_deterministic(
     None
 }
 
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct DiskAnnManifest {
+    model: String,
+    model_hash: String,
+    dim: usize,
+    vec_gen: i64,
+    segment_file: String,
+    vectors_compacted: u64,
+    segment_bytes: u64,
+}
+
+fn disk_ann_model_hash(model: &str) -> String {
+    let mut hasher = Sha256::new();
+    hasher.update(model.as_bytes());
+    let digest = hasher.finalize();
+    let mut hex = String::with_capacity(16);
+    for b in &digest[..8] {
+        use std::fmt::Write as _;
+        let _ = write!(&mut hex, "{b:02x}");
+    }
+    hex
+}
+
+fn pack_disk_record_id(record_type: &str, record_id: i64) -> Option<i64> {
+    if record_id <= 0 {
+        return None;
+    }
+    match record_type {
+        "fact" => Some(record_id),
+        "episode" => record_id.checked_neg(),
+        _ => None,
+    }
+}
+
+fn unpack_disk_record_id(packed: i64) -> Option<RecordKey> {
+    if packed > 0 {
+        Some(RecordKey::Fact(packed))
+    } else if packed < 0 {
+        packed.checked_neg().map(RecordKey::Episode)
+    } else {
+        None
+    }
+}
+
+fn decode_vector_le_bytes(blob: &[u8], dim: usize) -> Option<Vec<f32>> {
+    if dim == 0 || blob.len() != dim.saturating_mul(4) {
+        return None;
+    }
+    let mut out = Vec::with_capacity(dim);
+    let mut norm_sq = 0.0_f64;
+    for chunk in blob.as_chunks::<4>().0 {
+        let v = f32::from_le_bytes([chunk[0], chunk[1], chunk[2], chunk[3]]);
+        if !v.is_finite() {
+            return None;
+        }
+        norm_sq += f64::from(v) * f64::from(v);
+        out.push(v);
+    }
+    if norm_sq <= f64::EPSILON {
+        return None;
+    }
+    Some(out)
+}
+
+fn is_safe_segment_filename(name: &str) -> bool {
+    if !name.starts_with("seg-") || !name.ends_with(".tseg") || name.contains("..") {
+        return false;
+    }
+    name.bytes()
+        .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+}
+
+fn ensure_private_dir(dir: &Path) -> Result<()> {
+    if let Ok(meta) = fs::symlink_metadata(dir) {
+        ensure!(
+            !meta.file_type().is_symlink() && meta.is_dir(),
+            "ann_segments path {} must be a real directory",
+            dir.display()
+        );
+    } else {
+        fs::create_dir_all(dir)
+            .with_context(|| format!("create ann_segments dir {}", dir.display()))?;
+    }
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::PermissionsExt;
+        fs::set_permissions(dir, fs::Permissions::from_mode(0o700))
+            .with_context(|| format!("chmod 0700 {}", dir.display()))?;
+    }
+    Ok(())
+}
+
+fn read_manifest_file(path: &Path) -> Option<DiskAnnManifest> {
+    let meta = fs::symlink_metadata(path).ok()?;
+    if meta.file_type().is_symlink() || !meta.is_file() || meta.len() > 64 * 1024 {
+        return None;
+    }
+    let bytes = fs::read(path).ok()?;
+    let manifest: DiskAnnManifest = serde_json::from_slice(&bytes).ok()?;
+    if manifest.model.trim().is_empty()
+        || manifest.dim == 0
+        || !is_safe_segment_filename(&manifest.segment_file)
+    {
+        return None;
+    }
+    Some(manifest)
+}
+
+fn write_manifest_atomic(path: &Path, manifest: &DiskAnnManifest) -> Result<()> {
+    static TMP_SEQ: AtomicU64 = AtomicU64::new(0);
+    let parent = path
+        .parent()
+        .ok_or_else(|| anyhow::anyhow!("manifest path missing parent"))?;
+    let seq = TMP_SEQ.fetch_add(1, AtomicOrdering::Relaxed);
+    let tmp_name = format!(
+        ".manifest-tmp-{}-{seq}.json",
+        std::process::id()
+    );
+    let tmp_path = parent.join(tmp_name);
+    let payload = serde_json::to_vec_pretty(manifest)?;
+    {
+        let mut file = fs::OpenOptions::new()
+            .create_new(true)
+            .write(true)
+            .open(&tmp_path)
+            .with_context(|| format!("create temp manifest {}", tmp_path.display()))?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            file.set_permissions(fs::Permissions::from_mode(0o600))?;
+        }
+        file.write_all(&payload)?;
+        file.sync_all()?;
+    }
+    fs::rename(&tmp_path, path)
+        .with_context(|| format!("publish manifest {}", path.display()))?;
+    Ok(())
+}
+
+type DiskAnnCacheKey = (PathBuf, String, usize, i64);
+
+struct CachedDiskAnn {
+    store: crate::ann_disk::DiskSegmentStore,
+    synced_vec_gen: i64,
+}
+
+struct DiskAnnRegistryEntry {
+    cached: Arc<RwLock<CachedDiskAnn>>,
+    last_used: u64,
+}
+
+struct DiskAnnRegistryState {
+    entries: HashMap<DiskAnnCacheKey, DiskAnnRegistryEntry>,
+    clock: u64,
+}
+
+struct DiskAnnRegistry;
+
+impl DiskAnnRegistry {
+    fn global() -> &'static Mutex<DiskAnnRegistryState> {
+        static REGISTRY: OnceLock<Mutex<DiskAnnRegistryState>> = OnceLock::new();
+        REGISTRY.get_or_init(|| {
+            Mutex::new(DiskAnnRegistryState {
+                entries: HashMap::new(),
+                clock: 0,
+            })
+        })
+    }
+
+    fn get_or_open(
+        db_path: &Path,
+        manifest: &DiskAnnManifest,
+        seg_path: &Path,
+        max_ram_bytes: usize,
+    ) -> Result<Arc<RwLock<CachedDiskAnn>>> {
+        let key: DiskAnnCacheKey = (
+            db_path.to_path_buf(),
+            manifest.model.clone(),
+            manifest.dim,
+            manifest.vec_gen,
+        );
+        {
+            let mut reg = Self::global()
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            let next_clock = reg.clock.saturating_add(1);
+            if let Some(entry) = reg.entries.get_mut(&key) {
+                entry.last_used = next_clock;
+                let cached = Arc::clone(&entry.cached);
+                reg.clock = next_clock;
+                return Ok(cached);
+            }
+        }
+
+        // Open and verify .tseg outside the registry mutex so other DBs never stall.
+        let seg = crate::ann_disk::DiskSegment::open_with_config(
+            seg_path,
+            crate::ann_disk::DiskSegmentOpenConfig {
+                max_ram_bytes,
+                verify_checksum: true,
+            },
+        )?;
+        anyhow::ensure!(
+            seg.header().dim as usize == manifest.dim,
+            "segment dim {} does not match manifest dim {}",
+            seg.header().dim,
+            manifest.dim
+        );
+        let mut store = crate::ann_disk::DiskSegmentStore::new(max_ram_bytes);
+        store.add_segment(seg)?;
+        let fresh = Arc::new(RwLock::new(CachedDiskAnn {
+            store,
+            synced_vec_gen: manifest.vec_gen,
+        }));
+
+        let mut reg = Self::global()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let next_clock = reg.clock.saturating_add(1);
+        if let Some(existing) = reg.entries.get_mut(&key) {
+            existing.last_used = next_clock;
+            let cached = Arc::clone(&existing.cached);
+            reg.clock = next_clock;
+            return Ok(cached);
+        }
+
+        // Drop older generations for the same (db_path, model, dim) immediately.
+        reg.entries.retain(|k, _| {
+            !(k.0 == key.0 && k.1 == key.1 && k.2 == key.2 && k.3 != key.3)
+        });
+
+        while reg.entries.len() >= MAX_CACHED_DISK_STORES {
+            if let Some(oldest_key) = reg
+                .entries
+                .iter()
+                .min_by_key(|(_, v)| v.last_used)
+                .map(|(k, _)| k.clone())
+            {
+                reg.entries.remove(&oldest_key);
+            } else {
+                break;
+            }
+        }
+
+        reg.clock = reg.clock.saturating_add(1);
+        let clock = reg.clock;
+        reg.entries.insert(
+            key,
+            DiskAnnRegistryEntry {
+                cached: Arc::clone(&fresh),
+                last_used: clock,
+            },
+        );
+        Ok(fresh)
+    }
+
+    fn invalidate_model(db_path: &Path, model: &str) {
+        let mut reg = Self::global()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        reg.entries
+            .retain(|k, _| !(k.0 == db_path && k.1 == model));
+    }
+
+    fn estimated_ram_bytes_for_db(db_path: &Path) -> usize {
+        let handles: Vec<Arc<RwLock<CachedDiskAnn>>> = {
+            let reg = Self::global()
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            reg.entries
+                .iter()
+                .filter(|(k, _)| k.0 == db_path)
+                .map(|(_, v)| Arc::clone(&v.cached))
+                .collect()
+        };
+        let mut total = 0usize;
+        for h in handles {
+            if let Ok(guard) = h.read() {
+                total = total.saturating_add(guard.store.telemetry().estimated_ram_bytes);
+            }
+        }
+        total
+    }
+}
+
 pub struct MemoryStore {
     conn: Connection,
     db_path: PathBuf,
@@ -1035,18 +1348,17 @@ impl MemoryStore {
                          val INTEGER NOT NULL DEFAULT 0
                      );
                      INSERT OR IGNORE INTO memory_meta(key, val) VALUES ('vec_gen', 0);
-                     CREATE TRIGGER IF NOT EXISTS trg_mv_ins AFTER INSERT ON memory_vectors
-                     BEGIN
-                         UPDATE memory_meta SET val = val + 1 WHERE key = 'vec_gen';
-                     END;
-                     CREATE TRIGGER IF NOT EXISTS trg_mv_upd AFTER UPDATE ON memory_vectors
-                     BEGIN
-                         UPDATE memory_meta SET val = val + 1 WHERE key = 'vec_gen';
-                     END;
-                     CREATE TRIGGER IF NOT EXISTS trg_mv_del AFTER DELETE ON memory_vectors
-                     BEGIN
-                         UPDATE memory_meta SET val = val + 1 WHERE key = 'vec_gen';
-                     END;
+                     CREATE TABLE IF NOT EXISTS memory_vector_delta (
+                         seq INTEGER PRIMARY KEY AUTOINCREMENT,
+                         vec_gen INTEGER NOT NULL,
+                         record_type TEXT NOT NULL,
+                         record_id INTEGER NOT NULL,
+                         model TEXT NOT NULL,
+                         dim INTEGER NOT NULL,
+                         op TEXT NOT NULL
+                     );
+                     CREATE INDEX IF NOT EXISTS idx_memory_vectors_model_dim ON memory_vectors(model, dim);
+                     CREATE INDEX IF NOT EXISTS idx_mvd_model_dim_gen ON memory_vector_delta(model, dim, vec_gen);
                      CREATE INDEX IF NOT EXISTS idx_fact_entities_entity ON fact_entities(entity_id);
                      CREATE INDEX IF NOT EXISTS idx_fact_triples_subj_pred ON fact_triples(subject_entity_id, predicate);
                      CREATE INDEX IF NOT EXISTS idx_entity_vectors_model_dim ON entity_vectors(model, dim);
@@ -1133,6 +1445,46 @@ impl MemoryStore {
                     }
                 }
 
+                    if current_ver < 7 {
+                        tx.execute_batch(
+                            "DROP TRIGGER IF EXISTS trg_mv_ins;
+                             DROP TRIGGER IF EXISTS trg_mv_upd;
+                             DROP TRIGGER IF EXISTS trg_mv_del;
+                             DROP TRIGGER IF EXISTS trg_facts_del;
+                             DROP TRIGGER IF EXISTS trg_episodes_del;
+                             CREATE TRIGGER trg_mv_ins AFTER INSERT ON memory_vectors
+                             BEGIN
+                                 UPDATE memory_meta SET val = val + 1 WHERE key = 'vec_gen';
+                                 INSERT INTO memory_vector_delta(vec_gen, record_type, record_id, model, dim, op)
+                                 SELECT val, NEW.record_type, NEW.record_id, NEW.model, NEW.dim, 'upsert'
+                                 FROM memory_meta WHERE key = 'vec_gen';
+                             END;
+                             CREATE TRIGGER trg_mv_upd AFTER UPDATE ON memory_vectors
+                             BEGIN
+                                 UPDATE memory_meta SET val = val + 1 WHERE key = 'vec_gen';
+                                 INSERT INTO memory_vector_delta(vec_gen, record_type, record_id, model, dim, op)
+                                 SELECT val, NEW.record_type, NEW.record_id, NEW.model, NEW.dim, 'upsert'
+                                 FROM memory_meta WHERE key = 'vec_gen';
+                             END;
+                             CREATE TRIGGER trg_mv_del AFTER DELETE ON memory_vectors
+                             BEGIN
+                                 UPDATE memory_meta SET val = val + 1 WHERE key = 'vec_gen';
+                                 INSERT INTO memory_vector_delta(vec_gen, record_type, record_id, model, dim, op)
+                                 SELECT val, OLD.record_type, OLD.record_id, OLD.model, OLD.dim, 'delete'
+                                 FROM memory_meta WHERE key = 'vec_gen';
+                             END;
+                             CREATE TRIGGER trg_facts_del AFTER DELETE ON facts
+                             BEGIN
+                                 DELETE FROM memory_vectors WHERE record_type = 'fact' AND record_id = OLD.id;
+                                 DELETE FROM facts_fts WHERE rowid = OLD.id;
+                             END;
+                             CREATE TRIGGER trg_episodes_del AFTER DELETE ON episodes
+                             BEGIN
+                                 DELETE FROM memory_vectors WHERE record_type = 'episode' AND record_id = OLD.id;
+                                 DELETE FROM episodes_fts WHERE rowid = OLD.id;
+                             END;",
+                        )?;
+                    }
                     crate::ledger::ensure_ledger_columns(&tx)?;
                     tx.pragma_update(None, "user_version", MEMORY_SCHEMA_VERSION)?;
                 }
@@ -1308,6 +1660,377 @@ impl MemoryStore {
             .flatten()
             .and_then(|d| usize::try_from(d).ok())
             .filter(|&d| d > 0)
+    }
+
+    pub fn ann_segments_dir(&self) -> PathBuf {
+        self.db_path
+            .parent()
+            .unwrap_or_else(|| Path::new("."))
+            .join("ann_segments")
+    }
+
+    pub fn default_vector_model(&self, preferred: Option<&str>) -> Option<String> {
+        if let Some(pref) = preferred.map(str::trim).filter(|s| !s.is_empty())
+            && self.model_dimension(pref).is_some()
+        {
+            return Some(pref.to_string());
+        }
+        self.conn
+            .query_row(
+                "SELECT model FROM memory_vectors GROUP BY model ORDER BY COUNT(*) DESC, MAX(rowid) DESC LIMIT 1",
+                [],
+                |r| r.get::<_, String>(0),
+            )
+            .optional()
+            .ok()
+            .flatten()
+    }
+
+    pub fn delete_fact(&self, fact_id: i64) -> Result<bool> {
+        ensure!(fact_id > 0, "fact_id must be positive");
+        let existing: Option<(String, String, Option<i64>)> = self
+            .conn
+            .query_row(
+                "SELECT f.layer, f.corpus,
+                        (SELECT mv.dim FROM memory_vectors mv
+                         WHERE mv.record_type = 'fact' AND mv.record_id = f.id LIMIT 1)
+                 FROM facts f
+                 WHERE f.id = ?1",
+                params![fact_id],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )
+            .optional()?;
+        let Some((layer, corpus, vec_dim)) = existing else {
+            return Ok(false);
+        };
+        let tx = self.begin_immediate_tx()?;
+        let changed = tx.execute("DELETE FROM facts WHERE id = ?1", params![fact_id])?;
+        if changed > 0 {
+            Self::record_audit_on(
+                &tx,
+                "fact_delete",
+                &layer,
+                &corpus,
+                &format!("fact:{fact_id}"),
+                &format!("Deleted fact:{fact_id}"),
+            )?;
+        }
+        tx.commit()?;
+        if changed > 0
+            && let Some(dim) = vec_dim.and_then(|d| usize::try_from(d).ok()).filter(|&d| d > 0)
+        {
+            crate::ann::AnnRegistry::remove_if_loaded(
+                &self.db_path,
+                dim,
+                "",
+                (crate::ann::RECORD_TYPE_FACT, fact_id),
+            );
+            if let Ok(fp) = self.vector_fingerprint(dim as i64) {
+                crate::ann::AnnRegistry::update_fingerprint(&self.db_path, dim, "", fp);
+            }
+        }
+        Ok(changed > 0)
+    }
+
+    pub fn compact_disk_ann(&self, model: &str) -> Result<DiskAnnCompactReport> {
+        let started = Instant::now();
+        let model = model.trim();
+        ensure!(!model.is_empty(), "model must not be empty");
+
+        // Snapshot vec_gen + matching memory_vectors inside a single WAL read snapshot
+        // so concurrent writers after this point get vec_gen > snapshot_vec_gen and land in delta.
+        self.conn.execute_batch("BEGIN DEFERRED")?;
+        let snapshot_res: Result<(i64, Option<(usize, crate::ann_disk::DiskSegmentBuilder)>)> =
+            (|| {
+                let vec_gen: i64 = self
+                    .conn
+                    .query_row(
+                        "SELECT val FROM memory_meta WHERE key = 'vec_gen'",
+                        [],
+                        |r| r.get(0),
+                    )
+                    .unwrap_or(0);
+                let dim_opt: Option<usize> = self
+                    .conn
+                    .query_row(
+                        "SELECT dim FROM memory_vectors WHERE model = ?1 GROUP BY dim ORDER BY COUNT(*) DESC, MAX(rowid) DESC LIMIT 1",
+                        params![model],
+                        |r| r.get::<_, i64>(0),
+                    )
+                    .optional()?
+                    .and_then(|d| usize::try_from(d).ok())
+                    .filter(|&d| d > 0);
+                let Some(dim) = dim_opt else {
+                    return Ok((vec_gen, None));
+                };
+
+                let mut cfg = crate::ann_disk::DiskSegmentBuildConfig::new(dim);
+                cfg.quant_mode = crate::ann_disk::QuantMode::BinaryAsym4;
+                let mut builder = crate::ann_disk::DiskSegmentBuilder::new(cfg)?;
+
+                let mut stmt = self.conn.prepare(
+                    "SELECT record_type, record_id, vector
+                     FROM memory_vectors
+                     WHERE model = ?1 AND dim = ?2
+                     ORDER BY record_type ASC, record_id ASC",
+                )?;
+                let mut rows = stmt.query(params![model, dim as i64])?;
+                while let Some(row) = rows.next()? {
+                    let rtype: String = row.get(0)?;
+                    let rid: i64 = row.get(1)?;
+                    let blob = row.get_ref(2)?.as_blob()?;
+                    if let Some(packed_id) = pack_disk_record_id(&rtype, rid)
+                        && let Some(vec) = decode_vector_le_bytes(blob, dim)
+                    {
+                        builder.push(packed_id, &vec)?;
+                    }
+                }
+                Ok((vec_gen, Some((dim, builder))))
+            })();
+
+        let _ = self.conn.execute_batch("COMMIT");
+
+        let (vec_gen, built_opt) = snapshot_res?;
+        let Some((dim, builder)) = built_opt else {
+            return Ok(DiskAnnCompactReport {
+                model: model.to_string(),
+                dim: 0,
+                vectors_compacted: 0,
+                segment_bytes: 0,
+                vec_gen,
+                elapsed_ms: started.elapsed().as_secs_f64() * 1000.0,
+            });
+        };
+
+        let seg_dir = self.ann_segments_dir();
+        ensure_private_dir(&seg_dir)?;
+
+        let model_hash = disk_ann_model_hash(model);
+        let segment_file = format!("seg-{model_hash}-{vec_gen}.tseg");
+        let seg_path = seg_dir.join(&segment_file);
+        let build_report = builder.finish(&seg_path)?;
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = fs::set_permissions(&seg_path, fs::Permissions::from_mode(0o600));
+        }
+
+        let manifest = DiskAnnManifest {
+            model: model.to_string(),
+            model_hash: model_hash.clone(),
+            dim,
+            vec_gen,
+            segment_file: segment_file.clone(),
+            vectors_compacted: build_report.count,
+            segment_bytes: build_report.disk_bytes,
+        };
+        let manifest_path = seg_dir.join(format!("manifest-{model_hash}.json"));
+        write_manifest_atomic(&manifest_path, &manifest)?;
+
+        // Remove superseded old .tseg files for this model hash.
+        let prefix = format!("seg-{model_hash}-");
+        if let Ok(entries) = fs::read_dir(&seg_dir) {
+            for entry in entries.flatten() {
+                let fname = entry.file_name();
+                let fname_str = fname.to_string_lossy();
+                if fname_str.starts_with(&prefix)
+                    && fname_str.ends_with(".tseg")
+                    && fname_str.as_ref() != segment_file
+                {
+                    let _ = fs::remove_file(entry.path());
+                }
+            }
+        }
+
+        // Prune already-compacted journal rows for this model.
+        let _ = self.conn.execute(
+            "DELETE FROM memory_vector_delta WHERE model = ?1 AND vec_gen <= ?2",
+            params![model, vec_gen],
+        );
+
+        DiskAnnRegistry::invalidate_model(&self.db_path, model);
+
+        self.record_audit(
+            "ann_compact",
+            "all",
+            "all",
+            &format!("ann:{model_hash}"),
+            &format!(
+                "Compacted {} vectors (dim={dim}, vec_gen={vec_gen}, bytes={}) for model {model}",
+                build_report.count, build_report.disk_bytes
+            ),
+        )?;
+
+        Ok(DiskAnnCompactReport {
+            model: model.to_string(),
+            dim,
+            vectors_compacted: build_report.count,
+            segment_bytes: build_report.disk_bytes,
+            vec_gen,
+            elapsed_ms: started.elapsed().as_secs_f64() * 1000.0,
+        })
+    }
+
+    pub fn disk_ann_status(&self) -> DiskAnnStatus {
+        let seg_dir = self.ann_segments_dir();
+        let mut status = DiskAnnStatus {
+            estimated_ram_bytes: DiskAnnRegistry::estimated_ram_bytes_for_db(&self.db_path),
+            ..DiskAnnStatus::default()
+        };
+        let Ok(entries) = fs::read_dir(&seg_dir) else {
+            return status;
+        };
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let Some(fname) = path.file_name().and_then(|s| s.to_str()) else {
+                continue;
+            };
+            if !fname.starts_with("manifest-") || !fname.ends_with(".json") {
+                continue;
+            }
+            let Some(manifest) = read_manifest_file(&path) else {
+                continue;
+            };
+            let seg_path = seg_dir.join(&manifest.segment_file);
+            let Ok(meta) = fs::symlink_metadata(&seg_path) else {
+                continue;
+            };
+            if meta.file_type().is_symlink() || !meta.is_file() {
+                continue;
+            }
+            status.segment_count += 1;
+            status.vectors_on_disk = status
+                .vectors_on_disk
+                .saturating_add(manifest.vectors_compacted);
+            status.disk_bytes = status.disk_bytes.saturating_add(meta.len());
+        }
+        status
+    }
+
+    fn find_disk_ann_manifest_for_dim(&self, dim: usize) -> Option<(DiskAnnManifest, PathBuf)> {
+        let seg_dir = self.ann_segments_dir();
+        let entries = fs::read_dir(&seg_dir).ok()?;
+        let mut candidates: Vec<(DiskAnnManifest, PathBuf)> = Vec::new();
+        for entry in entries.flatten() {
+            let path = entry.path();
+            let Some(fname) = path.file_name().and_then(|s| s.to_str()) else {
+                continue;
+            };
+            if !fname.starts_with("manifest-") || !fname.ends_with(".json") {
+                continue;
+            }
+            let Some(manifest) = read_manifest_file(&path) else {
+                continue;
+            };
+            if manifest.dim != dim {
+                continue;
+            }
+            let seg_path = seg_dir.join(&manifest.segment_file);
+            let Ok(meta) = fs::symlink_metadata(&seg_path) else {
+                continue;
+            };
+            if meta.file_type().is_symlink() || !meta.is_file() {
+                continue;
+            }
+            candidates.push((manifest, seg_path));
+        }
+        if candidates.is_empty() {
+            return None;
+        }
+        if candidates.len() == 1 {
+            return candidates.into_iter().next();
+        }
+        let active_model: Option<String> = self
+            .conn
+            .query_row(
+                "SELECT model FROM memory_vectors WHERE dim = ?1 ORDER BY rowid DESC LIMIT 1",
+                params![dim as i64],
+                |r| r.get(0),
+            )
+            .optional()
+            .ok()
+            .flatten();
+        candidates.sort_by(|a, b| {
+            let a_match = active_model.as_deref() == Some(a.0.model.as_str());
+            let b_match = active_model.as_deref() == Some(b.0.model.as_str());
+            b_match
+                .cmp(&a_match)
+                .then_with(|| b.0.vec_gen.cmp(&a.0.vec_gen))
+        });
+        candidates.into_iter().next()
+    }
+
+    fn sync_disk_ann_delta(
+        &self,
+        cached: &Arc<RwLock<CachedDiskAnn>>,
+        model: &str,
+        dim: usize,
+    ) -> Result<()> {
+        let current_vec_gen: i64 = self
+            .conn
+            .query_row(
+                "SELECT val FROM memory_meta WHERE key = 'vec_gen'",
+                [],
+                |r| r.get(0),
+            )
+            .unwrap_or(0);
+        {
+            let guard = cached
+                .read()
+                .unwrap_or_else(std::sync::PoisonError::into_inner);
+            if guard.synced_vec_gen >= current_vec_gen {
+                return Ok(());
+            }
+        }
+
+        let mut guard = cached
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if guard.synced_vec_gen >= current_vec_gen {
+            return Ok(());
+        }
+        let from_gen = guard.synced_vec_gen;
+
+        let mut delta_stmt = self.conn.prepare(
+            "SELECT record_type, record_id, op
+             FROM memory_vector_delta
+             WHERE model = ?1 AND dim = ?2 AND vec_gen > ?3
+             ORDER BY seq ASC",
+        )?;
+        let delta_events: Vec<(String, i64, String)> = delta_stmt
+            .query_map(params![model, dim as i64, from_gen], |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+            })?
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+
+        let mut vec_stmt = self.conn.prepare(
+            "SELECT vector FROM memory_vectors
+             WHERE record_type = ?1 AND record_id = ?2 AND model = ?3 AND dim = ?4",
+        )?;
+
+        for (rtype, rid, op) in delta_events {
+            let Some(packed_id) = pack_disk_record_id(&rtype, rid) else {
+                continue;
+            };
+            if op == "delete" {
+                guard.store.tombstone(packed_id)?;
+            } else {
+                let mut rows = vec_stmt.query(params![rtype, rid, model, dim as i64])?;
+                if let Some(row) = rows.next()? {
+                    let blob = row.get_ref(0)?.as_blob()?;
+                    if let Some(vec) = decode_vector_le_bytes(blob, dim) {
+                        guard
+                            .store
+                            .upsert_delta(packed_id, &vec, crate::ann::RECORD_TYPE_FACT)?;
+                    }
+                } else {
+                    guard.store.tombstone(packed_id)?;
+                }
+            }
+        }
+        guard.synced_vec_gen = current_vec_gen;
+        Ok(())
     }
 
     pub fn embed_missing(&self, embedder: &Embedder, model: &str) -> Result<usize> {
@@ -3001,9 +3724,154 @@ impl MemoryStore {
             let has_filters = layer.is_some() || corpus.is_some() || as_of.is_some();
             let mut used_ann = false;
 
-            // Use ANN whenever at least ANN_MIN_VECTORS exist (checked via O(1) vec_gen / max_id).
+            // Prefer compiled disk-backed .tseg ANN segment + live delta overlay when present
+            // for the active (model, dim). Falls back seamlessly to in-RAM AnnIndex or SQLite scan.
+            if let Some((manifest, seg_path)) = self.find_disk_ann_manifest_for_dim(qvec.len()) {
+                let has_other_model: bool = self
+                    .conn
+                    .query_row(
+                        "SELECT EXISTS(SELECT 1 FROM memory_vectors WHERE dim = ?1 AND model != ?2 LIMIT 1)",
+                        params![dim, manifest.model],
+                        |r| r.get(0),
+                    )
+                    .unwrap_or(false);
+                if !has_other_model
+                    && let Ok(cached) = DiskAnnRegistry::get_or_open(
+                        &self.db_path,
+                        &manifest,
+                        &seg_path,
+                        DISK_ANN_CACHE_RAM_BYTES,
+                    )
+                    && self
+                        .sync_disk_ann_delta(&cached, &manifest.model, manifest.dim)
+                        .is_ok()
+                {
+                    let disk_top_k = if has_filters {
+                        (pool_cap * 4).clamp(256, 2048)
+                    } else {
+                        pool_cap.min(2048)
+                    };
+                    let search_outcome = {
+                        let guard = cached
+                            .read()
+                            .unwrap_or_else(std::sync::PoisonError::into_inner);
+                        let tel = guard.store.telemetry();
+                        let total_indexed =
+                            tel.total_vectors.saturating_add(tel.delta_vectors as u64);
+                        guard
+                            .store
+                            .search_with_params(
+                                qvec,
+                                disk_top_k,
+                                crate::ann_disk::DiskSearchParams::default(),
+                            )
+                            .map(|hits| (total_indexed, hits))
+                    };
+                    if let Ok((total_indexed, disk_hits)) = search_outcome {
+                        let mut fact_check = self.conn.prepare(
+                            "SELECT 1
+                             FROM facts f
+                             WHERE f.id = ?1
+                               AND (?2 IS NULL OR f.layer = ?2)
+                               AND (?3 IS NULL OR f.corpus = ?3)
+                               AND (?4 IS NULL OR (f.valid_from <= ?4 AND (f.valid_until IS NULL OR f.valid_until > ?4)))",
+                        )?;
+                        let mut ep_check = self.conn.prepare(
+                            "SELECT 1
+                             FROM episodes e
+                             WHERE e.id = ?1
+                               AND (?2 IS NULL OR e.layer = ?2)
+                               AND (?3 IS NULL OR e.corpus = ?3)",
+                        )?;
+                        let mut matched_filtered = 0usize;
+                        let mut disk_scored_keys: HashSet<RecordKey> = HashSet::new();
+                        for hit in disk_hits {
+                            let Some(key) = unpack_disk_record_id(hit.record_id) else {
+                                continue;
+                            };
+                            let passes = match key {
+                                RecordKey::Fact(fid) => fact_check
+                                    .query_row(params![fid, layer, corpus, as_of], |_| Ok(()))
+                                    .optional()?
+                                    .is_some(),
+                                RecordKey::Episode(eid) => ep_check
+                                    .query_row(params![eid, layer, corpus], |_| Ok(()))
+                                    .optional()?
+                                    .is_some(),
+                            };
+                            if passes {
+                                disk_scored_keys.insert(key);
+                                consider(key, f64::from(hit.score));
+                                matched_filtered += 1;
+                            }
+                        }
+
+                        // Exact-rescore any lexical hits not already scored by disk ANN.
+                        if !lexical_ranks.is_empty() {
+                            let mut fact_rescore = self.conn.prepare(
+                                "SELECT mv.vector
+                                 FROM memory_vectors mv
+                                 JOIN facts f ON f.id = mv.record_id
+                                 WHERE mv.record_type = 'fact'
+                                   AND mv.record_id = ?1
+                                   AND mv.dim = ?2
+                                   AND (?3 IS NULL OR f.layer = ?3)
+                                   AND (?4 IS NULL OR f.corpus = ?4)
+                                   AND (?5 IS NULL OR (f.valid_from <= ?5 AND (f.valid_until IS NULL OR f.valid_until > ?5)))",
+                            )?;
+                            let mut ep_rescore = self.conn.prepare(
+                                "SELECT mv.vector
+                                 FROM memory_vectors mv
+                                 JOIN episodes e ON e.id = mv.record_id
+                                 WHERE mv.record_type = 'episode'
+                                   AND mv.record_id = ?1
+                                   AND mv.dim = ?2
+                                   AND (?3 IS NULL OR e.layer = ?3)
+                                   AND (?4 IS NULL OR e.corpus = ?4)",
+                            )?;
+                            for &lkey in lexical_ranks.keys() {
+                                if disk_scored_keys.contains(&lkey) {
+                                    continue;
+                                }
+                                match lkey {
+                                    RecordKey::Fact(fid) => {
+                                        let mut rows = fact_rescore
+                                            .query(params![fid, dim, layer, corpus, as_of])?;
+                                        if let Some(row) = rows.next()? {
+                                            let blob = row.get_ref(0)?.as_blob()?;
+                                            if let Some(sim) = cosine_similarity_le_bytes(qvec, blob)
+                                            {
+                                                consider(RecordKey::Fact(fid), sim);
+                                            }
+                                        }
+                                    }
+                                    RecordKey::Episode(eid) => {
+                                        let mut rows =
+                                            ep_rescore.query(params![eid, dim, layer, corpus])?;
+                                        if let Some(row) = rows.next()? {
+                                            let blob = row.get_ref(0)?.as_blob()?;
+                                            if let Some(sim) = cosine_similarity_le_bytes(qvec, blob)
+                                            {
+                                                consider(RecordKey::Episode(eid), sim);
+                                            }
+                                        }
+                                    }
+                                }
+                            }
+                        }
+
+                        if total_indexed > 0
+                            && (!has_filters || matched_filtered >= capped_limit.min(10))
+                        {
+                            used_ann = true;
+                        }
+                    }
+                }
+            }
+
+            // Use in-RAM ANN whenever no disk segment is active and at least ANN_MIN_VECTORS exist.
             let likely_large = fp.0 >= ANN_MIN_VECTORS || fp.1 >= ANN_MIN_VECTORS;
-            if likely_large
+            if !used_ann && likely_large
                 && let Ok(ann_arc) = crate::ann::AnnRegistry::get_or_load(
                     &self.db_path,
                     qvec.len(),
@@ -3902,16 +4770,27 @@ impl MemoryStore {
             }
         }
 
-        let (scenes_rebuilt, expired_foresight_count) = if apply {
+        let (scenes_rebuilt, expired_foresight_count, disk_ann_compacted) = if apply {
             let report = crate::scenes::rebuild_scenes(
                 &self.conn,
                 corpus,
                 crate::scenes::DEFAULT_TEMPORAL_WINDOW_SECS,
             )?;
             let expired = crate::scenes::expire_overdue_foresight(&self.conn, None, corpus)?;
-            (report.scenes_rebuilt, expired)
+            let total_vecs: i64 = self
+                .conn
+                .query_row("SELECT COUNT(*) FROM memory_vectors", [], |r| r.get(0))
+                .unwrap_or(0);
+            let compacted = if total_vecs > DISK_ANN_AUTO_COMPACT_THRESHOLD
+                && let Some(target_model) = self.default_vector_model(Some(&config.model))
+            {
+                self.compact_disk_ann(&target_model).ok()
+            } else {
+                None
+            };
+            (report.scenes_rebuilt, expired, compacted)
         } else {
-            (0, 0)
+            (0, 0, None)
         };
 
         let _ = self.record_audit(
@@ -3941,7 +4820,8 @@ impl MemoryStore {
             "reflections": reflections,
             "reflections_created": reflections_created,
             "scenes_rebuilt": scenes_rebuilt,
-            "expired_foresight_count": expired_foresight_count
+            "expired_foresight_count": expired_foresight_count,
+            "disk_ann_compacted": disk_ann_compacted
         }))
     }
 

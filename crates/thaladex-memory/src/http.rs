@@ -236,9 +236,12 @@ async fn folio_ui() -> Response {
 async fn memory_layers(State(config): State<Shared>, Extension(permit): Extension<WorkPermit>) -> Response {
     match tokio::task::spawn_blocking(move || {
         let _permit = permit;
-        MemoryStore::open(&config.state_root)?.list_layers()
+        let store = MemoryStore::open(&config.state_root)?;
+        let layers = store.list_layers()?;
+        let disk_ann = store.disk_ann_status();
+        Ok::<_, anyhow::Error>((layers, disk_ann))
     }).await {
-        Ok(Ok(layers)) => Json(json!({"layers": layers})).into_response(),
+        Ok(Ok((layers, disk_ann))) => Json(json!({"layers": layers, "disk_ann": disk_ann})).into_response(),
         _ => error(StatusCode::INTERNAL_SERVER_ERROR),
     }
 }
@@ -352,6 +355,14 @@ struct ConsolidateRequest {
     corpus: Option<String>,
     #[serde(default)]
     apply: bool,
+    #[serde(default)]
+    compact_disk_ann: bool,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct AnnCompactRequest {
+    #[serde(default)]
+    model: Option<String>,
 }
 
 async fn memory_consolidate(
@@ -408,17 +419,80 @@ async fn memory_sleep(
     };
     let layer = req.layer.filter(|s| !s.is_empty());
     let corpus = req.corpus.filter(|s| !s.is_empty());
+    let compact_disk_ann = req.compact_disk_ann;
     match tokio::task::spawn_blocking(move || {
         let _permit = permit;
         let store = MemoryStore::open(&config.state_root)?;
         let embedder = Embedder::new(&config).ok();
-        store.sleep_consolidate(
+        let mut report = store.sleep_consolidate(
             &config,
             embedder.as_ref(),
             layer.as_deref(),
             corpus.as_deref(),
             req.apply,
-        )
+        )?;
+        if compact_disk_ann
+            && report.get("disk_ann_compacted").is_none_or(Value::is_null)
+            && let Some(target_model) = store.default_vector_model(Some(&config.model))
+        {
+            let compact_report = store.compact_disk_ann(&target_model)?;
+            if let Some(obj) = report.as_object_mut() {
+                obj.insert(
+                    "disk_ann_compacted".to_string(),
+                    serde_json::to_value(&compact_report)?,
+                );
+            }
+        }
+        Ok::<_, anyhow::Error>(report)
+    })
+    .await
+    {
+        Ok(Ok(report)) => Json(report).into_response(),
+        Ok(Err(_)) => error(StatusCode::BAD_REQUEST),
+        Err(_) => error(StatusCode::INTERNAL_SERVER_ERROR),
+    }
+}
+
+async fn memory_ann_compact(
+    State(config): State<Shared>,
+    Extension(permit): Extension<WorkPermit>,
+    request: Request,
+) -> Response {
+    let bytes = match to_bytes(request.into_body(), BODY_LIMIT).await {
+        Ok(b) => b,
+        Err(_) => return error(StatusCode::PAYLOAD_TOO_LARGE),
+    };
+    let req: AnnCompactRequest = if bytes.is_empty() {
+        AnnCompactRequest::default()
+    } else {
+        match serde_json::from_slice(&bytes) {
+            Ok(v) => v,
+            Err(_) => return error(StatusCode::BAD_REQUEST),
+        }
+    };
+    let requested_model = req
+        .model
+        .map(|s| s.trim().to_string())
+        .filter(|s| !s.is_empty());
+    match tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        let store = MemoryStore::open(&config.state_root)?;
+        let model = if let Some(explicit) = requested_model {
+            explicit
+        } else if let Some(detected) = store.default_vector_model(Some(&config.model)) {
+            detected
+        } else if !config.model.trim().is_empty() {
+            config.model.trim().to_string()
+        } else {
+            anyhow::bail!("no vector model specified or indexed");
+        };
+        let report = store.compact_disk_ann(&model)?;
+        let disk_ann = store.disk_ann_status();
+        let mut out = serde_json::to_value(&report)?;
+        if let Some(obj) = out.as_object_mut() {
+            obj.insert("disk_ann".to_string(), serde_json::to_value(&disk_ann)?);
+        }
+        Ok::<_, anyhow::Error>(out)
     })
     .await
     {
@@ -1054,6 +1128,7 @@ pub fn router(config: Config) -> anyhow::Result<Router> {
         .route("/v1/memory/facts", get(memory_list_facts).post(memory_add_fact))
         .route("/v1/memory/consolidate", post(memory_consolidate))
         .route("/v1/memory/sleep", post(memory_sleep))
+        .route("/v1/memory/ann/compact", post(memory_ann_compact))
         .route("/v1/memory/blocks", get(memory_list_blocks).put(memory_set_block))
         .route("/v1/memory/ingest/batch", post(memory_ingest_batch))
         .route("/v1/memory/graph", get(memory_graph))

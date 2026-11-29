@@ -63,6 +63,12 @@ pub const DEFAULT_MAX_RAM_BYTES: usize = 128 * 1024 * 1024;
 /// Maximum number of coarse partitions per segment.
 pub const MAX_PARTITIONS: usize = 2_048;
 
+/// Hard upper bound on `top_k` per query to prevent unbounded transient allocations.
+pub const MAX_SEARCH_TOP_K: usize = 4_096;
+
+/// Hard upper bound on exact-rescore shortlist size per query.
+pub const MAX_SEARCH_RESCORE_K: usize = 4_096;
+
 /// Default deterministic seed for reservoir sampling and clustering.
 const DEFAULT_SEED: u64 = 0x5444_5853_4547_3031;
 
@@ -151,6 +157,11 @@ impl DiskSegmentHeader {
             if num_partitions == 0 || u64::from(num_partitions) > count {
                 return Err(anyhow!(
                     "invalid num_partitions {num_partitions} for count {count}"
+                ));
+            }
+            if (num_partitions as usize) > MAX_PARTITIONS {
+                return Err(anyhow!(
+                    "invalid num_partitions {num_partitions} (exceeds MAX_PARTITIONS {MAX_PARTITIONS})"
                 ));
             }
             if graph_degree == 0 || graph_degree > MAX_GRAPH_DEGREE {
@@ -482,7 +493,7 @@ fn open_readonly_nofollow(path: &Path) -> Result<File> {
     use rustix::fs::{Mode, OFlags, open as rustix_open};
     let fd = rustix_open(
         path,
-        OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC,
+        OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::CLOEXEC | OFlags::NONBLOCK,
         Mode::empty(),
     )
     .map_err(|err| anyhow!("failed to open segment {} safely: {err}", path.display()))?;
@@ -2224,7 +2235,7 @@ fn sha256_prefix(file: &mut File, byte_len: u64) -> Result<[u8; 32]> {
     let mut buf = vec![0u8; 4 * 1024 * 1024];
     let mut remaining = byte_len;
     while remaining > 0 {
-        let to_read = (remaining as usize).min(buf.len());
+        let to_read = remaining.min(buf.len() as u64) as usize;
         file.read_exact(&mut buf[..to_read])?;
         hasher.update(&buf[..to_read]);
         remaining -= to_read as u64;
@@ -2599,6 +2610,7 @@ impl DiskSegment {
         if top_k == 0 || self.header.count == 0 {
             return Ok((Vec::new(), DiskSearchStats::default()));
         }
+        let top_k = top_k.min(MAX_SEARCH_TOP_K);
 
         let mut query_norm = vec![0.0_f32; dim];
         normalize_l2_into(query, &mut query_norm)?;
@@ -2616,12 +2628,13 @@ impl DiskSegment {
         } else {
             (nprobe.saturating_mul(3)).max(96).min(k)
         };
+        let max_count = usize::try_from(self.header.count).unwrap_or(usize::MAX);
         let rescore_k = if params.rescore_k > 0 {
-            params.rescore_k.max(top_k)
+            params.rescore_k.clamp(top_k, MAX_SEARCH_RESCORE_K)
         } else {
-            top_k.saturating_mul(16).max(160)
+            top_k.saturating_mul(16).clamp(160, MAX_SEARCH_RESCORE_K)
         }
-        .min(self.header.count as usize);
+        .min(max_count);
 
         // Stage 0: Vamana routing over coarse centroids.
         let routing = RoutingGraph {
@@ -2908,13 +2921,22 @@ impl DiskSegmentStore {
 
         let mut store = Self::new(max_ram_bytes);
         for path in paths {
-            let seg = DiskSegment::open_with_config(
+            let seg = match DiskSegment::open_with_config(
                 &path,
                 DiskSegmentOpenConfig {
                     max_ram_bytes,
                     verify_checksum: true,
                 },
-            )?;
+            ) {
+                Ok(seg) => seg,
+                Err(err) => {
+                    eprintln!(
+                        "ann_disk: skipping unreadable or corrupt segment {}: {err}",
+                        path.display()
+                    );
+                    continue;
+                }
+            };
             store.add_segment(seg)?;
         }
         Ok(store)
@@ -3059,19 +3081,41 @@ impl DiskSegmentStore {
     /// Tombstone `record_id` so it is suppressed across all loaded segments and delta overlay.
     pub fn tombstone(&mut self, record_id: i64) -> Result<()> {
         let dim = self.dim.unwrap_or(1) as usize;
-        let mut guard = self
-            .delta
-            .write()
-            .map_err(|_| anyhow!("delta lock poisoned"))?;
-        let overlay = guard.get_or_insert_with(|| DeltaOverlay {
-            index: AnnIndex::new(dim, "delta".to_string()),
-            record_type: crate::ann::RECORD_TYPE_FACT,
-            exact_vecs: HashMap::new(),
-            tombstones: HashSet::new(),
-        });
-        overlay.index.remove((overlay.record_type, record_id));
-        overlay.exact_vecs.remove(&record_id);
-        overlay.tombstones.insert(record_id);
+        let seg_resident: usize = self
+            .segments
+            .iter()
+            .map(DiskSegment::resident_ram_bytes)
+            .sum();
+        {
+            let mut guard = self
+                .delta
+                .write()
+                .map_err(|_| anyhow!("delta lock poisoned"))?;
+            let overlay = guard.get_or_insert_with(|| DeltaOverlay {
+                index: AnnIndex::new(dim, "delta".to_string()),
+                record_type: crate::ann::RECORD_TYPE_FACT,
+                exact_vecs: HashMap::new(),
+                tombstones: HashSet::new(),
+            });
+            let already_tombstoned = overlay.tombstones.contains(&record_id);
+            let in_delta = overlay.exact_vecs.contains_key(&record_id);
+            if !already_tombstoned && !in_delta {
+                let projected_ram = seg_resident
+                    .saturating_add(overlay.estimated_ram_bytes())
+                    .saturating_add(16);
+                if projected_ram > self.max_ram_bytes {
+                    return Err(anyhow!(
+                        "tombstone would exceed store max_ram_bytes ({} > {})",
+                        projected_ram,
+                        self.max_ram_bytes
+                    ));
+                }
+            }
+            overlay.index.remove((overlay.record_type, record_id));
+            overlay.exact_vecs.remove(&record_id);
+            overlay.tombstones.insert(record_id);
+        }
+        self.rebalance_cache_budgets();
         Ok(())
     }
 
@@ -3090,6 +3134,11 @@ impl DiskSegmentStore {
         let started = Instant::now();
         if top_k == 0 {
             return Ok(Vec::new());
+        }
+        let top_k = top_k.min(MAX_SEARCH_TOP_K);
+        let mut params = params;
+        if params.rescore_k > MAX_SEARCH_RESCORE_K {
+            params.rescore_k = MAX_SEARCH_RESCORE_K;
         }
         let Some(dim) = self.dim else {
             return Ok(Vec::new());
@@ -3114,7 +3163,7 @@ impl DiskSegmentStore {
             let raw_delta = overlay.index.search_candidates(
                 &query_norm,
                 top_k,
-                top_k.saturating_mul(4).max(32),
+                top_k.saturating_mul(4).clamp(32, MAX_SEARCH_RESCORE_K),
             );
             for (key, approx_score) in raw_delta {
                 let (_rec_type, rec_id): AnnKey = key;
@@ -3141,7 +3190,9 @@ impl DiskSegmentStore {
         };
 
         // Oversample slightly from segments when delta overrides or tombstones exist.
-        let per_seg_k = top_k.saturating_add(extra_oversample);
+        let per_seg_k = top_k
+            .saturating_add(extra_oversample)
+            .min(MAX_SEARCH_TOP_K);
         let mut exact_reads = 0u64;
         for seg in &self.segments {
             let (hits, stats) = seg.search_with_params(&query_norm, per_seg_k, params)?;
