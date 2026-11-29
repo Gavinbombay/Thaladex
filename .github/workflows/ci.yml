@@ -1,0 +1,87 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+
+jobs:
+  rust:
+    name: Rust Check, Clippy & Test
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          components: clippy, rustfmt
+
+      - name: Cache Cargo registry and build artifacts
+        uses: Swatinem/rust-cache@v2
+
+      - name: Cargo check (workspace, locked)
+        run: cargo check --workspace --all-targets --locked
+
+      - name: Cargo clippy (deny warnings)
+        run: cargo clippy --workspace --all-targets --locked -- -D warnings
+
+      - name: Cargo test (workspace, locked)
+        run: cargo test --workspace --locked
+
+  hygiene:
+    name: Safety, Style & Benchmark Script Hygiene
+    runs-on: ubuntu-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Verify #![forbid(unsafe_code)] in crate roots
+        run: |
+          for target in crates/thaladex-memory/src/lib.rs crates/thaladex-memory/src/main.rs; do
+            if ! grep -qxF "#![forbid(unsafe_code)]" "$target"; then
+              echo "ERROR: missing #![forbid(unsafe_code)] in $target" >&2
+              exit 1
+            fi
+          done
+          if grep -rnE "\bunsafe\s*\{" crates/thaladex-memory/src/; then
+            echo "ERROR: unexpected unsafe block found in crates/thaladex-memory/src/" >&2
+            exit 1
+          fi
+
+      - name: Verify zero em dashes (U+2014) and en dashes (U+2013)
+        run: |
+          python3 -c 'import subprocess, sys
+          exts = (".rs", ".py", ".md", ".yml", ".yaml", ".toml", ".sh")
+          files = subprocess.check_output(["git", "ls-files"], text=True).splitlines()
+          failures = []
+          for path in files:
+              if not path.endswith(exts):
+                  continue
+              text = open(path, "r", encoding="utf-8", errors="replace").read()
+              for ch, label in (("\u2014", "U+2014 em dash"), ("\u2013", "U+2013 en dash")):
+                  if ch in text:
+                      failures.append(f"{path}: found {text.count(ch)} {label}")
+          if failures:
+              sys.stderr.write("\n".join(failures) + "\n")
+              sys.exit(1)
+          print("OK: zero em/en dashes across tracked text files.")'
+
+      - name: Syntax-check Python benchmark harnesses
+        run: |
+          python3 -m py_compile \
+            benchmarks/run_benchmarks.py \
+            benchmarks/prod_stress.py \
+            benchmarks/datasets/generate_datasets.py \
+            benchmarks/external/*.py
