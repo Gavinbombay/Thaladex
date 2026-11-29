@@ -9,13 +9,28 @@ use std::{
     time::Instant,
 };
 use tempfile::TempDir;
+use serde_json::{Value, json};
+use std::{
+    io::Read,
+    net::TcpListener,
+    sync::{
+        Arc,
+        atomic::{AtomicBool, Ordering as AtomicOrdering},
+    },
+    thread,
+    time::Duration,
+};
 use thaladex_memory::{
     ann::{AnnIndex, RECORD_TYPE_FACT},
     ann_disk::{
         DEFAULT_MAX_RAM_BYTES, DiskSearchParams, DiskSegment, DiskSegmentBuildConfig,
-        DiskSegmentBuilder, DiskSegmentOpenConfig, DiskSegmentStore, QuantMode, TSEG_FOOTER_SIZE,
-        TSEG_HEADER_SIZE,
+        DiskSegmentBuilder, DiskSegmentHeader, DiskSegmentOpenConfig, DiskSegmentStore,
+        MAX_PARTITIONS, MAX_SEARCH_RESCORE_K, MAX_SEARCH_TOP_K, QuantMode, TSEG_FOOTER_SIZE,
+        TSEG_HEADER_SIZE, TSEG_MAGIC, TSEG_VERSION,
     },
+    config::Config,
+    http, index,
+    memory::{MemoryStore, NewEpisode, NewFact},
 };
 
 /// Deterministic SplitMix64 PRNG for reproducible synthetic embedding workloads.
@@ -840,4 +855,598 @@ fn bench_disk_ann_1m_scale() {
         QuantMode::BinaryAsym4,
         DEFAULT_MAX_RAM_BYTES,
     );
+}
+
+struct DiskAnnMockEmbedder {
+    endpoint: String,
+    stop: Arc<AtomicBool>,
+}
+
+impl DiskAnnMockEmbedder {
+    fn start(dim: usize) -> Self {
+        let listener = TcpListener::bind("127.0.0.1:0").expect("bind mock embedder");
+        let addr = listener.local_addr().expect("mock embedder addr");
+        listener.set_nonblocking(true).expect("set nonblocking");
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_flag = Arc::clone(&stop);
+
+        thread::spawn(move || {
+            while !stop_flag.load(AtomicOrdering::Relaxed) {
+                match listener.accept() {
+                    Ok((mut stream, _)) => {
+                        let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+                        let mut buf = Vec::new();
+                        let mut tmp = [0u8; 4096];
+                        let mut content_len = 0usize;
+                        let mut header_end = None;
+                        while let Ok(n) = stream.read(&mut tmp) {
+                            if n == 0 {
+                                break;
+                            }
+                            buf.extend_from_slice(&tmp[..n]);
+                            if header_end.is_none()
+                                && let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n")
+                            {
+                                header_end = Some(pos + 4);
+                                let headers = String::from_utf8_lossy(&buf[..pos]);
+                                for line in headers.lines() {
+                                    if let Some(rest) = line
+                                        .strip_prefix("Content-Length:")
+                                        .or_else(|| line.strip_prefix("content-length:"))
+                                    {
+                                        content_len = rest.trim().parse().unwrap_or(0);
+                                    }
+                                }
+                            }
+                            if let Some(h) = header_end
+                                && buf.len() >= h + content_len
+                            {
+                                break;
+                            }
+                        }
+                        let body_slice = header_end
+                            .map(|h| &buf[h..buf.len().min(h + content_len)])
+                            .unwrap_or(&[]);
+                        let req_json: Value =
+                            serde_json::from_slice(body_slice).unwrap_or_else(|_| json!({}));
+                        let input = req_json["input"]
+                            .as_str()
+                            .unwrap_or("")
+                            .to_ascii_lowercase();
+                        let model = req_json["model"]
+                            .as_str()
+                            .unwrap_or("test-disk-ann-embed");
+                        let mut vec = vec![0.0_f32; dim];
+                        if input.contains("xyzzynonlexicalcombined") {
+                            vec[0] = std::f32::consts::FRAC_1_SQRT_2;
+                            vec[3] = std::f32::consts::FRAC_1_SQRT_2;
+                        } else if input.contains("xyzzynonlexicaldeleted") {
+                            vec[1] = 1.0;
+                        } else if input.contains("xyzzynonlexicalsuperseded") {
+                            vec[2] = 1.0;
+                        } else {
+                            vec[4] = 1.0;
+                        }
+                        let payload = json!({
+                            "model": model,
+                            "data": [{"embedding": vec}]
+                        })
+                        .to_string();
+                        let resp = format!(
+                            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                            payload.len(),
+                            payload
+                        );
+                        let _ = stream.write_all(resp.as_bytes());
+                    }
+                    Err(e) if e.kind() == std::io::ErrorKind::WouldBlock => {
+                        thread::sleep(Duration::from_millis(5));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+
+        Self {
+            endpoint: format!("http://{addr}/v1/embeddings"),
+            stop,
+        }
+    }
+}
+
+impl Drop for DiskAnnMockEmbedder {
+    fn drop(&mut self) {
+        self.stop.store(true, AtomicOrdering::Relaxed);
+    }
+}
+
+fn basis_vec(dim: usize, axis: usize) -> Vec<f32> {
+    let mut v = vec![0.0_f32; dim];
+    v[axis] = 1.0;
+    v
+}
+
+fn background_vec(dim: usize, rng: &mut TestRng) -> Vec<f32> {
+    let mut v = vec![0.0_f32; dim];
+    for val in v.iter_mut().skip(4) {
+        *val = rng.next_approx_normal();
+    }
+    normalize_vec(&mut v);
+    v
+}
+
+#[test]
+fn live_memory_store_disk_ann_compact_delta_tombstone_and_http_search() {
+    let dim = 32usize;
+    let model = "test-disk-ann-embed";
+    let embed_mock = DiskAnnMockEmbedder::start(dim);
+
+    let tmp = TempDir::new().expect("tempdir");
+    let vault = tmp.path().join("vault");
+    let state = tmp.path().join("state");
+    fs::create_dir_all(&vault).expect("mkdir vault");
+    fs::create_dir_all(&state).expect("mkdir state");
+
+    let listener = TcpListener::bind("127.0.0.1:0").expect("bind port");
+    let addr = listener.local_addr().expect("local addr");
+    drop(listener);
+
+    let cfg = Config {
+        vault_root: vault,
+        state_root: state.clone(),
+        endpoints: vec![embed_mock.endpoint.clone()],
+        model: model.to_string(),
+        bind: addr,
+        ..Config::default()
+    };
+    index::build(&cfg).expect("build vault index");
+
+    let mut rng = TestRng::new(0xA11D_15C0_2026);
+    let (ep_id, compacted_target_id, deleted_victim_id, superseded_victim_id) = {
+        let store = MemoryStore::open(&state).expect("open MemoryStore");
+        let ep = store
+            .add_episode(&NewEpisode {
+                layer: "semantic".into(),
+                corpus: "disk_ann_e2e".into(),
+                title: "Compaction batch".into(),
+                content: "Batch of embedded facts for disk ANN integration.".into(),
+                source: "test".into(),
+            })
+            .expect("add episode");
+
+        let mut target_id = 0i64;
+        let mut del_id = 0i64;
+        let mut sup_id = 0i64;
+
+        for i in 0..150usize {
+            let (stmt, vec) = match i {
+                7 => (
+                    "Obsidian legacy valve retired entry.".to_string(),
+                    basis_vec(dim, 1),
+                ),
+                19 => (
+                    "Quartz router port is 8080.".to_string(),
+                    basis_vec(dim, 2),
+                ),
+                42 => (
+                    "Cobalt turbine telemetry calibration baseline alpha.".to_string(),
+                    basis_vec(dim, 0),
+                ),
+                _ => (
+                    format!("Background telemetry reading number {i} nominal."),
+                    background_vec(dim, &mut rng),
+                ),
+            };
+            let f = store
+                .add_fact(&NewFact {
+                    episode_id: ep.id,
+                    statement: stmt,
+                    valid_from: Some("2026-01-01T00:00:00Z".into()),
+                    ..Default::default()
+                })
+                .expect("add compacted fact");
+            store
+                .set_vector("fact", f.id, model, &vec)
+                .expect("set fact vector");
+            if i == 7 {
+                del_id = f.id;
+            } else if i == 19 {
+                sup_id = f.id;
+            } else if i == 42 {
+                target_id = f.id;
+            }
+        }
+        (ep.id, target_id, del_id, sup_id)
+    };
+
+    thread::spawn(move || {
+        let _ = http::serve(cfg);
+    });
+    let base = format!("http://{addr}");
+    let client = reqwest::blocking::Client::builder()
+        .no_proxy()
+        .build()
+        .expect("http client");
+    for _ in 0..60 {
+        if client.get(format!("{base}/health")).send().is_ok() {
+            break;
+        }
+        thread::sleep(Duration::from_millis(25));
+    }
+
+    // (a) Compact via HTTP POST /v1/memory/ann/compact -> builds .tseg and records folio_audit.
+    let compact_resp: Value = client
+        .post(format!("{base}/v1/memory/ann/compact"))
+        .json(&json!({"model": model}))
+        .send()
+        .expect("POST /v1/memory/ann/compact")
+        .json()
+        .expect("compact json");
+    assert_eq!(compact_resp["model"], model);
+    assert_eq!(compact_resp["dim"], dim as u64);
+    assert!(
+        compact_resp["vectors_compacted"].as_u64().unwrap_or(0) >= 150,
+        "expected >= 150 vectors compacted, got {compact_resp}"
+    );
+    assert!(compact_resp["segment_bytes"].as_u64().unwrap_or(0) > 0);
+    assert!(compact_resp["vec_gen"].as_i64().unwrap_or(0) > 0);
+
+    let seg_dir = state.join("ann_segments");
+    let tseg_files: Vec<PathBuf> = fs::read_dir(&seg_dir)
+        .expect("read ann_segments")
+        .filter_map(|e| e.ok().map(|x| x.path()))
+        .filter(|p| p.extension().and_then(|e| e.to_str()) == Some("tseg"))
+        .collect();
+    assert_eq!(tseg_files.len(), 1, "expected 1 compiled .tseg file on disk");
+
+    {
+        let store = MemoryStore::open(&state).expect("reopen MemoryStore");
+        let audits = store.folio_entries(50).expect("folio_entries");
+        assert!(
+            audits.iter().any(|a| a.action == "ann_compact"),
+            "expected ann_compact entry in folio_audit"
+        );
+    }
+
+    let layers_before: Value = client
+        .get(format!("{base}/v1/memory/layers"))
+        .send()
+        .expect("GET /v1/memory/layers")
+        .json()
+        .expect("layers json");
+    assert_eq!(layers_before["disk_ann"]["segment_count"], 1);
+    assert!(
+        layers_before["disk_ann"]["vectors_on_disk"]
+            .as_u64()
+            .unwrap_or(0)
+            >= 150
+    );
+    assert!(
+        layers_before["disk_ann"]["disk_bytes"]
+            .as_u64()
+            .unwrap_or(0)
+            > 0
+    );
+
+    // (b) Write 10 MORE facts after compaction (delta overlay) and delete + supersede compacted facts.
+    let (delta_target_id, superseding_delta_id) = {
+        let store = MemoryStore::open(&state).expect("reopen MemoryStore for delta");
+        let mut d_target = 0i64;
+        let mut s_delta = 0i64;
+        for j in 0..10usize {
+            let (stmt, vec, sup) = match j {
+                0 => (
+                    "Crimson delta beacon post compaction vector.".to_string(),
+                    basis_vec(dim, 3),
+                    None,
+                ),
+                1 => (
+                    "Quartz router port is 9090.".to_string(),
+                    basis_vec(dim, 2),
+                    Some(superseded_victim_id),
+                ),
+                _ => (
+                    format!("Post-compaction delta observation {j} steady."),
+                    background_vec(dim, &mut rng),
+                    None,
+                ),
+            };
+            let f = store
+                .add_fact(&NewFact {
+                    episode_id: ep_id,
+                    statement: stmt,
+                    valid_from: Some("2026-06-01T00:00:00Z".into()),
+                    supersedes_fact_id: sup,
+                    ..Default::default()
+                })
+                .expect("add delta fact");
+            store
+                .set_vector("fact", f.id, model, &vec)
+                .expect("set delta vector");
+            if j == 0 {
+                d_target = f.id;
+            } else if j == 1 {
+                s_delta = f.id;
+            }
+        }
+        assert!(
+            store
+                .delete_fact(deleted_victim_id)
+                .expect("delete compacted victim")
+        );
+        (d_target, s_delta)
+    };
+
+    // (c.1) Live HTTP POST /v1/search retrieves BOTH compacted .tseg fact AND post-compaction delta fact.
+    let combined_resp: Value = client
+        .post(format!("{base}/v1/search"))
+        .json(&json!({
+            "query": "xyzzynonlexicalcombined",
+            "layer": "semantic",
+            "corpus": "disk_ann_e2e",
+            "limit": 10
+        }))
+        .send()
+        .expect("POST /v1/search combined")
+        .json()
+        .expect("combined json");
+    let combined_ids: Vec<i64> = combined_resp["memory_records"]
+        .as_array()
+        .expect("memory_records array")
+        .iter()
+        .filter(|r| r["record_type"] == "fact")
+        .filter_map(|r| r["id"].as_i64())
+        .collect();
+    assert!(
+        combined_ids.contains(&compacted_target_id),
+        "expected compacted .tseg fact {compacted_target_id} in hits: {combined_ids:?}"
+    );
+    assert!(
+        combined_ids.contains(&delta_target_id),
+        "expected post-compaction delta fact {delta_target_id} in hits: {combined_ids:?}"
+    );
+    assert_eq!(
+        combined_resp["memory_records"][0]["retrieval_mode"],
+        "hybrid"
+    );
+
+    // (c.2) Live HTTP POST /v1/search excludes the deleted/tombstoned compacted fact.
+    let deleted_resp: Value = client
+        .post(format!("{base}/v1/search"))
+        .json(&json!({
+            "query": "xyzzynonlexicaldeleted",
+            "layer": "semantic",
+            "corpus": "disk_ann_e2e",
+            "limit": 10
+        }))
+        .send()
+        .expect("POST /v1/search deleted")
+        .json()
+        .expect("deleted json");
+    let deleted_ids: Vec<i64> = deleted_resp["memory_records"]
+        .as_array()
+        .expect("memory_records array")
+        .iter()
+        .filter(|r| r["record_type"] == "fact")
+        .filter_map(|r| r["id"].as_i64())
+        .collect();
+    assert!(
+        !deleted_ids.contains(&deleted_victim_id),
+        "tombstoned/deleted compacted fact {deleted_victim_id} must be excluded: {deleted_ids:?}"
+    );
+
+    // (c.3) Live HTTP POST /v1/search with as_of excludes superseded compacted fact and returns superseding delta fact.
+    let sup_resp: Value = client
+        .post(format!("{base}/v1/search"))
+        .json(&json!({
+            "query": "xyzzynonlexicalsuperseded",
+            "layer": "semantic",
+            "corpus": "disk_ann_e2e",
+            "as_of": "2026-07-01T00:00:00Z",
+            "limit": 10
+        }))
+        .send()
+        .expect("POST /v1/search superseded")
+        .json()
+        .expect("superseded json");
+    let sup_ids: Vec<i64> = sup_resp["memory_records"]
+        .as_array()
+        .expect("memory_records array")
+        .iter()
+        .filter(|r| r["record_type"] == "fact")
+        .filter_map(|r| r["id"].as_i64())
+        .collect();
+    assert!(
+        sup_ids.contains(&superseding_delta_id),
+        "expected superseding delta fact {superseding_delta_id} in hits: {sup_ids:?}"
+    );
+    assert!(
+        !sup_ids.contains(&superseded_victim_id),
+        "superseded compacted fact {superseded_victim_id} must be excluded: {sup_ids:?}"
+    );
+
+    // Verify GET /v1/memory/layers reports active cached RAM footprint > 0 after live search.
+    let layers_after: Value = client
+        .get(format!("{base}/v1/memory/layers"))
+        .send()
+        .expect("GET /v1/memory/layers after search")
+        .json()
+        .expect("layers after json");
+    assert!(
+        layers_after["disk_ann"]["estimated_ram_bytes"]
+            .as_u64()
+            .unwrap_or(0)
+            > 0,
+        "expected cached DiskSegmentStore RAM telemetry > 0: {layers_after}"
+    );
+
+    // Verify optional sleep compaction replaces old .tseg cleanly.
+    let sleep_resp: Value = client
+        .post(format!("{base}/v1/memory/sleep"))
+        .json(&json!({
+            "layer": "semantic",
+            "corpus": "disk_ann_e2e",
+            "apply": true,
+            "compact_disk_ann": true
+        }))
+        .send()
+        .expect("POST /v1/memory/sleep")
+        .json()
+        .expect("sleep json");
+    assert!(
+        sleep_resp["disk_ann_compacted"]["vectors_compacted"]
+            .as_u64()
+            .unwrap_or(0)
+            >= 159,
+        "expected recompacted count >= 159: {sleep_resp}"
+    );
+    let tseg_files_after: Vec<PathBuf> = fs::read_dir(&seg_dir)
+        .expect("read ann_segments after sleep")
+        .filter_map(|e| e.ok().map(|x| x.path()))
+        .filter(|p| p.extension().and_then(|e| e.to_str()) == Some("tseg"))
+        .collect();
+    assert_eq!(
+        tseg_files_after.len(),
+        1,
+        "superseded old .tseg files must be removed after recompaction"
+    );
+}
+
+#[test]
+fn hardening_clamp_top_k_rescore_k_max_partitions_and_tombstone_budget() {
+    let tmp = TempDir::new().expect("tempdir");
+    let dim = 32usize;
+    let n = 64usize;
+    let mut rng = TestRng::new(0xAD15_0002);
+    let centers = make_cluster_centers(4, dim, 0xAD15_0003);
+
+    let mut cfg = DiskSegmentBuildConfig::new(dim);
+    cfg.num_partitions = Some(4);
+    cfg.graph_degree = 4;
+    let mut builder = DiskSegmentBuilder::new(cfg).expect("builder");
+    let mut v = vec![0.0_f32; dim];
+    for i in 0..n {
+        sample_clustered_into(&centers[i % centers.len()], 0.1, &mut rng, &mut v);
+        builder.push((i + 1) as i64, &v).expect("push");
+    }
+    let seg_path = tmp.path().join("clamp.tseg");
+    builder.finish(&seg_path).expect("finish");
+
+    let seg = DiskSegment::open(&seg_path).expect("open");
+    let query = centers[0].clone();
+
+    // ADISK-02: Extreme caller top_k / rescore_k clamped cleanly to <= 4096 without OOM.
+    let extreme_params = DiskSearchParams {
+        nprobe: usize::MAX,
+        beam_width: usize::MAX,
+        rescore_k: usize::MAX / 2,
+    };
+    let (hits, stats) = seg
+        .search_with_params(&query, usize::MAX / 2, extreme_params)
+        .expect("segment search with extreme params");
+    assert!(hits.len() <= MAX_SEARCH_TOP_K);
+    assert_eq!(hits.len(), n);
+    assert!(stats.disk_reads_exact <= MAX_SEARCH_RESCORE_K);
+
+    let mut store = DiskSegmentStore::new(DEFAULT_MAX_RAM_BYTES);
+    store.add_segment(seg).expect("add_segment");
+    let store_hits = store
+        .search_with_params(&query, usize::MAX / 2, extreme_params)
+        .expect("store search with extreme params");
+    assert!(store_hits.len() <= MAX_SEARCH_TOP_K);
+    assert_eq!(store_hits.len(), n);
+
+    // ADISK-06: Header with num_partitions > MAX_PARTITIONS (2048) rejected on decode.
+    let mut bad_hdr = [0u8; TSEG_HEADER_SIZE];
+    bad_hdr[0..8].copy_from_slice(TSEG_MAGIC);
+    bad_hdr[8..12].copy_from_slice(&TSEG_VERSION.to_le_bytes());
+    bad_hdr[12..16].copy_from_slice(&(dim as u32).to_le_bytes());
+    bad_hdr[16..24].copy_from_slice(&((MAX_PARTITIONS as u64) + 10).to_le_bytes());
+    bad_hdr[24..26].copy_from_slice(&4u16.to_le_bytes());
+    bad_hdr[26] = QuantMode::BinaryAsym4 as u8;
+    bad_hdr[27] = 0;
+    bad_hdr[28..32].copy_from_slice(&0u32.to_le_bytes());
+    bad_hdr[32..36].copy_from_slice(&((MAX_PARTITIONS as u32) + 1).to_le_bytes());
+    let hdr_err = DiskSegmentHeader::from_bytes(&bad_hdr, 1024 * 1024)
+        .expect_err("num_partitions > MAX_PARTITIONS must fail");
+    assert!(
+        hdr_err.to_string().contains("MAX_PARTITIONS"),
+        "unexpected error: {hdr_err}"
+    );
+
+    // ADISK-07: Tombstone growth bounded against max_ram_bytes.
+    let mut tiny_store = DiskSegmentStore::new(64);
+    let mut rejected = false;
+    for id in 1..=20i64 {
+        if let Err(err) = tiny_store.tombstone(id) {
+            assert!(
+                err.to_string().contains("max_ram_bytes"),
+                "unexpected tombstone error: {err}"
+            );
+            rejected = true;
+            break;
+        }
+    }
+    assert!(rejected, "expected tombstone growth to hit max_ram_bytes");
+}
+
+#[cfg(unix)]
+#[test]
+fn hardening_nonblock_fifo_rejected_without_blocking() {
+    use std::process::Command;
+
+    let tmp = TempDir::new().expect("tempdir");
+    let seg_dir = tmp.path().join("segs");
+    fs::create_dir_all(&seg_dir).expect("mkdir segs");
+
+    // Create a valid segment alongside a rogue FIFO named *.tseg.
+    let dim = 16usize;
+    let mut cfg = DiskSegmentBuildConfig::new(dim);
+    cfg.num_partitions = Some(2);
+    cfg.graph_degree = 2;
+    let mut builder = DiskSegmentBuilder::new(cfg).expect("builder");
+    for i in 1..=8i64 {
+        let mut v = vec![0.0_f32; dim];
+        v[(i as usize) % dim] = 1.0;
+        builder.push(i, &v).expect("push");
+    }
+    builder
+        .finish(seg_dir.join("0002_valid.tseg"))
+        .expect("finish valid segment");
+
+    let fifo_path = seg_dir.join("0001_rogue_fifo.tseg");
+    let status = Command::new("mkfifo")
+        .arg(&fifo_path)
+        .status()
+        .expect("invoke mkfifo");
+    assert!(status.success(), "mkfifo failed");
+
+    // Opening the FIFO directly must fail immediately without blocking.
+    let t0 = Instant::now();
+    let err = DiskSegment::open(&fifo_path).err().expect("FIFO must be rejected");
+    assert!(
+        t0.elapsed() < Duration::from_secs(2),
+        "FIFO open blocked unexpectedly: {:?}",
+        t0.elapsed()
+    );
+    assert!(
+        err.to_string().contains("not a regular file"),
+        "unexpected FIFO error: {err}"
+    );
+
+    // open_dir must skip the rogue FIFO cleanly (without blocking) and load the valid segment.
+    let t1 = Instant::now();
+    let store = DiskSegmentStore::open_dir(&seg_dir, DEFAULT_MAX_RAM_BYTES)
+        .expect("open_dir should skip rogue FIFO and load valid segment");
+    assert!(
+        t1.elapsed() < Duration::from_secs(2),
+        "open_dir blocked on FIFO: {:?}",
+        t1.elapsed()
+    );
+    assert_eq!(store.telemetry().segment_count, 1);
+    let mut q = vec![0.0_f32; dim];
+    q[1] = 1.0;
+    let hits = store.search(&q, 3).expect("search after skipping FIFO");
+    assert!(!hits.is_empty());
+    assert_eq!(hits[0].record_id, 1);
 }
