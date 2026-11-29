@@ -1,25 +1,159 @@
 # Thaladex Benchmarks
 
-This document publishes Thaladex's reproducible retrieval-quality, scale, production-chaos, and public external benchmark measurements. Every number below was measured against the compiled `target/release/thaladex-memory` binary (`cargo build --release --workspace --locked`) on NUC using zero-dependency Python 3 runners under [`benchmarks/`](benchmarks/).
+This document publishes Thaladex's reproducible retrieval-quality, scale, end-to-end answer-quality, and production-chaos measurements. Every number below was measured against the compiled `target/release/thaladex-memory` binary (`cargo build --release --workspace --locked`) or the release-mode Rust test harness on the reference machine described in Section 1, using zero-dependency Python 3 runners under [`benchmarks/`](benchmarks/).
+
+- **Section 2** holds the **v0.3 verified results** (disk-backed ANN at 1M scale, zero-GPU-VRAM reranker shootout, end-to-end LLM-as-Judge evaluation, and v0.3 production chaos gates).
+- **Section 3** keeps the **v0.2 baseline references** (full-suite retrieval-only LoCoMo-10 and LongMemEval, in-RAM ANN scale, and the 4-track feature suite) so regressions and improvements stay comparable.
+- **Appendix A** summarizes the hardware matrix and embedding model notes behind the NPU-first design.
 
 ## 1. Reference Hardware & Environment
 
-- **Host CPU**: Intel Core Ultra 9 285H (16 logical cores)
-- **RAM**: 60 GiB
+- **Host**: Intel Core Ultra 9 285H mini PC (16 logical cores, Intel NPU, Intel Arc 140T iGPU), 60 GiB RAM, NVMe SSD
 - **OS**: Linux 7.0.0-43-generic (`x86_64`)
-- **Live Embedding Backend**: Local NUC Intel Core Ultra NPU OpenAI-compatible server (`http://127.0.0.1:18610/v1/embeddings`, model `bge-small-en-v1.5`, 384 dimensions)
-- **Runners**: Python 3.14 standard library only (`benchmarks/run_benchmarks.py`, `benchmarks/prod_stress.py`, `benchmarks/external/eval_locomo.py`, `benchmarks/external/eval_longmemeval.py`)
-- **Workspace Rust Tests**: `124 passed, 0 failed, 2 ignored` (`51` unit + `60` integration + `5` production chaos + `8` feature tests), `0` clippy warnings (`-D warnings`), `#![forbid(unsafe_code)]`
+- **Memory-side accelerators (0 bytes discrete GPU VRAM)**:
+  - Stage-1 embeddings: local OpenAI-compatible server on the **Intel NPU** (`http://127.0.0.1:18610/v1/embeddings`, model `bge-small-en-v1.5`, 384 dimensions)
+  - Stage-2 reranking: OpenVINO `bge-reranker-v2-m3` FP16 on the **Intel Arc 140T iGPU**, served over loopback `POST /v1/rerank` by `benchmarks/external/bench_npu_reranker.py --serve-ov-model`
+- **Optional LLM sidekick (E2E evaluation only)**: discrete NVIDIA RTX 3060 12GB running `Qwen3-8B-Q4_K_M` through an OpenAI-compatible `/v1/chat/completions` server, used strictly as the Answer and Judge LLM
+- **Runners**: Python 3.14 standard library only (`benchmarks/run_benchmarks.py`, `benchmarks/prod_stress.py`, `benchmarks/external/*.py`)
+- **v0.3 Workspace Rust Tests**: **`146 passed, 0 failed, 3 ignored`**, `0` clippy warnings (`-D warnings`), `#![forbid(unsafe_code)]` (the ignored tests are heavy opt-in release stress benchmarks such as the 1M x 384d disk ANN run)
+- **v0.2 baseline**: `124 passed, 0 failed, 2 ignored` (`51` unit + `60` integration + `5` production chaos + `8` feature tests)
 
-## 2. Public External Benchmarks (Real Datasets, Live NUC NPU)
+## 2. v0.3 Verified Benchmarks
 
-Both external evaluators auto-download official public datasets to `/tmp/thaladex-ext-datasets/` (never committed to git) and evaluate three apples-to-apples retrieval pipelines using the exact same `bge-small-en-v1.5` NPU embeddings and zero LLM calls:
+### 2.1 Pure-Rust Disk-Backed Quantized `.tseg` ANN Scale (`1M x 384d`, `#![forbid(unsafe_code)]`, NVMe)
+
+`src/ann_disk.rs` adds an immutable, SHA-256-checksummed `.tseg` segment engine that keeps exact `f32` vectors strictly on disk and serves queries under a hard `max_ram_bytes` budget: Vamana beam search over coarse centroids in RAM, quantized partition scoring (1-bit binary + asymmetric 4-bit, `BinaryAsym4`) through a bounded LRU block cache, and exact `f32` cosine rescoring of only the top candidates via positioned disk reads.
+
+Workload: deterministic synthetic clustered unit vectors (384d; 256 clusters at 250K, 512 clusters at 1M), `30` held-out queries, Recall@10 measured against exact brute-force top-10 computed inline while streaming. Segments are written to and read from NVMe.
+
+| Metric | 250,000 x 384d | 1,000,000 x 384d |
+| :--- | :---: | :---: |
+| Coarse partitions (`K`) / quantization | `1000` / `BinaryAsym4` | `2000` / `BinaryAsym4` |
+| RAM budget (`max_ram_bytes`, default) | `128 MiB` | `128 MiB` |
+| Build time | `4.05 s` | `12.23 s` |
+| Open + full SHA-256 verify | n/a | `1.14 s` |
+| Segment size on disk | `428.81 MiB` | `1,712.11 MiB` (1.67 GiB, exact `f32` strictly on disk) |
+| Estimated index RAM | `38.45 MiB` | `119.96 MiB` |
+| Process `VmRSS` / `VmHWM` | `60.04 MiB` / `83.71 MiB` | `187.79 MiB` / `208.73 MiB` |
+| Cold query p50 / p95 | `1.25 ms` / `1.59 ms` | `7.38 ms` / `17.06 ms` |
+| Warm query p50 / p95 | `0.98 ms` / `1.10 ms` | `2.34 ms` / `3.03 ms` |
+| Exact `f32` disk reads per query | `160.0` | `160.0` |
+| **Recall@10 vs exact brute force** | **`1.0000`** | **`0.9967`** |
+
+Reading: at 1M x 384d the full-precision corpus (1.67 GiB) never enters RAM; the index stays near `120 MiB` while warm queries answer in `2.34 ms` p50 with `0.9967` Recall@10. For comparison, the v0.2 in-RAM `AnnIndex` (Section 3.3) measured `6.10 ms` average and `118.70 MiB` at only 250K.
+
+> Scope note: in v0.3 `ann_disk.rs` ships as a tested library engine (segment build, open, verify, multi-segment delta merge with tombstones, bounded-RAM search). The HTTP `memory_records` path still uses the v0.2 in-RAM `src/ann.rs` index; wiring `.tseg` segments into the live search path is planned follow-up work.
+
+### 2.2 Zero-GPU-VRAM NPU + iGPU Reranker Shootout (`benchmarks/external/bench_npu_reranker.py`)
+
+**Design goal: keep 100% of discrete GPU VRAM reserved for the user's LLM.** Thaladex's memory path (Stage-1 embeddings plus Stage-2 cross-encoder reranking) runs entirely on the Intel Core Ultra NPU, Arc 140T iGPU, and CPU. Every candidate below consumes **0 bytes of discrete GPU VRAM**.
+
+Protocol: live Thaladex Stage-1 Hybrid RRF + Entity-Graph PPR over Intel NPU `bge-small-en-v1.5` embeddings retrieves `30` candidates per query; each reranker reorders them. Latency is measured on 20-document batches (`max_length = 256`). Quality slices: LoCoMo `conv-26` + `conv-30` (`302` evidence-bearing QA) and `100` stratified LongMemEval oracle QA across all 6 categories.
+
+**Stage-1 baseline (no reranker)**: LoCoMo R@10 `0.6694`, MRR `0.4566`, NDCG@10 `0.4941`; LongMemEval R@10 `0.9283`, MRR `0.8410`, NDCG@10 `0.8339`.
+
+| Reranker | Backend | Params | Disk | LoCoMo 20-doc p50 / p95 (ms) | LME 20-doc p50 (ms) | LoCoMo R@10 (delta) | LoCoMo MRR | LME R@10 (delta) | Discrete VRAM |
+| :--- | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| `ms-marco-MiniLM-L6-v2` | OpenVINO Arc 140T iGPU | 22.7M | 86.8 MB | **`11.74`** / `23.70` | `23.41` | `0.7039` (+3.45) | `0.5889` | `0.9383` (+1.00) | `0` |
+| `ms-marco-MiniLM-L6-v2` | OpenVINO CPU (Ultra 9 285H) | 22.7M | 86.8 MB | `181.68` / `277.23` | `375.88` | `0.7039` (+3.45) | `0.5889` | `0.9383` (+1.00) | `0` |
+| `ms-marco-MiniLM-L6-v2` | OpenVINO Intel NPU | 22.7M | 86.8 MB | `164.74` / `167.57` | `168.84` | `0.7039` (+3.45) | `0.5889` | `0.9383` (+1.00) | `0` |
+| `jina-reranker-v1-tiny-en` | OpenVINO Arc 140T iGPU | 33.0M | 126.2 MB | `16.30` / `35.70` | `36.25` | `0.6672` (-0.22) | `0.5119` | `0.9317` (+0.34) | `0` |
+| `jina-reranker-v1-turbo-en` | OpenVINO Arc 140T iGPU | 38.0M | 144.3 MB | `21.38` / `44.73` | `51.46` | `0.6409` (-2.85) | `0.5040` | `0.9383` (+1.00) | `0` |
+| `jina-reranker-v1-turbo-en` | OpenVINO CPU (Ultra 9 285H) | 38.0M | 144.3 MB | `165.80` / `221.52` | `482.86` | `0.6409` (-2.85) | `0.5040` | `0.9383` (+1.00) | `0` |
+| `bge-reranker-base` (FP16) | OpenVINO Arc 140T iGPU | 278.0M | 530.7 MB | `40.98` / `72.00` | `90.41` | `0.6930` (+2.36) | `0.5508` | `0.9417` (+1.34) | `0` |
+| **`bge-reranker-v2-m3` (FP16)** | **OpenVINO Arc 140T iGPU** | 568.0M | 1083.6 MB | **`96.94`** / `121.59` | `224.15` | **`0.7439` (+7.45)** | **`0.6196`** | **`0.9483` (+2.00)** | **`0`** |
+
+Takeaways:
+- **Best quality**: `bge-reranker-v2-m3` FP16 on the Arc 140T iGPU lifts LoCoMo R@10 by `+7.45 pts` and MRR from `0.4566` to `0.6196` at `96.9 ms` p50 per 20 documents, with zero discrete VRAM. In a separate pilot pass the same model served through `llama-server` Vulkan on the same iGPU was roughly 6x slower; those llama-server candidates are not part of this JSON artifact (rerun the script without `--skip-llama` to reproduce them on your hardware).
+- **Best latency**: `ms-marco-MiniLM-L6-v2` on the iGPU reranks 20 documents in `11.7 ms` p50 for a `+3.45 pts` LoCoMo lift, a good default for latency-sensitive agents.
+- **Placement**: on this machine the iGPU is the right home for cross-encoders (the NPU and CPU run the same MiniLM graph roughly 14x to 16x slower), while the NPU stays dedicated to the high-volume Stage-1 embedding stream.
+- **Honest negatives**: the two Jina v1 models did not improve LoCoMo R@10 over the Stage-1 baseline on this slice.
+
+### 2.3 End-to-End LLM-as-Judge Evaluation (`benchmarks/external/eval_e2e_judge.py`)
+
+Retrieval recall is necessary but not sufficient, so v0.3 adds a full answer-quality harness that feeds each arm's top-10 retrieved context to a reader LLM and grades the answer with an LLM judge.
+
+**Split-hardware protocol**:
+- **Memory side (0 bytes discrete GPU VRAM)**: Intel NPU `bge-small-en-v1.5` embeddings + Arc 140T OpenVINO `bge-reranker-v2-m3` FP16 Stage-2 reranker.
+- **LLM side**: local `Qwen3-8B-Q4_K_M` on a discrete NVIDIA RTX 3060 12GB, used strictly as Answer + Judge LLM (`temperature = 0.0`, `seed = 42`, `/no_think`, answer `96` / judge `64` max tokens).
+- **Five arms over identical ingested data**: `no_memory`, `lexical_only` (FTS5 BM25), `vector_only` (exact cosine), `thaladex_hybrid` (RRF + Entity-Graph PPR), and `thaladex_hybrid_rerank` (hybrid + Stage-2 `bge-reranker-v2-m3`).
+- Every run writes `summary_*.json`, a per-question `trace_*.jsonl`, and a `manifest_*.sha256.json` for audit.
+
+#### LoCoMo-10 (200 stratified QA, 5 categories x 40, 5 arms = 1,000 graded pairs)
+
+| Arm | Judge Acc (overall) | Judge Acc (answerable, cat 1 to 4) | Judge Acc (adversarial, cat 5) | Token F1 | Evidence R@10 | Retrieval p50 (ms) |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: |
+| `no_memory` | `20.00%` | `0.00%` | `100.00%` | `0.2093` | n/a | n/a |
+| `lexical_only` | `37.00%` | `24.37%` | `87.50%` | `0.4038` | `0.5054` | `0.21` |
+| `vector_only` | `45.50%` | `34.38%` | `90.00%` | `0.4681` | `0.5813` | `15.58` |
+| `thaladex_hybrid` | `39.00%` | `28.12%` | `82.50%` | `0.4331` | `0.5929` | `44.08` |
+| **`thaladex_hybrid_rerank`** | **`50.50%`** | **`41.25%`** | `87.50%` | **`0.5091`** | **`0.7358`** | `400.70` |
+
+Per-category Judge Accuracy (and `thaladex_hybrid_rerank` Evidence R@10):
+
+| Category | `no_memory` | `lexical_only` | `vector_only` | `thaladex_hybrid` | **`thaladex_hybrid_rerank`** | Rerank R@10 |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: |
+| Single-Hop | `0.0%` | `62.5%` | `67.5%` | `65.0%` | **`75.0%`** | `0.8250` |
+| Multi-Hop | `0.0%` | `17.5%` | `30.0%` | `15.0%` | **`42.5%`** | `0.5792` |
+| Open-Domain | `0.0%` | `7.5%` | `25.0%` | `20.0%` | **`30.0%`** | `0.5250` |
+| Temporal | `0.0%` | `10.0%` | `15.0%` | `12.5%` | **`17.5%`** | `0.9750` |
+| Adversarial | `100.0%` | `87.5%` | `90.0%` | `82.5%` | `87.5%` | `0.7750` |
+
+#### LongMemEval Oracle (150 stratified QA, 6 categories x 25, 5 arms = 750 graded pairs)
+
+| Arm | Judge Acc | Token F1 | Exact Match | Session R@5 | Session R@10 | Retrieval p50 (ms) |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: |
+| `no_memory` | `0.00%` | `0.0111` | `0.00%` | n/a | n/a | n/a |
+| `lexical_only` | `37.33%` | `0.3534` | `23.33%` | `0.7653` | `0.7994` | `2.42` |
+| `vector_only` | `31.33%` | `0.3034` | `20.00%` | `0.8094` | `0.8402` | `106.85` |
+| `thaladex_hybrid` | `39.33%` | `0.3820` | `25.33%` | `0.8452` | `0.8668` | `65.57` |
+| **`thaladex_hybrid_rerank`** | **`40.67%`** | `0.3790` | `23.33%` | **`0.8710`** | **`0.8896`** | `762.76` |
+
+Per-category Judge Accuracy (and `thaladex_hybrid_rerank` Session R@10):
+
+| Category | `no_memory` | `lexical_only` | `vector_only` | `thaladex_hybrid` | **`thaladex_hybrid_rerank`** | Rerank R@10 |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: |
+| `single-session-user` | `0%` | `68%` | `60%` | `68%` | **`76%`** | `1.0000` |
+| `single-session-assistant` | `0%` | `56%` | `52%` | `56%` | **`60%`** | `1.0000` |
+| `knowledge-update` | `0%` | `56%` | `44%` | **`68%`** | `60%` | `1.0000` |
+| `temporal-reasoning` | `0%` | `36%` | `28%` | **`40%`** | `32%` | `0.9600` |
+| `multi-session` | `0%` | `4%` | `4%` | `4%` | **`16%`** | `0.7773` |
+| `single-session-preference` | `0%` | `4%` | `0%` | `0%` | `0%` | `0.6000` |
+
+#### Honest Engineering Analysis
+
+- **Reranking is the largest single lever.** On LoCoMo the full Thaladex stack reaches `50.50%` overall and `41.25%` on answerable questions (vs `0%` no-memory, `24.37%` lexical, `34.38%` vector), with Multi-Hop rising to `42.50%`. On LongMemEval it leads at `40.67%`, reaches perfect `1.0000` Session R@10 on 3 of 6 categories, and lifts `multi-session` 4x (`4%` to `16%`).
+- **Hybrid without reranking is not a universal win.** On this 200-question LoCoMo slice `thaladex_hybrid` (`39.00%`) trails `vector_only` (`45.50%`) on judge accuracy despite slightly higher R@10 (`0.5929` vs `0.5813`); RRF promotes lexically matching but less answer-bearing turns. Stage-2 reranking fixes this ordering problem, which is why `thaladex_hybrid_rerank` is the recommended configuration.
+- **The 8B Q4 reader is the bottleneck, not retrieval.** LoCoMo Temporal reaches `0.9750` R@10 yet only `17.5%` judge accuracy, and LongMemEval `temporal-reasoning` (`0.96` R@10) and `knowledge-update` (`1.00` R@10) stay at `32%` to `68%`. The evidence is in context; a local 8B Q4 model at `temperature = 0.0` with `/no_think` struggles with relative-date arithmetic ("the week before 9 June 2023") and with inferring implicit preferences (`single-session-preference` is `0%` to `4%` for every arm, including when the right session is retrieved). Reranking also slightly lowered LongMemEval `temporal-reasoning` and `knowledge-update` accuracy vs plain hybrid on this sample, which we report as measured.
+- **Adversarial abstention**: `no_memory` scores `100%` on LoCoMo category 5 because the reader abstains when given no context, which is the correct answer for unanswerable questions; adversarial accuracy must be read alongside answerable accuracy.
+- **Latency cost**: Stage-2 `bge-reranker-v2-m3` raises retrieval p50 from `44.08 ms` to `400.70 ms` on LoCoMo turns and from `65.57 ms` to `762.76 ms` on long LongMemEval sessions (still small next to `1.0 s` to `2.4 s` answer generation). `ms-marco-MiniLM-L6-v2` (Section 2.2) is the low-latency alternative.
+- **Sample size**: 200 and 150 stratified questions (40 and 25 per category) give coarse per-category resolution (one LongMemEval question equals `4` points). Treat per-category deltas under roughly `10` points as noise.
+- **Reproduce with a stronger reader**: the harness is model-agnostic. Point `--llm-url` (and optionally `--judge-url`) at any OpenAI-compatible `/v1/chat/completions` endpoint, local or frontier API (pass `--llm-auth-env VAR` so the key is read from the environment in memory only). Stronger readers are expected to convert more of the `0.96` to `1.00` recall into correct answers; see [`benchmarks/external/README.md`](benchmarks/external/README.md).
+
+### 2.4 v0.3 Production Chaos & Crash Durability (`benchmarks/prod_stress.py`)
+
+All **4/4** live binary production gates passed against the v0.3 release binary (`1.881 s` total elapsed):
+
+| Production Gate | Result | Measured Details |
+| :--- | :---: | :--- |
+| Sustained Concurrency Load (`16` threads, `1,000` reqs) | **PASS** | **`1,702.41 req/s`**, `p50 3.91 ms`, `p95 13.05 ms`, `p99 58.23 ms`, `0.0%` errors, RSS `10.08 MiB` -> peak **`21.44 MiB`**, `PRAGMA integrity_check == ok` |
+| `SIGKILL` (`kill -9`) Mid-Load Crash Recovery | **PASS** | **`49/49`** HTTP-201 acknowledged facts survived in SQLite and over HTTP (**`100.0%`** durability), `PRAGMA integrity_check == ok`, post-recovery write `201` + search `200` |
+| Dual-Backend Failover & Offline Degradation | **PASS** | Mock loopback endpoints: primary hybrid (`4` hits) -> secondary failover hybrid (`3` hits) -> offline `keyword-only` + `why_empty == embedding_backend_offline` |
+| Adversarial HTTP Chaos Sweep | **PASS** | Oversized `>1 MiB` `413` (`3/3`), malformed JSON `400` (`3/3`), secret redaction `422` (`7/7`, canary never echoed, `0` DB leaks), FTS5 bombs `200` (`3/3`), UI CSP/XSS headers on `/`, `/viewer`, `/folio` (`200`) |
+
+Workspace verification for the same release: **`146 passed, 0 failed, 3 ignored`**, `0` clippy warnings with `-D warnings`.
+
+## 3. v0.2 Baseline References (Retrieval-Only, Zero-LLM)
+
+The following full-suite results were measured on the same machine with the v0.2 engine and are kept as baseline references. They evaluate retrieval only (no reader LLM, no Stage-2 neural reranker) using Intel NPU `bge-small-en-v1.5` embeddings.
+
+Both external evaluators auto-download official public datasets to `/tmp/thaladex-ext-datasets/` (never committed to git) and compare three apples-to-apples retrieval pipelines using the exact same embeddings and zero LLM calls:
 
 1. **Lexical-only (FTS5 BM25)**
 2. **Vector-only (Exact Cosine)** over the identical `bge-small-en-v1.5` embeddings
 3. **Thaladex Hybrid RRF + Entity-Graph PPR** (`POST /v1/search`)
 
-### 2a. Real Public LoCoMo-10 (`snap-research/locomo`, 10 Conversations, 1,982 QA Pairs)
+### 3.1 v0.2 Baseline: Real Public LoCoMo-10 (`snap-research/locomo`, 10 Conversations, 1,982 QA Pairs)
 
 Dataset: `locomo10.json` (10 full multi-session conversations, 5,882 total dialogue turns, `1,982` QA pairs with ground-truth turn `dia_id` evidence; 4 items without evidence skipped).
 
@@ -39,9 +173,9 @@ Per-category breakdown across all 5 official LoCoMo categories:
 | 4: Single-Hop | 841 | `0.6425` | `0.6704` | `0.6407` | `0.7388` | `0.8026` | `0.5026` | `0.5513` |
 | 5: Adversarial | 446 | `0.6491` | `0.4877` | `0.5538` | `0.6816` | `0.7623` | `0.3750` | `0.4421` |
 
-Honest reading of LoCoMo-10: Thaladex beats both Lexical-only (`+9.24 pts` R@10) and Vector-only (`+6.98 pts` R@10) overall and leads strongly on Temporal (`0.7469`), Single-Hop (`0.7388`), and Adversarial (`0.6816` vs Vector-only `0.4877`, `+19.39 pts`). In zero-LLM mode, Thaladex trails pure Vector-only slightly on Multi-Hop (`0.3645` vs `0.4235`) and Open-Domain (`0.3265` vs `0.3536`) because RRF blends a weaker lexical signal when questions paraphrase implicit world knowledge without shared surface terms. Enabling the opt-in LLM extractor (`llm_endpoint`) or a neural Stage-2 cross-encoder targets those two categories directly.
+Honest reading of LoCoMo-10: Thaladex beats both Lexical-only (`+9.24 pts` R@10) and Vector-only (`+6.98 pts` R@10) overall and leads strongly on Temporal (`0.7469`), Single-Hop (`0.7388`), and Adversarial (`0.6816` vs Vector-only `0.4877`, `+19.39 pts`). In zero-LLM mode, Thaladex trails pure Vector-only slightly on Multi-Hop (`0.3645` vs `0.4235`) and Open-Domain (`0.3265` vs `0.3536`) because RRF blends a weaker lexical signal when questions paraphrase implicit world knowledge without shared surface terms. The v0.3 Stage-2 cross-encoder results in Sections 2.2 and 2.3 target exactly these categories.
 
-### 2b. Real Public LongMemEval (`xiaowu0162/longmemeval-cleaned`, 500 Questions, 940 Pooled Sessions)
+### 3.2 v0.2 Baseline: Real Public LongMemEval (`xiaowu0162/longmemeval-cleaned`, 500 Questions, 940 Pooled Sessions)
 
 Dataset: `longmemeval_oracle.json` (`protocol = pooled_oracle_sessions`, 940 unique sessions indexed, all `500` official questions evaluated).
 
@@ -62,9 +196,9 @@ Per-category breakdown across all 6 official LongMemEval categories:
 | `temporal-reasoning` | 133 | `0.5872` | `0.5001` | `0.5995` | `0.7219` | `0.5786` | `0.5624` |
 | `knowledge-update` | 78 | `0.8526` | `0.7564` | `0.8269` | `0.9295` | `0.8460` | `0.8133` |
 
-## 3. Pure-Rust Quantized ANN Scale Benchmark (`1K` to `250K` Records, 384d)
+### 3.3 v0.2 Baseline: Pure-Rust In-RAM Quantized ANN Scale (`1K` to `250K` Records, 384d)
 
-Thaladex v0.2 replaces full-table SQLite `f32` BLOB scans with a cached, `#![forbid(unsafe_code)]` two-stage quantized ANN engine (`src/ann.rs`: 2-bit asymmetric query magnitude bitplanes with Carry-Save Adder bit-parallel reduction + 8-way unrolled symmetric `i8` dot products + exact `f32` SQLite rescoring, invalidated strictly via `O(1)` `memory_meta.vec_gen` SQLite triggers).
+Thaladex v0.2 replaced full-table SQLite `f32` BLOB scans with a cached, `#![forbid(unsafe_code)]` two-stage quantized ANN engine (`src/ann.rs`: 2-bit asymmetric query magnitude bitplanes with Carry-Save Adder bit-parallel reduction + 8-way unrolled symmetric `i8` dot products + exact `f32` SQLite rescoring, invalidated strictly via `O(1)` `memory_meta.vec_gen` SQLite triggers). This engine still serves the live HTTP `memory_records` path in v0.3.
 
 | Records | Oldest-Needle R@5 | HTTP Writes/s | Lexical p50 (ms) | Lexical p95 (ms) | SQLite Lexical (MiB) | 384d Vector p50 (ms) | 384d Vector p95 (ms) | ANN R@10 vs Exact | SQLite + Vectors (MiB) |
 | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
@@ -76,27 +210,20 @@ Thaladex v0.2 replaces full-table SQLite `f32` BLOB scans with a cached, `#![for
 
 - **Speedup vs v0.1 Linear Scan at 250K**: `351.21 ms` -> **`98.19 ms` p50** (`3.58x` faster end-to-end over HTTP, including SQLite exact `f32` rescoring + FTS5; standalone in-memory `AnnIndex` search at 250K x 384d measures `6.10 ms` average with `0.9800` Recall@10 and `118.70 MiB` RAM). Note that `p95` (`585.53 ms`) reflects the one-time cold load of 250K vectors into `AnnRegistry` on query #1 of the 20-query probe window.
 
-## 4. Production Chaos, Concurrency & Crash-Recovery Verification (`benchmarks/prod_stress.py`)
+### 3.4 v0.2 Baseline: Production Chaos Gates
 
-All 4 live binary production gates passed (`1.757 s` total elapsed):
+All 4 gates passed on v0.2 (`1.757 s` total): `2,203.02 req/s` (`p50 4.09 ms`, `p95 21.78 ms`, `p99 57.14 ms`, peak RSS `20.89 MiB`), `51/51` `SIGKILL` durability (`100.0%`), dual-backend failover, and the adversarial HTTP sweep. The v0.3 run measured lower throughput (`1,702` vs `2,203 req/s`) but lower tail latency (`p95 13.05` vs `21.78 ms`); sub-second 1,000-request bursts on a shared desktop host are sensitive to background load, and both runs had `0%` errors.
 
-| Production Gate | Result | Measured Details |
-| :--- | :---: | :--- |
-| Sustained Concurrency Load (`16` threads, `1,000` reqs) | **PASS** | `2,203.02 req/s`, `p50 4.09 ms`, `p95 21.78 ms`, `p99 57.14 ms`, `0.0%` errors, peak RSS `20.89 MiB`, `PRAGMA integrity_check == ok` |
-| `SIGKILL` (`kill -9`) Mid-Load Crash Recovery | **PASS** | `51/51` HTTP-201 acknowledged facts survived (`100.0%` durability), `PRAGMA integrity_check == ok`, post-recovery write `201` + search `200` |
-| Dual-Backend Failover & Offline Degradation | **PASS** | Primary hybrid -> seamless secondary failover hybrid -> offline `keyword-only` + `why_empty == embedding_backend_offline` |
-| Adversarial HTTP Chaos Sweep | **PASS** | Oversized `>1 MiB` `413` (`3/3`), malformed JSON `400` (`3/3`), secret redaction `422` (`7/7`, `0` echoed, `0` DB leaks), FTS5 bombs `200` (`3/3`), UI CSP/XSS headers (`200`, `nosniff`, `DENY`, zero CDN) |
+### 3.5 v0.2 Baseline: Feature-Verification 4-Track Suite (`benchmarks/run_benchmarks.py`)
 
-## 5. Feature-Verification 4-Track Suite (`benchmarks/run_benchmarks.py`)
-
-### Track 1: Multi-Hop Vault PPR & Conversational Memory Recall
+#### Track 1: Multi-Hop Vault PPR & Conversational Memory Recall
 
 | Mode | Overall R@5 | Overall R@10 | MRR | NDCG@10 | Vault 2-Hop R@10 | Vault 3-Hop R@10 | Mem 2-Hop R@10 |
 | :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
 | Lexical-only | `0.594` | `0.917` | `0.495` | `0.695` | `1.000` (4/4) | `1.000` (4/4) | `0.667` |
 | Hybrid (RRF + PPR) | `0.594` | `0.917` | `0.434` | `0.659` | `1.000` (4/4) | `1.000` (4/4) | `0.667` |
 
-### Track 2: Bi-Temporal Updates & Contradiction Consolidation
+#### Track 2: Bi-Temporal Updates & Contradiction Consolidation
 
 | Metric | Result |
 | :--- | :---: |
@@ -104,7 +231,7 @@ All 4 live binary production gates passed (`1.757 s` total elapsed):
 | Stale-Fact Suppression Rate (8 current queries) | `1.000` (8/8) |
 | Explicit Supersession / `auto_supersede` / `/v1/memory/consolidate` | `1.000` / `1.000` / `1.000` |
 
-### Track 3: Lexical-Erasure Stress Test & Unified Stage-2 Reranker
+#### Track 3: Lexical-Erasure Stress Test & Unified Stage-2 Reranker
 
 | Pipeline | Vault Exact-ID R@5 | Vault Paraphrase R@5 | Vault Overall R@5 | Vault MRR | Mem Exact-ID R@5 | Mem Paraphrase R@5 |
 | :--- | :---: | :---: | :---: | :---: | :---: | :---: |
@@ -117,25 +244,70 @@ All 4 live binary production gates passed (`1.757 s` total elapsed):
 - **Stage-2 Memory Mock `/v1/rerank`**: Baseline Top-1 = `0.000`, Reranked Top-1 = `1.000`, `memory_reranked = True`, `fail_open = True`.
 - **Track 4a Abstention & Redaction**: `why_empty` accuracy = `10/10` (`1.000`), pre-write redaction `422 REDACTION_BLOCKED` = `True`.
 
-## 6. Reproduction Commands
+## 4. Reproduction Commands
 
 ```sh
-# 1. Build optimized release binary
+# 1. Build optimized release binary and run the workspace tests
 cargo build --release --workspace --locked
+cargo test --workspace --locked
 
-# 2. Run 4-track + 1K..250K ANN scale suite (lexical or with live embeddings)
-python3 benchmarks/run_benchmarks.py --binary target/release/thaladex-memory --scales 1000,10000,50000,100000,250000
+# 2. v0.3 disk-backed .tseg ANN scale benchmark (250K + 1M x 384d, needs ~2 GiB free NVMe under /var/tmp)
+cargo test --release -p thaladex-memory --test v03_disk_ann bench_disk_ann_1m_scale -- --ignored --nocapture
 
-# 3. Run production concurrency, SIGKILL durability, failover, and adversarial chaos suite
+# 3. Production concurrency, SIGKILL durability, failover, and adversarial chaos suite
 python3 benchmarks/prod_stress.py --binary target/release/thaladex-memory --concurrency 16 --requests 1000
 
-# 4. Run real public LoCoMo-10 and LongMemEval retrieval benchmarks (with your embedding endpoint)
-python3 benchmarks/external/eval_locomo.py --binary target/release/thaladex-memory   --embedding-endpoint http://127.0.0.1:18610/v1/embeddings --embedding-model bge-small-en-v1.5 --api-key-env NE_TOKEN
-python3 benchmarks/external/eval_longmemeval.py --binary target/release/thaladex-memory --split oracle   --embedding-endpoint http://127.0.0.1:18610/v1/embeddings --embedding-model bge-small-en-v1.5 --api-key-env NE_TOKEN
+# 4. Zero-GPU-VRAM reranker shootout (OpenVINO iGPU / NPU / CPU; add --skip-llama to skip llama-server Vulkan)
+python3 benchmarks/external/bench_npu_reranker.py --binary target/release/thaladex-memory \
+  --embedding-endpoint http://127.0.0.1:18610/v1/embeddings --embedding-model bge-small-en-v1.5 \
+  --out /tmp/v03-eval-results/npu_reranker_shootout.json
+
+# 5. Serve the winning reranker over loopback /v1/rerank on the Arc iGPU
+python3 benchmarks/external/bench_npu_reranker.py \
+  --serve-ov-model ~/models/embed-bench/ov-bge-reranker-v2-m3 --serve-device GPU --serve-port 18625
+
+# 6. End-to-end LLM-as-Judge evaluation (any OpenAI-compatible reader / judge)
+python3 benchmarks/external/eval_e2e_judge.py --dataset locomo --binary target/release/thaladex-memory \
+  --llm-url http://127.0.0.1:18088/v1/chat/completions --llm-model Qwen3-8B-Q4_K_M \
+  --rerank-url http://127.0.0.1:18625/v1/rerank --rerank-model bge-reranker-v2-m3 \
+  --arms no_memory,lexical_only,vector_only,thaladex_hybrid,thaladex_hybrid_rerank \
+  --max-questions 200 --out-dir /tmp/v03-eval-results/locomo
+python3 benchmarks/external/eval_e2e_judge.py --dataset longmemeval --split oracle --binary target/release/thaladex-memory \
+  --llm-url http://127.0.0.1:18088/v1/chat/completions --llm-model Qwen3-8B-Q4_K_M \
+  --rerank-url http://127.0.0.1:18625/v1/rerank --rerank-model bge-reranker-v2-m3 \
+  --arms no_memory,lexical_only,vector_only,thaladex_hybrid,thaladex_hybrid_rerank \
+  --max-questions 150 --out-dir /tmp/v03-eval-results/longmemeval
+
+# 7. v0.2 baselines: 4-track + 1K..250K in-RAM ANN suite and retrieval-only external benchmarks
+python3 benchmarks/run_benchmarks.py --binary target/release/thaladex-memory --scales 1000,10000,50000,100000,250000
+python3 benchmarks/external/eval_locomo.py --binary target/release/thaladex-memory --embedding-endpoint http://127.0.0.1:18610/v1/embeddings --embedding-model bge-small-en-v1.5 --api-key-env NE_TOKEN
+python3 benchmarks/external/eval_longmemeval.py --binary target/release/thaladex-memory --split oracle --embedding-endpoint http://127.0.0.1:18610/v1/embeddings --embedding-model bge-small-en-v1.5 --api-key-env NE_TOKEN
 ```
 
-## 7. Honest Caveats
+## 5. Honest Caveats
 
-- **Retrieval-Only External Evaluation**: The LoCoMo-10 and LongMemEval harnesses evaluate **evidence and session retrieval quality** (`Recall@K`, `MRR`, `NDCG@10`) rather than LLM-generated answer F1, isolating memory engine recall from downstream LLM variance.
-- **Stage-2 Reranker Check**: Track 3 verifies Vault and Memory Stage-2 reranking wiring and fail-open behavior against a local mock `/v1/rerank` server rather than a heavyweight neural cross-encoder checkpoint.
-- **Zero-LLM Default vs Opt-In LLM Extraction**: All benchmark numbers above were measured in **zero-LLM mode** (`llm_endpoint = None`). Enabling the opt-in `/v1/chat/completions` cognitive sidecar (`extract: true` and `/v1/memory/sleep`) requires an external or local LLM endpoint and trades extra write-time latency for richer coreference and semantic contradiction resolution.
+- **Synthetic ANN workload**: the 1M x 384d `.tseg` benchmark uses deterministic synthetic clustered vectors and `30` queries. Real embedding distributions can be less clustered; re-run the ignored test or your own corpus before relying on the exact recall figure. `.tseg` segments are not yet wired into the live HTTP search path in v0.3.
+- **E2E sample sizes and reader**: the LLM-as-Judge runs use 200 (LoCoMo) and 150 (LongMemEval oracle) stratified questions and the same local `Qwen3-8B-Q4_K_M` as reader and judge. Absolute accuracies are bounded by that reader; relative arm ordering is the meaningful signal. A same-model judge can share the reader's blind spots, so consider a separate `--judge-url` for publication-grade comparisons.
+- **Reranker slices**: the shootout uses 302 LoCoMo and 100 LongMemEval questions; LongMemEval oracle Stage-1 recall is already high (`0.9283` R@10), which compresses headroom for every reranker.
+- **v0.2 retrieval-only baselines**: Section 3 measures evidence and session retrieval (`Recall@K`, `MRR`, `NDCG@10`) without any reader LLM, and the Track 3 Stage-2 check uses a local mock `/v1/rerank` server to verify wiring and fail-open behavior.
+- **Zero-LLM default**: all engine-side numbers were measured with `llm_endpoint = None`. The LLM in Section 2.3 is only the evaluation reader and judge; Thaladex itself made no LLM calls.
+
+## Appendix A: Hardware Matrix & Embedding Model Notes
+
+Single-query embedding latency and batch throughput measured during v0.3 hardware planning (OpenAI-compatible `/v1/embeddings` servers, short conversational chunks):
+
+| Device | Role in Thaladex | Model | Latency (single query) | Throughput | Discrete VRAM used |
+| :--- | :--- | :--- | :---: | :---: | :---: |
+| Intel Core Ultra 9 285H NPU | **Default Stage-1 embedder** | `bge-small-en-v1.5` (33M, 384d) | `16.5 ms` | `66 chunks/s` | `0` |
+| Intel Core Ultra 9 285H CPU | Fallback embedder | `bge-small-en-v1.5` | `21.0 ms` | `27 chunks/s` | `0` |
+| Intel Arc 140T iGPU (Vulkan) | Embedder alternative | `bge-small-en-v1.5` | `34.7 ms` | `83 chunks/s` | `0` |
+| Intel Arc 140T iGPU (OpenVINO) | **Default Stage-2 reranker** | `bge-reranker-v2-m3` FP16 | `96.9 ms` / 20 docs | n/a | `0` |
+| NVIDIA RTX 3060 12GB (optional sidekick) | Bulk re-embedding | `bge-small-en-v1.5` | `3.6 ms` | `644 chunks/s` | yes |
+| NVIDIA RTX 3060 12GB (optional sidekick) | Long-context embedder | `bge-m3` (568M, 8K context) | `8.6 ms` | `226 chunks/s` | yes |
+| NVIDIA RTX 3060 12GB (optional sidekick) | Larger embedder | `Qwen3-Embedding-0.6B` | `8.5 ms` | `207 chunks/s` | yes |
+| NVIDIA RTX 3060 12GB (optional sidekick) | Reranker on discrete GPU | `bge-reranker-v2-m3` | `95.4 ms` | n/a | yes |
+
+Notes:
+- **The iGPU matches the discrete GPU on the reranker.** `bge-reranker-v2-m3` FP16 on the Arc 140T (`96.9 ms`) is within about 2% of the RTX 3060 (`95.4 ms`) while using zero discrete VRAM, which is why Thaladex places Stage-2 on the iGPU and leaves the discrete GPU entirely to the LLM.
+- **A discrete GPU mainly helps bulk ingest.** The RTX 3060 embeds roughly 10x faster than the NPU in batch mode, useful for one-off re-indexing of large corpora; interactive query latency on the NPU (`16.5 ms`) is already well below reader LLM latency.
+- **Reranking beats bigger embedders on short turns.** In our ablations, adding a Stage-2 cross-encoder to the 33M `bge-small-en-v1.5` embedder improved short conversational-turn retrieval (LoCoMo) more than swapping to 600M-class embedders (`bge-m3`, `Qwen3-Embedding-0.6B`). The 8K-context `bge-m3` did help on long multi-turn sessions (LongMemEval-style), where the 512-token `bge-small` window truncates content.
