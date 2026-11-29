@@ -15,7 +15,7 @@ This document publishes Thaladex's reproducible retrieval-quality, scale, end-to
   - Stage-2 reranking: OpenVINO `bge-reranker-v2-m3` FP16 on the **Intel Arc 140T iGPU**, served over loopback `POST /v1/rerank` by `benchmarks/external/bench_npu_reranker.py --serve-ov-model`
 - **Optional LLM sidekick (E2E evaluation only)**: discrete NVIDIA RTX 3060 12GB running `Qwen3-8B-Q4_K_M` through an OpenAI-compatible `/v1/chat/completions` server, used strictly as the Answer and Judge LLM
 - **Runners**: Python 3.14 standard library only (`benchmarks/run_benchmarks.py`, `benchmarks/prod_stress.py`, `benchmarks/external/*.py`)
-- **v0.3 Workspace Rust Tests**: **`147 passed, 0 failed, 3 ignored`**, `0` clippy warnings (`-D warnings`), `#![forbid(unsafe_code)]` (the ignored tests are heavy opt-in release stress benchmarks such as the 1M x 384d disk ANN run)
+- **v0.3 Workspace Rust Tests**: **`155 passed, 0 failed, 3 ignored`**, `0` clippy warnings (`-D warnings`), `#![forbid(unsafe_code)]` (the ignored tests are heavy opt-in release stress benchmarks such as the 1M x 384d disk ANN run)
 - **v0.2 baseline**: `124 passed, 0 failed, 2 ignored` (`51` unit + `60` integration + `5` production chaos + `8` feature tests)
 
 ## 2. v0.3 Verified Benchmarks
@@ -141,7 +141,33 @@ All **4/4** live binary production gates passed against the v0.3 release binary 
 | Dual-Backend Failover & Offline Degradation | **PASS** | Mock loopback endpoints: primary hybrid (`4` hits) -> secondary failover hybrid (`3` hits) -> offline `keyword-only` + `why_empty == embedding_backend_offline` |
 | Adversarial HTTP Chaos Sweep | **PASS** | Oversized `>1 MiB` `413` (`3/3`), malformed JSON `400` (`3/3`), secret redaction `422` (`7/7`, canary never echoed, `0` DB leaks), FTS5 bombs `200` (`3/3`), UI CSP/XSS headers on `/`, `/viewer`, `/folio` (`200`) |
 
-Workspace verification for the same release: **`147 passed, 0 failed, 3 ignored`**, `0` clippy warnings with `-D warnings`.
+Workspace verification for the same release: **`155 passed, 0 failed, 3 ignored`**, `0` clippy warnings with `-D warnings`.
+
+
+### 2.4B Apples-to-Apples 30B LLM (`Qwen3-30B-A3B`) & Embedder Shootout (`bge-small` NPU vs `bge-m3` 1024d)
+
+To test both a stronger reader LLM and whether a much heavier 1024d embedding model improves downstream answer accuracy once Stage-2 reranking is enabled, we ran `benchmarks/external/eval_e2e_judge.py` **100% on a single Intel Core Ultra 9 285H NUC (no discrete GPU; CPU package stayed 40 C to 68 C)**:
+- **Reader & Judge LLM**: `Qwen3-30B-A3B-Instruct-2507-Q4_K_M` (30B MoE, 3B active params) on built-in Intel Arc 140T Vulkan (`12.5 tok/s`).
+- **Stage-2 Reranker**: `bge-reranker-v2-m3` FP16 via OpenVINO on Arc 140T (`47 ms` avg / 20 docs).
+- **Embedder A vs B**: 33M `bge-small-en-v1.5` (384d, Intel NPU) vs 606M `bge-m3-Q8_0` (1024d, 8K ctx, Arc 140T).
+
+#### LoCoMo Stratified with `Qwen3-30B-A3B` (100 QA, 20/category x 3 arms)
+
+| Arm | Overall Judge Acc | Single-Hop Acc | Adversarial Acc | Temporal Acc | Retrieval R@10 |
+| :--- | :---: | :---: | :---: | :---: | :---: |
+| `no_memory` | `20.00%` | `0.0%` | `100.0%` | `0.0%` | `0.00%` |
+| `vector_only` (`bge-small`) | `45.00%` | `75.0%` | `80.0%` | `15.0%` | `59.67%` |
+| **`thaladex_hybrid_rerank`** | **`49.00%`** | **`85.0%`** | **`90.0%`** | **`25.0%`** | **`71.58%`** |
+
+#### LongMemEval Stratified with `Qwen3-30B-A3B`: `bge-small` (33M NPU) vs `bge-m3` (606M 1024d, 60 QA, 10/category)
+
+| Arm / Embedder | Overall Judge Acc | Correct | Exact Match | Token F1 | Session R@10 |
+| :--- | :---: | :---: | :---: | :---: | :---: |
+| `no_memory` | `0.00%` | `0/60` | `0.00%` | `0.0107` | `0.00%` |
+| **`thaladex_hybrid_rerank` (`bge-small`, 33M NPU)** | **`41.67%`** | **`25/60`** | **`26.67%`** | **`0.4061`** | `96.53%` |
+| `thaladex_hybrid_rerank` (`bge-m3`, 606M 1024d) | `41.67%` | `25/60` | `26.67%` | `0.3957` | **`98.19%`** |
+
+**Key Empirical Finding**: With Stage-2 cross-encoder reranking active, the tiny 2023 33M `bge-small` running on the Intel NPU matched the 18x larger 1024d `bge-m3` to the exact question (`25/60` vs `25/60`, `26.67%` EM each, and slightly higher Token F1 `0.4061` vs `0.3957`) while leaving discrete GPUs completely free for LLMs.
 
 ## 3. v0.2 Baseline References (Retrieval-Only, Zero-LLM)
 

@@ -60,7 +60,7 @@ All numbers are reproducible with the scripts in [`benchmarks/`](benchmarks/); f
 | Zero-VRAM Stage-2 reranker (Arc 140T iGPU) | `bge-reranker-v2-m3` FP16 `96.9 ms` p50 / 20 docs, LoCoMo R@10 `0.6694` -> `0.7439` |
 | Disk-backed `.tseg` ANN (1M x 384d, NVMe) | `2.34 ms` warm p50, `119.96 MiB` index RAM, `0.9967` Recall@10 |
 | Production chaos (`prod_stress.py`) | 4/4 PASS, `1,702.41 req/s`, `49/49` `SIGKILL` durability, `21.44 MiB` peak RSS |
-| Workspace tests | `147 passed, 0 failed, 3 ignored`, `0` clippy warnings |
+| Workspace tests | `155 passed, 0 failed, 3 ignored`, `0` clippy warnings |
 
 The E2E runs pair the zero-VRAM memory path with a local `Qwen3-8B-Q4_K_M` reader and judge on a discrete RTX 3060 12GB. Retrieval recall reaches `0.96` to `1.00` on several categories where answer accuracy stays low, so the 8B reader, not retrieval, is the main ceiling; rerun with any stronger model via `--llm-url`.
 
@@ -110,6 +110,14 @@ flowchart LR
 ```
 
 See [DESIGN.md](DESIGN.md) for the full schema, retrieval pipeline, v0.3 subsystems, and scaling analysis.
+
+
+### First-Run Onboarding, Lean MCP & Observatory UI
+- **Zero-Config Demo**: Run `thaladex-memory demo` to launch a pre-seeded temporary workspace with linked docs, bi-temporal facts, clustered scenes, foresight reminders, trajectories, and a chained audit ledger at `http://127.0.0.1:15830/viewer` and `/folio`.
+- **Workspace Scaffold**: Run `thaladex-memory init [DIR]` to generate a safe `0600` loopback `config.toml`, `0700` `state/` directory, and starter vault.
+- **Lean MCP Profile**: Set `mcp_profile = "lean"` in `config.toml` to expose the 5 essential everyday tools (`memory_compile_context`, `memory_add_episode`, `memory_foresight`, `memory_trajectories`, `memory_sleep`) for smaller local LLMs (default `"full"` exposes all 18 tools).
+- **Zero-CDN Observatory & Folio UI**: `/viewer` includes an interactive Context Compiler playground (token budget meter + `why_dropped` diagnostics), bi-temporal Hybrid Search, SVG Memory Graph, Scenes, Foresight, and Trajectories; `/folio` displays a live SHA-256 Chain Integrity verification banner.
+- **Live Disk-Backed `.tseg` ANN**: Call `POST /v1/memory/ann/compact` (or let `POST /v1/memory/sleep` auto-compact above 500,000 vectors) to spill vectors into immutable SHA-256 verified `.tseg` segments on NVMe with live delta/tombstone overlays during hybrid search.
 
 ## Quickstart
 

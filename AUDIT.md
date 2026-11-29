@@ -3,17 +3,30 @@
 ## Verdict: CLEAN PASS
 
 - **Audit Framework**: Cloudflare Security Audit Skill (`cloudflare/security-audit-skill`, 6-phase standard profile, vendored Node validators)
-- **Audited Release / Commit**: Thaladex v0.3 (`8de81a1`, covering the full v0.3 delta `1a6000e..8de81a1` and all prior v0.1/v0.2 surfaces)
+- **Audited Release / Commit**: Thaladex v0.3 (`a764b24`, covering both the full v0.3 audit `1a6000e..8de81a1` and the UX + Live Disk ANN delta audit `8de81a1..a764b24`)
 - **Language Safety Guarantee**: Pure Rust (`#![forbid(unsafe_code)]`, zero `unsafe` blocks across the workspace)
-- **Final Counts**: `0` confirmed vulnerabilities, `0` open `needs_validation` leads (`13` candidate leads audited and resolved / verified clean)
+- **Final Counts**: `0` confirmed vulnerabilities, `0` open `needs_validation` leads (`23` total candidate leads audited across v0.3 + delta, all resolved / verified clean)
 - **Validator Receipts**:
-  - `validate-findings.cjs`: exit `0` (`PASS: 13 findings valid`)
-  - `validate-coverage-ledger.cjs`: exit `0` (`PASS: 24 coverage units valid`)
+  - v0.3 Core (`8de81a1`): `validate-findings.cjs` exit `0` (`PASS: 13 findings valid`), `validate-coverage-ledger.cjs` exit `0` (`PASS: 24 coverage units valid`)
+  - v0.3 UX + Live Disk ANN Delta (`a764b24`): `validate-findings.cjs` exit `0` (`PASS: 10 findings valid`), `validate-coverage-ledger.cjs` exit `0` (`PASS: 16 coverage units valid`)
 - **Workspace & Hygiene Verification**:
-  - `cargo test --workspace --locked`: `147 passed, 0 failed, 3 ignored`
+  - `cargo test --workspace --locked`: `155 passed, 0 failed, 3 ignored`
   - `cargo clippy --workspace --all-targets --locked -- -D warnings`: `0` warnings
   - `benchmarks/prod_stress.py` (release binary): `4/4` gates PASS (`52/52` `100.0%` `SIGKILL` crash durability, `PRAGMA integrity_check == ok`)
   - Hygiene scanner (`crew-scan.py` on `git archive HEAD`): `0` raw / `0` unruled / `0` namegrep hits
+
+---
+
+
+## v0.3 UX, CLI & Live Disk ANN Delta Audit (2026-11-29, Commit `a764b24`)
+
+- **Scope**: `crates/thaladex-memory/src/ui.rs`, `src/demo.rs`, `src/main.rs`, `src/config.rs`, `src/mcp.rs`, `src/ann_disk.rs`, `src/memory.rs`, `src/http.rs` (`8de81a1..a764b24`).
+- **Result**: First-pass `CLEAN PASS` (`0` confirmed, `0` open `needs_validation`, `10` verified clean; `validate-findings.cjs` exit `0`, `validate-coverage-ledger.cjs` exit `0`).
+- **Verified Clean Controls**:
+  - **Embedded Observatory & Folio UI (`src/ui.rs`)**: Zero `.innerHTML`, `outerHTML`, `insertAdjacentHTML`, `document.write`, `eval`, or dynamic inline handlers; 100% DOM-builder / `.textContent` + `createElementNS` SVG rendering, zero external CDNs, strict `Content-Type: application/json` on all POSTs, strict CSP / `X-Frame-Options: DENY` / `nosniff`.
+  - **CLI Onboarding (`src/demo.rs`, `src/main.rs`)**: `init` enforces `OFlags::NOFOLLOW | OFlags::CLOEXEC | OFlags::EXCL`, `0600` config, `0700` state dir, refuses overwrite without `--force`; `demo` uses `0700` temp workspace, binds strictly to `127.0.0.1` (`1..=65535`), seeds zero-secret synthetic data.
+  - **Lean MCP Profile (`src/config.rs`, `src/mcp.rs`)**: Typed `McpProfile` enum (`Full` 18 tools vs `Lean` 5 tools) with `deny_unknown_fields`.
+  - **Live-Wired `.tseg` Disk ANN (`src/ann_disk.rs`, `src/memory.rs`, `src/http.rs`)**: Closed `ADISK-02/03/05/06/07` (`top_k`/`rescore_k <= 4096`, `MAX_PARTITIONS <= 2048`, `OFlags::NONBLOCK | OFlags::NOFOLLOW`, tombstone RAM budget cap, 32-bit safe `sha256_prefix`), `0700` `ann_segments/` dir, validated SHA-256 segment filenames, SQLite corpus/layer/`as_of` filtering on disk hits, and chained `folio_audit` `"ann_compact"` logging.
 
 ---
 
