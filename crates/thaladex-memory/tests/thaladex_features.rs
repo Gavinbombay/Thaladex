@@ -1487,3 +1487,183 @@ fn cognitive_llm_extract_sleep_blocks_batch_and_temporal_hints_end_to_end() {
     stop.store(true, Ordering::Relaxed);
     let _ = llm_thread.join();
 }
+
+
+#[test]
+fn v03_ui_observatory_and_folio_security_and_wiring() {
+    let (_dir, base) = spawn_server();
+    let client = reqwest::blocking::Client::builder().no_proxy().build().unwrap();
+
+    // 1. Security headers, zero-CDN, zero em/en dash, and zero unsafe DOM sinks on all UI routes
+    for path in ["/", "/viewer", "/folio"] {
+        let resp = client.get(format!("{base}{path}")).send().unwrap();
+        assert_eq!(resp.status(), reqwest::StatusCode::OK, "path {path}");
+        assert_eq!(
+            resp.headers().get("x-frame-options").unwrap(),
+            "DENY",
+            "x-frame-options on {path}"
+        );
+        assert_eq!(
+            resp.headers().get("x-content-type-options").unwrap(),
+            "nosniff",
+            "x-content-type-options on {path}"
+        );
+        let csp = resp
+            .headers()
+            .get("content-security-policy")
+            .unwrap()
+            .to_str()
+            .unwrap();
+        assert_eq!(
+            csp,
+            "default-src 'self' 'unsafe-inline'; object-src 'none'; base-uri 'none'; frame-ancestors 'none';",
+            "CSP mismatch on {path}"
+        );
+
+        let html = resp.text().unwrap();
+        assert!(html.contains("function esc(s)"), "esc helper missing on {path}");
+        for forbidden_cdn in [
+            "https://cdn.",
+            "unpkg.com",
+            "jsdelivr.net",
+            "cdnjs.cloudflare.com",
+            "fonts.googleapis.com",
+            "<script src=",
+        ] {
+            assert!(
+                !html.contains(forbidden_cdn),
+                "external CDN marker {forbidden_cdn} found on {path}"
+            );
+        }
+        assert!(!html.contains('\u{2014}'), "em dash found on {path}");
+        assert!(!html.contains('\u{2013}'), "en dash found on {path}");
+        for unsafe_sink in [
+            ".innerHTML",
+            ".outerHTML",
+            "insertAdjacentHTML",
+            "document.write(",
+        ] {
+            assert!(
+                !html.contains(unsafe_sink),
+                "unsafe DOM sink {unsafe_sink} found on {path}"
+            );
+        }
+    }
+
+    // 2. /viewer wires all v0.3 Observatory controls, tabs, endpoints, and JSON CSRF header
+    let viewer = client
+        .get(format!("{base}/viewer"))
+        .send()
+        .unwrap()
+        .text()
+        .unwrap();
+    for expected in [
+        "Thaladex Memory Observatory",
+        "/v1/context/compile",
+        "token_budget",
+        "pack_format",
+        "include_core_blocks",
+        "include_foresight",
+        "include_scenes",
+        "include_trajectories",
+        "include_vault",
+        "why_dropped",
+        "compiled_text",
+        "/v1/search",
+        "/v1/memory/episodes",
+        "REDACTION_BLOCKED",
+        "/v1/memory/graph",
+        "/v1/memory/scenes",
+        "/v1/memory/scenes/rebuild",
+        "/v1/memory/foresight",
+        "/v1/memory/foresight/expire",
+        "/resolve",
+        "/v1/memory/trajectories",
+        "/health",
+        "/folio",
+        "application/json",
+    ] {
+        assert!(
+            viewer.contains(expected),
+            "/viewer missing expected v0.3 control/endpoint: {expected}"
+        );
+    }
+    assert!(
+        !viewer.contains("auto_expire"),
+        "/viewer must never send auto_expire on GET /v1/memory/foresight"
+    );
+
+    // 3. /folio wires SHA-256 Chain Integrity Banner and audit table
+    let folio = client
+        .get(format!("{base}/folio"))
+        .send()
+        .unwrap()
+        .text()
+        .unwrap();
+    for expected in [
+        "Folio Audit Ledger",
+        "/v1/ledger/verify",
+        "/v1/folio",
+        "Re-Verify Chain",
+        "CHAIN VERIFIED",
+        "TAMPER DETECTED",
+        "first_broken_seq",
+    ] {
+        assert!(
+            folio.contains(expected),
+            "/folio missing expected ledger control/marker: {expected}"
+        );
+    }
+
+    // 4. Live end-to-end verification of endpoints used by /viewer and /folio
+    let verify: Value = client
+        .get(format!("{base}/v1/ledger/verify"))
+        .send()
+        .unwrap()
+        .json()
+        .unwrap();
+    assert_eq!(verify["ok"], true);
+
+    let ep = client
+        .post(format!("{base}/v1/memory/episodes"))
+        .header("Content-Type", "application/json")
+        .json(&json!({
+            "layer": "agent_memory",
+            "corpus": "ui_test",
+            "title": "XSS check <img src=x onerror=alert(1)>",
+            "content": "Context compiler test payload for Thaladex v0.3 observatory."
+        }))
+        .send()
+        .unwrap();
+    assert_eq!(ep.status(), 201);
+
+    let compiled: Value = client
+        .post(format!("{base}/v1/context/compile"))
+        .header("Content-Type", "application/json")
+        .json(&json!({
+            "query": "Thaladex v0.3 observatory",
+            "token_budget": 1024,
+            "pack_format": "markdown",
+            "corpus": "ui_test",
+            "include_core_blocks": true,
+            "include_foresight": true,
+            "include_scenes": true,
+            "include_trajectories": true,
+            "include_vault": true
+        }))
+        .send()
+        .unwrap()
+        .json()
+        .unwrap();
+    assert!(compiled["tokens_used"].as_u64().unwrap() <= 1024);
+    assert!(compiled["compiled_text"].is_string());
+
+    let verify_after: Value = client
+        .get(format!("{base}/v1/ledger/verify"))
+        .send()
+        .unwrap()
+        .json()
+        .unwrap();
+    assert_eq!(verify_after["ok"], true);
+    assert!(verify_after["chained_entries"].as_u64().unwrap() >= 1);
+}
