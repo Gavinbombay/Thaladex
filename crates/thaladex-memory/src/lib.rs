@@ -1,5 +1,6 @@
 #![forbid(unsafe_code)]
 pub mod ann;
+pub mod ann_disk;
 pub mod chunk;
 pub mod code;
 pub mod cognitive;
