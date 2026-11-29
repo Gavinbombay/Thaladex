@@ -1,0 +1,911 @@
+use crate::{
+    config::Config,
+    embedding::Embedder,
+    index,
+    memory::{self, MemoryStore},
+    redaction, rerank, search,
+};
+use anyhow::Result;
+use serde::{Deserialize, Serialize};
+use serde_json::{Value, json};
+use std::collections::HashSet;
+
+pub const DEFAULT_TOKEN_BUDGET: usize = 2048;
+pub const MIN_TOKEN_BUDGET: usize = 64;
+pub const MAX_TOKEN_BUDGET: usize = 65_536;
+pub const DEFAULT_DIVERSITY_LAMBDA: f64 = 0.72;
+pub const DEFAULT_MAX_CANDIDATES: usize = 60;
+pub const MAX_CANDIDATES_CAP: usize = 200;
+
+/// Token-set Jaccard similarity at or above this threshold classifies a candidate
+/// as a near-duplicate of an already selected item (`why_dropped == "redundant"`).
+pub const REDUNDANCY_JACCARD_THRESHOLD: f64 = 0.80;
+
+fn default_token_budget() -> usize {
+    DEFAULT_TOKEN_BUDGET
+}
+
+fn default_diversity_lambda() -> f64 {
+    DEFAULT_DIVERSITY_LAMBDA
+}
+
+fn default_true() -> bool {
+    true
+}
+
+fn default_max_candidates() -> usize {
+    DEFAULT_MAX_CANDIDATES
+}
+
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum PackFormat {
+    #[default]
+    Markdown,
+    Json,
+    Xml,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CompileRequest {
+    pub query: String,
+    #[serde(default = "default_token_budget")]
+    pub token_budget: usize,
+    #[serde(default = "default_diversity_lambda")]
+    pub diversity_lambda: f64,
+    #[serde(default)]
+    pub as_of: Option<String>,
+    #[serde(default)]
+    pub layer: Option<String>,
+    #[serde(default)]
+    pub corpus: Option<String>,
+    #[serde(default = "default_true")]
+    pub include_core_blocks: bool,
+    #[serde(default = "default_true")]
+    pub include_vault: bool,
+    #[serde(default = "default_max_candidates")]
+    pub max_candidates: usize,
+    #[serde(default)]
+    pub pack_format: PackFormat,
+}
+
+impl Default for CompileRequest {
+    fn default() -> Self {
+        Self {
+            query: String::new(),
+            token_budget: DEFAULT_TOKEN_BUDGET,
+            diversity_lambda: DEFAULT_DIVERSITY_LAMBDA,
+            as_of: None,
+            layer: None,
+            corpus: None,
+            include_core_blocks: true,
+            include_vault: true,
+            max_candidates: DEFAULT_MAX_CANDIDATES,
+            pack_format: PackFormat::Markdown,
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SelectedItem {
+    pub id: String,
+    pub kind: String,
+    pub citation: String,
+    pub score: f64,
+    pub marginal_gain: f64,
+    pub tokens: usize,
+    pub text: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct DroppedItem {
+    pub id: String,
+    pub kind: String,
+    pub citation: String,
+    pub score: f64,
+    pub tokens: usize,
+    pub why_dropped: String,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CompileResponse {
+    pub query: String,
+    pub pack_format: PackFormat,
+    pub compiled_text: String,
+    pub selected: Vec<SelectedItem>,
+    pub dropped: Vec<DroppedItem>,
+    pub tokens_used: usize,
+    pub token_budget: usize,
+    pub budget_utilization: f64,
+    pub diversity_score: f64,
+    pub why_empty: Option<String>,
+}
+
+/// Deterministic, calibrated token estimator for pure-Rust budget enforcement.
+///
+/// Calibration rationale:
+/// - Empty or whitespace-only text returns `0`.
+/// - Word-based estimate counts whitespace-delimited words plus extra subword chunks
+///   for long compound tokens (> 12 chars, +1 unit per 8 extra chars), scaled by 1.3x
+///   (`(word_units * 13 + 5) / 10`), matching English BPE (~1.3 tokens/word).
+/// - Character-based estimate uses `ceil(char_count / 4)`, preventing underestimation
+///   on CJK text, minified JSON, code identifiers, or dense punctuation.
+/// - Returns `max(word_est, char_est, 1)` for non-empty text so token budgets are
+///   conservatively respected across prose and structured payloads.
+pub fn estimate_tokens(text: &str) -> usize {
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return 0;
+    }
+    let char_count = trimmed.chars().count();
+    let char_est = char_count.div_ceil(4);
+
+    let mut word_units = 0usize;
+    for word in trimmed.split_whitespace() {
+        let wlen = word.chars().count();
+        word_units += 1;
+        if wlen > 12 {
+            word_units += (wlen - 12).div_ceil(8);
+        }
+    }
+    let word_est = (word_units.saturating_mul(13) + 5) / 10;
+    word_est.max(char_est).max(1)
+}
+
+/// Tokenizes text into normalized lowercase alphanumeric terms for Jaccard similarity.
+pub fn tokenize_terms(text: &str) -> HashSet<String> {
+    let mut terms = HashSet::new();
+    let mut current = String::new();
+    for ch in text.chars() {
+        if ch.is_alphanumeric() {
+            for low in ch.to_lowercase() {
+                current.push(low);
+            }
+        } else if !current.is_empty() {
+            if current.chars().count() >= 2 {
+                terms.insert(std::mem::take(&mut current));
+            } else {
+                current.clear();
+            }
+        }
+    }
+    if !current.is_empty() && current.chars().count() >= 2 {
+        terms.insert(current);
+    }
+    if terms.is_empty() {
+        // Fallback for very short 1-char tokens so distinct tiny strings remain distinguishable.
+        for word in text.split_whitespace() {
+            let norm: String = word
+                .chars()
+                .filter(|c| c.is_alphanumeric())
+                .flat_map(char::to_lowercase)
+                .collect();
+            if !norm.is_empty() {
+                terms.insert(norm);
+            }
+        }
+    }
+    terms
+}
+
+/// Exact token-set Jaccard similarity in `[0.0, 1.0]`.
+pub fn jaccard_similarity(a: &HashSet<String>, b: &HashSet<String>) -> f64 {
+    if a.is_empty() && b.is_empty() {
+        return 1.0;
+    }
+    if a.is_empty() || b.is_empty() {
+        return 0.0;
+    }
+    let (small, large) = if a.len() <= b.len() { (a, b) } else { (b, a) };
+    let inter = small.iter().filter(|t| large.contains(*t)).count();
+    let union = a.len() + b.len() - inter;
+    if union == 0 {
+        0.0
+    } else {
+        inter as f64 / union as f64
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct CandidateItem {
+    pub id: String,
+    pub kind: String,
+    pub citation: String,
+    pub text: String,
+    pub raw_score: f64,
+    pub source_group: &'static str,
+    pub pinned: bool,
+    pub superseded: bool,
+}
+
+#[derive(Debug, Clone)]
+struct PreparedCandidate {
+    id: String,
+    kind: String,
+    citation: String,
+    text: String,
+    norm_text: String,
+    tokens: usize,
+    terms: HashSet<String>,
+    score: f64,
+    pinned: bool,
+}
+
+fn normalize_for_exact_dedup(text: &str) -> String {
+    text.split_whitespace()
+        .map(str::to_lowercase)
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+fn xml_escape(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    for ch in input.chars() {
+        match ch {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&apos;"),
+            _ => out.push(ch),
+        }
+    }
+    out
+}
+
+fn format_compiled_text(
+    query: &str,
+    pack_format: PackFormat,
+    selected: &[SelectedItem],
+    tokens_used: usize,
+    token_budget: usize,
+) -> String {
+    match pack_format {
+        PackFormat::Markdown => {
+            let mut out = String::new();
+            out.push_str("# Compiled Context\n");
+            out.push_str(&format!(
+                "<!-- query: {} | tokens: {}/{} | items: {} -->\n",
+                query.replace("-->", "-- >").replace('\n', " "),
+                tokens_used,
+                token_budget,
+                selected.len()
+            ));
+            if selected.is_empty() {
+                out.push_str("\n(empty)\n");
+                return out;
+            }
+            for (idx, item) in selected.iter().enumerate() {
+                out.push_str(&format!(
+                    "\n## [{}] {} ({})\n{}\n",
+                    idx + 1,
+                    item.citation,
+                    item.kind,
+                    item.text
+                ));
+            }
+            out
+        }
+        PackFormat::Xml => {
+            let mut out = String::new();
+            out.push_str(&format!(
+                "<compiled_context query=\"{}\" tokens_used=\"{}\" token_budget=\"{}\">\n",
+                xml_escape(query),
+                tokens_used,
+                token_budget
+            ));
+            for item in selected {
+                out.push_str(&format!(
+                    "  <item id=\"{}\" kind=\"{}\" citation=\"{}\" score=\"{:.4}\" marginal_gain=\"{:.4}\" tokens=\"{}\">{}</item>\n",
+                    xml_escape(&item.id),
+                    xml_escape(&item.kind),
+                    xml_escape(&item.citation),
+                    item.score,
+                    item.marginal_gain,
+                    item.tokens,
+                    xml_escape(&item.text)
+                ));
+            }
+            out.push_str("</compiled_context>\n");
+            out
+        }
+        PackFormat::Json => {
+            let payload = json!({
+                "query": query,
+                "tokens_used": tokens_used,
+                "token_budget": token_budget,
+                "items": selected,
+            });
+            serde_json::to_string_pretty(&payload).unwrap_or_else(|_| "{}".to_string())
+        }
+    }
+}
+
+fn compute_diversity_score(selected_terms: &[HashSet<String>]) -> f64 {
+    let n = selected_terms.len();
+    if n == 0 {
+        return 0.0;
+    }
+    if n == 1 {
+        return 1.0;
+    }
+    let mut sum_dissim = 0.0;
+    let mut pairs = 0usize;
+    for i in 0..n {
+        for j in (i + 1)..n {
+            let sim = jaccard_similarity(&selected_terms[i], &selected_terms[j]);
+            sum_dissim += (1.0 - sim).clamp(0.0, 1.0);
+            pairs += 1;
+        }
+    }
+    if pairs == 0 {
+        1.0
+    } else {
+        (sum_dissim / pairs as f64).clamp(0.0, 1.0)
+    }
+}
+
+/// Pure, deterministic Submodular / MMR token-budget selector over harvested candidates.
+pub fn compile_candidates(
+    query: &str,
+    candidates: Vec<CandidateItem>,
+    token_budget: usize,
+    diversity_lambda: f64,
+    pack_format: PackFormat,
+) -> CompileResponse {
+    let budget = token_budget.clamp(MIN_TOKEN_BUDGET, MAX_TOKEN_BUDGET);
+    let lambda = if diversity_lambda.is_finite() {
+        diversity_lambda.clamp(0.0, 1.0)
+    } else {
+        DEFAULT_DIVERSITY_LAMBDA
+    };
+
+    let mut dropped: Vec<DroppedItem> = Vec::new();
+    let mut active: Vec<CandidateItem> = Vec::with_capacity(candidates.len());
+
+    // Stage 1: Partition out empty and superseded items cleanly before scoring.
+    for cand in candidates {
+        let trimmed = cand.text.trim();
+        let tokens = estimate_tokens(trimmed);
+        if cand.superseded {
+            dropped.push(DroppedItem {
+                id: cand.id,
+                kind: cand.kind,
+                citation: cand.citation,
+                score: cand.raw_score.max(0.0),
+                tokens,
+                why_dropped: "superseded".to_string(),
+            });
+            continue;
+        }
+        if trimmed.is_empty() || tokens == 0 {
+            dropped.push(DroppedItem {
+                id: cand.id,
+                kind: cand.kind,
+                citation: cand.citation,
+                score: cand.raw_score.max(0.0),
+                tokens: 0,
+                why_dropped: "empty".to_string(),
+            });
+            continue;
+        }
+        active.push(CandidateItem {
+            text: trimmed.to_string(),
+            ..cand
+        });
+    }
+
+    // Stage 2: Normalize scores per source group into [0.0, 1.0] so heterogeneous sources
+    // (hybrid memory RRF, reranker logits, vault RRF, core blocks) share the same scale
+    // as token Jaccard similarity in MMR.
+    let mut max_memory_raw = 0.0_f64;
+    let mut max_vault_raw = 0.0_f64;
+    for cand in &active {
+        let s = if cand.raw_score.is_finite() && cand.raw_score > 0.0 {
+            cand.raw_score
+        } else {
+            0.0
+        };
+        if !cand.pinned {
+            if cand.source_group == "vault" {
+                max_vault_raw = max_vault_raw.max(s);
+            } else {
+                max_memory_raw = max_memory_raw.max(s);
+            }
+        }
+    }
+
+    let query_terms = tokenize_terms(query);
+    let mut pinned_pool: Vec<PreparedCandidate> = Vec::new();
+    let mut mmr_pool: Vec<PreparedCandidate> = Vec::new();
+
+    for cand in active {
+        let tokens = estimate_tokens(&cand.text);
+        let terms = tokenize_terms(&cand.text);
+        let norm_text = normalize_for_exact_dedup(&cand.text);
+        let score = if cand.pinned {
+            let overlap = jaccard_similarity(&terms, &query_terms);
+            (0.90 + 0.10 * overlap).clamp(0.0, 1.0)
+        } else {
+            let denom = if cand.source_group == "vault" {
+                max_vault_raw
+            } else {
+                max_memory_raw
+            };
+            if denom > 0.0 && cand.raw_score.is_finite() && cand.raw_score > 0.0 {
+                (cand.raw_score / denom).clamp(0.0, 1.0)
+            } else {
+                0.0
+            }
+        };
+        let prep = PreparedCandidate {
+            id: cand.id,
+            kind: cand.kind,
+            citation: cand.citation,
+            text: cand.text,
+            norm_text,
+            tokens,
+            terms,
+            score,
+            pinned: cand.pinned,
+        };
+        if prep.pinned {
+            pinned_pool.push(prep);
+        } else {
+            mmr_pool.push(prep);
+        }
+    }
+
+    // Deterministic ordering for pinned core blocks (highest score then lexicographical id).
+    pinned_pool.sort_by(|a, b| {
+        b.score
+            .total_cmp(&a.score)
+            .then_with(|| a.id.cmp(&b.id))
+            .then_with(|| a.citation.cmp(&b.citation))
+    });
+
+    let mut selected: Vec<SelectedItem> = Vec::new();
+    let mut selected_terms: Vec<HashSet<String>> = Vec::new();
+    let mut selected_ids: HashSet<String> = HashSet::new();
+    let mut selected_citations: HashSet<String> = HashSet::new();
+    let mut selected_norm_texts: HashSet<String> = HashSet::new();
+    let mut tokens_used = 0usize;
+
+    // Stage 3: Pack pinned Core Memory Blocks first under a priority budget cap
+    // (75% of budget when query candidates also exist, 100% if only core blocks exist).
+    let core_budget_cap = if mmr_pool.is_empty() {
+        budget
+    } else {
+        (budget.saturating_mul(3) / 4).max(1)
+    };
+    let mut core_tokens_used = 0usize;
+
+    for blk in pinned_pool {
+        let dup_id = selected_ids.contains(&blk.id)
+            || selected_citations.contains(&blk.citation)
+            || selected_norm_texts.contains(&blk.norm_text);
+        let max_sim = selected_terms
+            .iter()
+            .map(|st| jaccard_similarity(&blk.terms, st))
+            .fold(0.0_f64, f64::max);
+        if dup_id || max_sim >= REDUNDANCY_JACCARD_THRESHOLD {
+            dropped.push(DroppedItem {
+                id: blk.id,
+                kind: blk.kind,
+                citation: blk.citation,
+                score: blk.score,
+                tokens: blk.tokens,
+                why_dropped: "redundant".to_string(),
+            });
+            continue;
+        }
+        let remaining = budget.saturating_sub(tokens_used);
+        let core_remaining = core_budget_cap.saturating_sub(core_tokens_used);
+        if blk.tokens > remaining || blk.tokens > core_remaining {
+            dropped.push(DroppedItem {
+                id: blk.id,
+                kind: blk.kind,
+                citation: blk.citation,
+                score: blk.score,
+                tokens: blk.tokens,
+                why_dropped: "budget_exceeded".to_string(),
+            });
+            continue;
+        }
+        let length_penalty = (1.0 + (blk.tokens as f64) / 64.0).sqrt();
+        let marginal_gain = (lambda * blk.score - (1.0 - lambda) * max_sim) / length_penalty;
+        tokens_used += blk.tokens;
+        core_tokens_used += blk.tokens;
+        selected_ids.insert(blk.id.clone());
+        selected_citations.insert(blk.citation.clone());
+        selected_norm_texts.insert(blk.norm_text);
+        selected_terms.push(blk.terms);
+        selected.push(SelectedItem {
+            id: blk.id,
+            kind: blk.kind,
+            citation: blk.citation,
+            score: blk.score,
+            marginal_gain,
+            tokens: blk.tokens,
+            text: blk.text,
+        });
+    }
+
+    // Stage 4: Greedy Submodular MMR selection over remaining candidates.
+    let mut remaining_pool = mmr_pool;
+    while !remaining_pool.is_empty() {
+        let remaining_budget = budget.saturating_sub(tokens_used);
+
+        // First prune duplicates / near-duplicates relative to the currently selected set.
+        let mut next_pool = Vec::with_capacity(remaining_pool.len());
+        for cand in remaining_pool {
+            let dup_exact = selected_ids.contains(&cand.id)
+                || selected_citations.contains(&cand.citation)
+                || selected_norm_texts.contains(&cand.norm_text);
+            let max_sim = selected_terms
+                .iter()
+                .map(|st| jaccard_similarity(&cand.terms, st))
+                .fold(0.0_f64, f64::max);
+            let mmr_raw = lambda * cand.score - (1.0 - lambda) * max_sim;
+            let mmr_redundant = lambda < 1.0 && max_sim >= 0.55 && mmr_raw <= 0.0;
+
+            if dup_exact || max_sim >= REDUNDANCY_JACCARD_THRESHOLD || mmr_redundant {
+                dropped.push(DroppedItem {
+                    id: cand.id,
+                    kind: cand.kind,
+                    citation: cand.citation,
+                    score: cand.score,
+                    tokens: cand.tokens,
+                    why_dropped: "redundant".to_string(),
+                });
+            } else {
+                next_pool.push((cand, max_sim, mmr_raw));
+            }
+        }
+
+        if next_pool.is_empty() {
+            break;
+        }
+
+        // Find the candidate fitting in `remaining_budget` that maximizes MMR marginal utility
+        // divided by a mild length penalty.
+        let mut best_idx: Option<usize> = None;
+        let mut best_gain = f64::NEG_INFINITY;
+
+        for (idx, (cand, _max_sim, mmr_raw)) in next_pool.iter().enumerate() {
+            if cand.tokens > remaining_budget {
+                continue;
+            }
+            let length_penalty = (1.0 + (cand.tokens as f64) / 64.0).sqrt();
+            let gain = mmr_raw / length_penalty;
+            let is_better = match best_idx {
+                None => true,
+                Some(cur) => {
+                    let cur_cand = &next_pool[cur].0;
+                    match gain.total_cmp(&best_gain) {
+                        std::cmp::Ordering::Greater => true,
+                        std::cmp::Ordering::Less => false,
+                        std::cmp::Ordering::Equal => cand
+                            .score
+                            .total_cmp(&cur_cand.score)
+                            .then_with(|| cur_cand.tokens.cmp(&cand.tokens))
+                            .then_with(|| cur_cand.id.cmp(&cand.id))
+                            .is_gt(),
+                    }
+                }
+            };
+            if is_better {
+                best_idx = Some(idx);
+                best_gain = gain;
+            }
+        }
+
+        let Some(chosen_idx) = best_idx else {
+            // No remaining non-redundant item fits inside the remaining token budget.
+            for (cand, _, _) in next_pool {
+                dropped.push(DroppedItem {
+                    id: cand.id,
+                    kind: cand.kind,
+                    citation: cand.citation,
+                    score: cand.score,
+                    tokens: cand.tokens,
+                    why_dropped: "budget_exceeded".to_string(),
+                });
+            }
+            break;
+        };
+
+        let (chosen, _, _) = next_pool.swap_remove(chosen_idx);
+        tokens_used += chosen.tokens;
+        selected_ids.insert(chosen.id.clone());
+        selected_citations.insert(chosen.citation.clone());
+        selected_norm_texts.insert(chosen.norm_text);
+        selected_terms.push(chosen.terms);
+        selected.push(SelectedItem {
+            id: chosen.id,
+            kind: chosen.kind,
+            citation: chosen.citation,
+            score: chosen.score,
+            marginal_gain: best_gain,
+            tokens: chosen.tokens,
+            text: chosen.text,
+        });
+
+        remaining_pool = next_pool.into_iter().map(|(c, _, _)| c).collect();
+    }
+
+    let why_empty = if !selected.is_empty() {
+        None
+    } else if dropped.is_empty() {
+        Some("no_candidates".to_string())
+    } else if dropped.iter().all(|d| d.why_dropped == "superseded") {
+        Some("all_superseded".to_string())
+    } else if dropped.iter().all(|d| d.why_dropped == "budget_exceeded") {
+        Some("budget_too_small".to_string())
+    } else if dropped.iter().all(|d| d.why_dropped == "empty") {
+        Some("all_empty".to_string())
+    } else {
+        Some("no_matching_context".to_string())
+    };
+
+    let budget_utilization = (tokens_used as f64 / budget as f64).clamp(0.0, 1.0);
+    let diversity_score = compute_diversity_score(&selected_terms);
+    let compiled_text =
+        format_compiled_text(query, pack_format, &selected, tokens_used, budget);
+
+    CompileResponse {
+        query: query.to_string(),
+        pack_format,
+        compiled_text,
+        selected,
+        dropped,
+        tokens_used,
+        token_budget: budget,
+        budget_utilization,
+        diversity_score,
+        why_empty,
+    }
+}
+
+pub fn compile_context(config: &Config, req: &CompileRequest) -> Result<CompileResponse> {
+    compile_context_with_build(config, req, index::build)
+}
+
+pub(crate) fn compile_context_with_build(
+    config: &Config,
+    req: &CompileRequest,
+    build: fn(&Config) -> Result<index::Index>,
+) -> Result<CompileResponse> {
+    config.validate()?;
+    search::validate_query(&req.query)?;
+
+    let layer = req.layer.as_deref().filter(|s| !s.is_empty());
+    let corpus = req.corpus.as_deref().filter(|s| !s.is_empty());
+    if let Some(l) = layer {
+        memory::validate_label(l, "layer")?;
+    }
+    if let Some(c) = corpus {
+        memory::validate_label(c, "corpus")?;
+    }
+    let as_of_canon = match req.as_of.as_deref().filter(|s| !s.is_empty()) {
+        Some(ts) => Some(memory::validate_timestamp(ts, "as_of")?),
+        None => None,
+    };
+    let as_of = as_of_canon.as_deref();
+
+    let max_candidates = req.max_candidates.clamp(1, MAX_CANDIDATES_CAP);
+    let store = MemoryStore::open(&config.state_root)?;
+    let embedder = Embedder::new(config)?;
+    let mut candidates: Vec<CandidateItem> = Vec::new();
+
+    // 1. Harvest pinned Core Memory Blocks.
+    if req.include_core_blocks {
+        let blocks = store.list_memory_blocks(corpus, None)?;
+        for blk in blocks {
+            candidates.push(CandidateItem {
+                id: format!("block:{}:{}", blk.namespace, blk.block_key),
+                kind: "core_block".to_string(),
+                citation: format!("block:{}:{}@v{}", blk.namespace, blk.block_key, blk.version),
+                text: blk.content,
+                raw_score: 1.0,
+                source_group: "core_block",
+                pinned: true,
+                superseded: false,
+            });
+        }
+    }
+
+    // 2. Harvest hybrid cognitive memory candidates (facts & episodes) + optional Stage-2 rerank.
+    let query_vector = if store.has_vectors()? {
+        if let Some(cached) = embedder.cached_query_vector(&req.query) {
+            Some(cached)
+        } else if embedder.has_endpoints() {
+            embedder.embed_query(&req.query, None).ok().flatten()
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+
+    let mut mem_hits = store.search_records_hybrid(
+        &req.query,
+        query_vector.as_deref(),
+        layer,
+        corpus,
+        as_of,
+        max_candidates,
+    )?;
+
+    let rerank_enabled = config
+        .rerank_endpoint
+        .as_deref()
+        .is_some_and(|ep| !ep.trim().is_empty());
+    if rerank_enabled && mem_hits.len() > 1 {
+        let docs: Vec<String> = mem_hits
+            .iter()
+            .map(|h| {
+                let excerpt = h.get("excerpt").and_then(Value::as_str).unwrap_or("");
+                if let Some(title) = h
+                    .get("title")
+                    .and_then(Value::as_str)
+                    .filter(|t| !t.trim().is_empty())
+                {
+                    format!("{title}: {excerpt}")
+                } else {
+                    excerpt.to_string()
+                }
+            })
+            .collect();
+        let model = config
+            .rerank_model
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .unwrap_or("bge-reranker");
+        if let Some(ranked) = rerank::rerank_documents(
+            config,
+            config.rerank_endpoint.as_deref(),
+            model,
+            &req.query,
+            &docs,
+            max_candidates,
+        ) {
+            let mut reordered = Vec::with_capacity(mem_hits.len());
+            let mut used = HashSet::with_capacity(ranked.len());
+            for cand in ranked {
+                if used.insert(cand.index) {
+                    let mut item = mem_hits[cand.index].clone();
+                    if let Some(map) = item.as_object_mut() {
+                        map.insert("rerank_score".to_string(), json!(cand.score));
+                    }
+                    reordered.push(item);
+                }
+            }
+            for (idx, item) in mem_hits.iter().enumerate() {
+                if used.insert(idx) {
+                    reordered.push(item.clone());
+                }
+            }
+            mem_hits = reordered;
+        }
+    }
+
+    for h in mem_hits {
+        let rtype = h
+            .get("record_type")
+            .and_then(Value::as_str)
+            .unwrap_or("fact");
+        let rec_id = h.get("id").and_then(Value::as_i64).unwrap_or(0);
+        let citation = h
+            .get("citation")
+            .and_then(Value::as_str)
+            .map(ToString::to_string)
+            .unwrap_or_else(|| format!("{rtype}:{rec_id}"));
+        let excerpt = h.get("excerpt").and_then(Value::as_str).unwrap_or("");
+        let text = if rtype == "episode" {
+            match h
+                .get("title")
+                .and_then(Value::as_str)
+                .filter(|t| !t.trim().is_empty())
+            {
+                Some(title) if !excerpt.starts_with(title) => format!("{title}: {excerpt}"),
+                _ => excerpt.to_string(),
+            }
+        } else {
+            excerpt.to_string()
+        };
+        let raw_score = h
+            .get("rerank_score")
+            .and_then(Value::as_f64)
+            .or_else(|| h.get("score").and_then(Value::as_f64))
+            .unwrap_or(0.0);
+        let status = h.get("status").and_then(Value::as_str).unwrap_or("active");
+        let superseded = rtype == "fact" && status == "superseded" && as_of.is_none();
+
+        candidates.push(CandidateItem {
+            id: format!("{rtype}:{rec_id}"),
+            kind: rtype.to_string(),
+            citation,
+            text,
+            raw_score,
+            source_group: "memory",
+            pinned: false,
+            superseded,
+        });
+    }
+
+    // 3. Harvest optional Vault & Code chunks via existing search engine.
+    if req.include_vault {
+        let idx = index::load(config).or_else(|_| build(config))?;
+        let opts = search::SearchOptions {
+            kind: search::KindFilter::All,
+            layer: layer.map(ToString::to_string),
+            corpus: corpus.map(ToString::to_string),
+        };
+        let vault_resp =
+            search::search_with_config(&idx, config, &embedder, &req.query, max_candidates, &opts)?;
+        if let Some(results) = vault_resp.get("results").and_then(Value::as_array) {
+            for r in results {
+                let kind = r.get("kind").and_then(Value::as_str).unwrap_or("vault");
+                let citation = r
+                    .get("citation")
+                    .and_then(Value::as_str)
+                    .unwrap_or("")
+                    .to_string();
+                let excerpt = r.get("excerpt").and_then(Value::as_str).unwrap_or("");
+                let raw_score = r
+                    .get("rerank_score")
+                    .and_then(Value::as_f64)
+                    .or_else(|| r.get("score").and_then(Value::as_f64))
+                    .unwrap_or(0.0);
+                let meta_status = r
+                    .get("metadata")
+                    .and_then(|m| m.get("status"))
+                    .and_then(Value::as_str)
+                    .unwrap_or("");
+                let superseded =
+                    matches!(meta_status, "superseded" | "retired") && as_of.is_none();
+
+                candidates.push(CandidateItem {
+                    id: format!("{kind}:{citation}"),
+                    kind: kind.to_string(),
+                    citation,
+                    text: excerpt.to_string(),
+                    raw_score,
+                    source_group: "vault",
+                    pinned: false,
+                    superseded,
+                });
+            }
+        }
+    }
+
+    let response = compile_candidates(
+        &req.query,
+        candidates,
+        req.token_budget,
+        req.diversity_lambda,
+        req.pack_format,
+    );
+
+    let audit_query = if redaction::check_secrets(&req.query).is_err() {
+        "[REDACTED QUERY]"
+    } else {
+        req.query.as_str()
+    };
+    let _ = store.record_audit(
+        "context_compile",
+        layer.unwrap_or("all"),
+        corpus.unwrap_or("all"),
+        "compile",
+        &format!(
+            "Compile '{}' ({} selected, {}/{} tokens)",
+            audit_query,
+            response.selected.len(),
+            response.tokens_used,
+            response.token_budget
+        ),
+    );
+
+    Ok(response)
+}

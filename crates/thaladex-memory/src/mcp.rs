@@ -1,5 +1,6 @@
 use crate::{
     cognitive,
+    compiler,
     config::Config,
     embedding::Embedder,
     index,
@@ -145,6 +146,36 @@ pub fn tools() -> Value {
         {
             "name": "memory_layers",
             "description": "List cognitive memory layers with episode and fact counts",
+            "inputSchema": {
+                "type": "object",
+                "properties": {},
+                "additionalProperties": false
+            }
+        },
+        {
+            "name": "memory_compile_context",
+            "description": "Compile a token-budgeted, MMR-diversified context pack from pinned Core Memory Blocks, hybrid cognitive memory, and optional vault chunks with full drop explanations",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "query": {"type": "string", "maxLength": search::MAX_QUERY_CHARS},
+                    "token_budget": {"type": "integer", "minimum": compiler::MIN_TOKEN_BUDGET, "maximum": compiler::MAX_TOKEN_BUDGET, "default": compiler::DEFAULT_TOKEN_BUDGET},
+                    "diversity_lambda": {"type": "number", "minimum": 0.0, "maximum": 1.0, "default": compiler::DEFAULT_DIVERSITY_LAMBDA},
+                    "as_of": {"type": "string", "maxLength": 64},
+                    "layer": {"type": "string", "maxLength": memory::MAX_LABEL_CHARS},
+                    "corpus": {"type": "string", "maxLength": memory::MAX_LABEL_CHARS},
+                    "include_core_blocks": {"type": "boolean", "default": true},
+                    "include_vault": {"type": "boolean", "default": true},
+                    "max_candidates": {"type": "integer", "minimum": 1, "maximum": compiler::MAX_CANDIDATES_CAP, "default": compiler::DEFAULT_MAX_CANDIDATES},
+                    "pack_format": {"type": "string", "enum": ["json", "markdown", "xml"], "default": "markdown"}
+                },
+                "required": ["query"],
+                "additionalProperties": false
+            }
+        },
+        {
+            "name": "memory_verify_ledger",
+            "description": "Verify the tamper-evident SHA-256 hash chain over folio_audit entries",
             "inputSchema": {
                 "type": "object",
                 "properties": {},
@@ -541,6 +572,17 @@ pub(crate) fn call_with_build(
             let store = MemoryStore::open(&config.state_root)?;
             let embedder = Embedder::new(config).ok();
             store.ingest_batch(&req, embedder.as_ref(), &config.model)
+        }
+        "memory_compile_context" => {
+            let req: compiler::CompileRequest = serde_json::from_value(args.clone())
+                .context("invalid context compile arguments")?;
+            let resp = compiler::compile_context_with_build(config, &req, build)?;
+            Ok(serde_json::to_value(resp)?)
+        }
+        "memory_verify_ledger" => {
+            let store = MemoryStore::open(&config.state_root)?;
+            let report = store.verify_ledger()?;
+            Ok(serde_json::to_value(report)?)
         }
         "backlinks" | "recent_changes" => {
             let index = index::load(config).or_else(|_| build(config))?;

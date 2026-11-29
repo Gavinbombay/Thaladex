@@ -1,4 +1,5 @@
 use crate::{
+    compiler,
     config::Config,
     embedding::{Embedder, QueryBusy},
     index, mcp,
@@ -476,6 +477,52 @@ async fn folio_api(
         _ => error(StatusCode::INTERNAL_SERVER_ERROR),
     }
 }
+
+async fn context_compile(
+    State(config): State<Shared>,
+    Extension(permit): Extension<WorkPermit>,
+    request: Request,
+) -> Response {
+    let bytes = match to_bytes(request.into_body(), BODY_LIMIT).await {
+        Ok(b) => b,
+        Err(_) => return error(StatusCode::PAYLOAD_TOO_LARGE),
+    };
+    let req: compiler::CompileRequest = match serde_json::from_slice(&bytes) {
+        Ok(v) => v,
+        Err(_) => return error(StatusCode::BAD_REQUEST),
+    };
+    match tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        compiler::compile_context_with_build(&config, &req, index::try_build)
+    })
+    .await
+    {
+        Ok(Ok(resp)) => Json(resp).into_response(),
+        Ok(Err(err)) if err.is::<index::BuildBusy>() || err.is::<QueryBusy>() => {
+            error(StatusCode::SERVICE_UNAVAILABLE)
+        }
+        Ok(Err(err)) => {
+            eprintln!("HTTP context compile failed: {err:#}");
+            error(StatusCode::BAD_REQUEST)
+        }
+        Err(_) => error(StatusCode::INTERNAL_SERVER_ERROR),
+    }
+}
+
+async fn ledger_verify(
+    State(config): State<Shared>,
+    Extension(permit): Extension<WorkPermit>,
+) -> Response {
+    match tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        MemoryStore::open(&config.state_root)?.verify_ledger()
+    })
+    .await
+    {
+        Ok(Ok(report)) => Json(report).into_response(),
+        _ => error(StatusCode::INTERNAL_SERVER_ERROR),
+    }
+}
 async fn page(
     State(config): State<Shared>,
     Extension(permit): Extension<WorkPermit>,
@@ -567,6 +614,8 @@ pub fn router(config: Config) -> anyhow::Result<Router> {
         .route("/v1/memory/ingest/batch", post(memory_ingest_batch))
         .route("/v1/memory/graph", get(memory_graph))
         .route("/v1/folio", get(folio_api))
+        .route("/v1/context/compile", post(context_compile))
+        .route("/v1/ledger/verify", get(ledger_verify))
         .fallback(|| async { error(StatusCode::NOT_FOUND) })
         .method_not_allowed_fallback(|| async { error(StatusCode::METHOD_NOT_ALLOWED) })
         .layer(axum::middleware::from_fn_with_state(limits, limited))

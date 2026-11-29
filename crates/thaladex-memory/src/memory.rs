@@ -28,7 +28,7 @@ pub const MAX_CONTENT_CHARS: usize = 32_768;
 pub const MAX_LABEL_CHARS: usize = 128;
 pub const MAX_TIMESTAMP_CHARS: usize = 64;
 const MAX_FTS_TERM_CHARS: usize = 128;
-const MEMORY_SCHEMA_VERSION: i64 = 5;
+const MEMORY_SCHEMA_VERSION: i64 = 6;
 const EMBED_BATCH_LIMIT: i64 = 500;
 const CONSOLIDATE_ROW_LIMIT: i64 = 5_000;
 const RRF_K: f64 = 60.0;
@@ -139,6 +139,10 @@ pub struct FolioEntry {
     pub corpus: String,
     pub entity_id: String,
     pub summary: String,
+    #[serde(default)]
+    pub prev_hash: String,
+    #[serde(default)]
+    pub entry_hash: String,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -962,7 +966,9 @@ impl MemoryStore {
                          layer TEXT NOT NULL,
                          corpus TEXT NOT NULL,
                          entity_id TEXT NOT NULL,
-                         summary TEXT NOT NULL
+                         summary TEXT NOT NULL,
+                         prev_hash TEXT NOT NULL DEFAULT '',
+                         entry_hash TEXT NOT NULL DEFAULT ''
                      );
                      CREATE VIRTUAL TABLE IF NOT EXISTS episodes_fts USING fts5(title, content);
                      CREATE VIRTUAL TABLE IF NOT EXISTS facts_fts USING fts5(statement);
@@ -1127,6 +1133,7 @@ impl MemoryStore {
                     }
                 }
 
+                    crate::ledger::ensure_ledger_columns(&tx)?;
                     tx.pragma_update(None, "user_version", MEMORY_SCHEMA_VERSION)?;
                 }
                 tx.commit()?;
@@ -1134,6 +1141,11 @@ impl MemoryStore {
         }
 
         Ok(Self { conn, db_path })
+    }
+
+    fn begin_immediate_tx(&self) -> Result<rusqlite::Transaction<'_>> {
+        rusqlite::Transaction::new_unchecked(&self.conn, TransactionBehavior::Immediate)
+            .map_err(Into::into)
     }
 
     fn record_audit_on(
@@ -1150,9 +1162,14 @@ impl MemoryStore {
         let safe_corpus: String = corpus.chars().take(MAX_LABEL_CHARS).collect();
         let safe_entity_id: String = entity_id.chars().take(MAX_LABEL_CHARS).collect();
         let safe_summary: String = summary.chars().take(240).collect();
-        conn.execute(
-            "INSERT INTO folio_audit(ts, action, layer, corpus, entity_id, summary) VALUES (?1, ?2, ?3, ?4, ?5, ?6)",
-            params![now, safe_action, safe_layer, safe_corpus, safe_entity_id, safe_summary],
+        let _ = crate::ledger::append_audit_entry(
+            conn,
+            &now,
+            &safe_action,
+            &safe_layer,
+            &safe_corpus,
+            &safe_entity_id,
+            &safe_summary,
         )?;
         Ok(())
     }
@@ -1166,6 +1183,10 @@ impl MemoryStore {
         summary: &str,
     ) -> Result<()> {
         Self::record_audit_on(&self.conn, action, layer, corpus, entity_id, summary)
+    }
+
+    pub fn verify_ledger(&self) -> Result<crate::ledger::LedgerVerification> {
+        crate::ledger::verify_ledger(&self.conn)
     }
 
     pub fn list_layers(&self) -> Result<Vec<LayerSummary>> {
@@ -1581,7 +1602,7 @@ impl MemoryStore {
             return Ok(0);
         }
 
-        let tx = self.conn.unchecked_transaction()?;
+        let tx = self.begin_immediate_tx()?;
         for &((a, b), sim, src) in &ranked {
             tx.execute(
                 "INSERT INTO entity_synonym_edges(entity_a, entity_b, similarity, source)
@@ -1658,7 +1679,7 @@ impl MemoryStore {
         } else {
             req.source.trim()
         };
-        let tx = self.conn.unchecked_transaction()?;
+        let tx = self.begin_immediate_tx()?;
         tx.execute(
             "INSERT OR IGNORE INTO layers(name, created_at) VALUES (?1, ?2)",
             params![req.layer, now],
@@ -2054,7 +2075,7 @@ impl MemoryStore {
         };
         let statement = req.statement.trim();
 
-        let tx = self.conn.unchecked_transaction()?;
+        let tx = self.begin_immediate_tx()?;
 
         // Explicit bi-temporal supersession scoped strictly to the same (layer, corpus).
         if let Some(old_id) = req.supersedes_fact_id {
@@ -2293,7 +2314,7 @@ impl MemoryStore {
         // Collect chronological pairwise transitions so 3+ horizon chains (T1 -> T2 -> T3)
         // close each older fact at the next conflicting fact's valid_from.
         let tx = if apply {
-            Some(self.conn.unchecked_transaction()?)
+            Some(self.begin_immediate_tx()?)
         } else {
             None
         };
@@ -2524,7 +2545,7 @@ impl MemoryStore {
 
     pub fn folio_entries(&self, limit: usize) -> Result<Vec<FolioEntry>> {
         let mut stmt = self.conn.prepare(
-            "SELECT id, ts, action, layer, corpus, entity_id, summary
+            "SELECT id, ts, action, layer, corpus, entity_id, summary, prev_hash, entry_hash
              FROM folio_audit
              ORDER BY id DESC
              LIMIT ?1",
@@ -2539,6 +2560,8 @@ impl MemoryStore {
                     corpus: r.get(4)?,
                     entity_id: r.get(5)?,
                     summary: r.get(6)?,
+                    prev_hash: r.get(7)?,
+                    entry_hash: r.get(8)?,
                 })
             })?
             .collect::<std::result::Result<Vec<_>, _>>()?;
@@ -3560,7 +3583,7 @@ impl MemoryStore {
 
         {
             let tx = if apply {
-                Some(self.conn.unchecked_transaction()?)
+                Some(self.begin_immediate_tx()?)
             } else {
                 None
             };
@@ -3691,7 +3714,7 @@ impl MemoryStore {
 
                     // Apply/report paraphrased contradictions strictly within same (layer, corpus).
                     let tx = if apply {
-                        Some(self.conn.unchecked_transaction()?)
+                        Some(self.begin_immediate_tx()?)
                     } else {
                         None
                     };
@@ -3998,7 +4021,7 @@ impl MemoryStore {
             "block content exceeds max_chars ({max_chars})"
         );
 
-        let tx = self.conn.unchecked_transaction()?;
+        let tx = self.begin_immediate_tx()?;
         let existing_version: Option<i64> = tx
             .query_row(
                 "SELECT version FROM memory_blocks WHERE namespace = ?1 AND block_key = ?2",
@@ -4413,7 +4436,7 @@ impl MemoryStore {
         }
 
         // Single atomic SQLite transaction for all episodes and facts.
-        let tx = self.conn.unchecked_transaction()?;
+        let tx = self.begin_immediate_tx()?;
         let mut created_episodes = Vec::with_capacity(req.episodes.len());
         let mut created_facts = Vec::with_capacity(nested_facts + req.facts.len());
 

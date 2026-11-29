@@ -11,7 +11,7 @@ fn main() -> Result<()> {
     let mut args = std::env::args().skip(1);
     let config_path = PathBuf::from(
         args.next()
-            .context("usage: crew-vault-mcp CONFIG [index|serve|serve-http]")?,
+            .context("usage: thaladex-memory CONFIG [index|serve|serve-http|verify-ledger]")?,
     );
     let mode = args.next().unwrap_or_else(|| "serve".into());
     let config = Config::load(&config_path)?;
@@ -23,12 +23,21 @@ fn main() -> Result<()> {
         );
         return Ok(());
     }
+    if mode == "verify-ledger" {
+        let store = thaladex_memory::memory::MemoryStore::open(&config.state_root)?;
+        let report = store.verify_ledger()?;
+        println!("{}", serde_json::to_string_pretty(&report)?);
+        if !report.ok {
+            std::process::exit(1);
+        }
+        return Ok(());
+    }
     if mode == "serve-http" {
         index::build(&config)?;
         return thaladex_memory::http::serve(config);
     }
     if mode != "serve" {
-        bail!("expected index, serve or serve-http");
+        bail!("expected index, serve, serve-http or verify-ledger");
     }
     // SSH stdio transport creates no network listener. Config still rejects nonloopback binds.
     index::build(&config)?;
