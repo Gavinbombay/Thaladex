@@ -1,18 +1,34 @@
 #![forbid(unsafe_code)]
 use anyhow::{Context, Result, bail};
-use thaladex_memory::{config::Config, index, mcp};
 use std::{
     io::{self, BufRead, Read, Write},
     path::PathBuf,
     time::Duration,
 };
+use thaladex_memory::{config::Config, demo, index, mcp};
+
+const USAGE: &str = "usage: thaladex-memory <init [DIR] [--force] | demo [--port PORT] [--seed-only] | CONFIG [index|serve|serve-http|verify-ledger]>";
 
 fn main() -> Result<()> {
     let mut args = std::env::args().skip(1);
-    let config_path = PathBuf::from(
-        args.next()
-            .context("usage: thaladex-memory CONFIG [index|serve|serve-http|verify-ledger]")?,
-    );
+    let first = args.next().context(USAGE)?;
+
+    if first == "init" {
+        let opts = demo::parse_init_args(args)?;
+        let summary = demo::run_init(&opts)?;
+        println!("{}", serde_json::to_string_pretty(&summary)?);
+        return Ok(());
+    }
+    if first == "demo" {
+        let opts = demo::parse_demo_args(args)?;
+        return demo::run_demo(&opts);
+    }
+    if first == "-h" || first == "--help" {
+        println!("{USAGE}");
+        return Ok(());
+    }
+
+    let config_path = PathBuf::from(first);
     let mode = args.next().unwrap_or_else(|| "serve".into());
     let config = Config::load(&config_path)?;
     if mode == "index" {

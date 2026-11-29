@@ -5,6 +5,14 @@ use std::{
     path::{Path, PathBuf},
 };
 
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum McpProfile {
+    #[default]
+    Full,
+    Lean,
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Config {
@@ -50,6 +58,8 @@ pub struct Config {
     pub llm_model: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub llm_api_key_env: Option<String>,
+    #[serde(default)]
+    pub mcp_profile: McpProfile,
 }
 
 impl Default for Config {
@@ -82,6 +92,7 @@ impl Default for Config {
             llm_endpoint: None,
             llm_model: None,
             llm_api_key_env: None,
+            mcp_profile: McpProfile::Full,
         }
     }
 }
@@ -383,5 +394,35 @@ mod tests {
 
         cfg.llm_endpoint = Some("http://127.0.0.1:5820/v1/chat/completions".into());
         assert!(cfg.validate().is_ok());
+    }
+
+    #[test]
+    fn mcp_profile_defaults_to_full_and_parses_lean() {
+        let cfg = Config::default();
+        assert_eq!(cfg.mcp_profile, McpProfile::Full);
+
+        let base = r#"
+vault_root = "./vault"
+state_root = "./state"
+model = "bge-small-en-v1.5"
+endpoints = []
+timeout_ms = 2000
+hourly_seconds = 3600
+bind = "127.0.0.1:5890"
+"#;
+        let parsed_default: Config = toml::from_str(base).expect("parse default profile");
+        assert_eq!(parsed_default.mcp_profile, McpProfile::Full);
+
+        let lean_src = format!("{base}\nmcp_profile = \"lean\"\n");
+        let parsed_lean: Config = toml::from_str(&lean_src).expect("parse lean");
+        assert_eq!(parsed_lean.mcp_profile, McpProfile::Lean);
+
+        let full_src = format!("{base}\nmcp_profile = \"full\"\n");
+        let parsed_full: Config = toml::from_str(&full_src).expect("parse full");
+        assert_eq!(parsed_full.mcp_profile, McpProfile::Full);
+
+        let bad_src = format!("{base}\nmcp_profile = \"minimal\"\n");
+        let bad = toml::from_str::<Config>(&bad_src);
+        assert!(bad.is_err());
     }
 }
