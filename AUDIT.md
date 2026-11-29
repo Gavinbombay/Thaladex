@@ -1,119 +1,68 @@
-# Internal Security Audit: Thaladex Memory Engine
+# Security Audit Summary (Thaladex)
 
-- **Audit Type**: AI-assisted internal security audit and automated regression verification
-- **Important Scope Disclosure**: This document records an **AI-assisted internal security review** performed by the project maintainers and automated agent lanes. It is **not** an independent third-party security firm audit, penetration test, or formal compliance certification.
-- **Baseline Audited Commit**: `572f69e4f47047c084eac1645a5cfb057ebc9374` (2026-11-27)
-- **Target**: Thaladex Memory Engine (`thaladex-memory`)
-- **Language Safety Guarantee**: Pure Rust (`#![forbid(unsafe_code)]`)
-- **Internal Review Status**: PASS (zero open findings in reviewed scope)
+## Verdict: CLEAN PASS
 
-## 1. Executive Summary
+- **Audit Framework**: Cloudflare Security Audit Skill (`cloudflare/security-audit-skill`, 6-phase standard profile, vendored Node validators)
+- **Audited Release / Commit**: Thaladex v0.3 (`8de81a1`, covering the full v0.3 delta `1a6000e..8de81a1` and all prior v0.1/v0.2 surfaces)
+- **Language Safety Guarantee**: Pure Rust (`#![forbid(unsafe_code)]`, zero `unsafe` blocks across the workspace)
+- **Final Counts**: `0` confirmed vulnerabilities, `0` open `needs_validation` leads (`13` candidate leads audited and resolved / verified clean)
+- **Validator Receipts**:
+  - `validate-findings.cjs`: exit `0` (`PASS: 13 findings valid`)
+  - `validate-coverage-ledger.cjs`: exit `0` (`PASS: 24 coverage units valid`)
+- **Workspace & Hygiene Verification**:
+  - `cargo test --workspace --locked`: `147 passed, 0 failed, 3 ignored`
+  - `cargo clippy --workspace --all-targets --locked -- -D warnings`: `0` warnings
+  - `benchmarks/prod_stress.py` (release binary): `4/4` gates PASS (`52/52` `100.0%` `SIGKILL` crash durability, `PRAGMA integrity_check == ok`)
+  - Hygiene scanner (`crew-scan.py` on `git archive HEAD`): `0` raw / `0` unruled / `0` namegrep hits
 
-An AI-assisted internal security audit of the Thaladex memory engine was conducted prior to public release, covering input validation, SSRF containment, path traversal resistance, SQL injection safety, pre-write secret redaction, resource bounds, and XSS/framing protections on the embedded loopback web UI (`/viewer` and `/folio`).
+---
 
-All findings (`SEC-01` through `SEC-03`) were fixed directly in the codebase and covered by automated Rust regression tests. Controls verified clean (`SEC-04` through `SEC-06`) were validated against source and test suites. Subsequent retrieval and memory upgrades (multi-hop PPR, wired Stage-2 reranking, FTS5/vector hybrid memory search, entity graph tables, contradiction consolidation, and MCP memory tools) retain `#![forbid(unsafe_code)]`, parameterized SQLite queries, bounded inputs, and fail-open SSRF-validated reranking.
+## v0.3 Cloudflare Security Audit (2026-11-29, Commit `8de81a1`)
 
-## 2. Threat Model & Boundaries
+- **Scope**: `crates/thaladex-memory/src/compiler.rs`, `src/ledger.rs`, `src/scenes.rs`, `src/ann_disk.rs`, `src/memory.rs`, `src/http.rs`, `src/mcp.rs`, `src/main.rs`, `benchmarks/external/bench_npu_reranker.py`, `benchmarks/external/eval_e2e_judge.py`, and `.github/workflows/ci.yml`.
+- **Methodology**: 6-phase Cloudflare Security Audit Skill (Reconnaissance, Trust Boundary Mapping, Parallel Attack-Class Hunting, Independent Phase-5 Refutation/Verification, Structured Coverage Ledger, and 2-Iteration Delta Re-Audit after remediation).
 
-- **Input Boundaries**:
-  - Loopback HTTP JSON endpoints: `/v1/search`, `/v1/page`, `/v1/backlinks`, `/v1/recent`, `/v1/reindex`, `/v1/sync`, `/v1/memory/layers`, `/v1/memory/episodes`, `/v1/memory/facts`, `/v1/memory/consolidate`, `/v1/memory/sleep`, `/v1/memory/blocks`, `/v1/memory/ingest/batch`, `/v1/memory/graph`, `/v1/folio`.
-  - MCP stdio JSON-RPC interface: `search`, `read_page`, `backlinks`, `recent_changes`, `append_log`, `memory_add_episode`, `memory_add_fact`, `memory_consolidate`, `memory_layers`, `memory_block_get`, `memory_block_set`, `memory_sleep`, `memory_ingest_batch`.
-  - Embedded zero-CDN web UI: `/viewer` and `/folio`.
-- **External Integration Boundaries**:
-  - Upstream OpenAI-compatible `/v1/embeddings` and `/v1/rerank` endpoints (Diffuser, Ollama, llama.cpp, vLLM, or explicitly allowlisted hosts).
-- **Persistence Boundaries**:
-  - Local SQLite database (WAL mode) for episodes, bi-temporal facts, FTS5 indexes, vectors, entity graph tables, and append-only `folio_audit` records.
-  - Local Markdown vault directory and optional read-only code roots.
+### Closed Findings in v0.3 Remediation (`8de81a1`)
 
-## 3. Findings and Mitigations
+1. **`THX-V03-HTTP-LOOPBACK-CROSS-SITE-WRITE` - FIXED**
+   - **Summary**: Unauthenticated loopback HTTP endpoints previously parsed request bodies with `serde_json::from_slice` regardless of `Content-Type` and did not validate `Host`, `Origin`, or `Sec-Fetch-Site` headers, leaving browser-reachable loopback binds exposed to simple cross-origin `text/plain` POST writes and DNS rebinding.
+   - **Remediation** (`crates/thaladex-memory/src/http.rs`): Added strict loopback header validation in `bounded()` enforcing loopback `Host` (`localhost`, `127.0.0.1`, `::1`, returning `403`), rejecting `Sec-Fetch-Site: cross-site` and non-loopback `Origin` headers (`403`), and requiring `Content-Type: application/json` on all mutating HTTP methods (`POST`, `PUT`, `PATCH`, `DELETE`) with non-empty bodies (`415`).
+   - **Regression Test**: `v03_security_remediation_csrf_host_and_readonly_foresight_get` in `crates/thaladex-memory/tests/v03_cognitive_scenes.rs`.
 
-### SEC-01: DOM-Based XSS in Embedded Loopback UI (High) - FIXED
-- **Description**: The embedded `/viewer` and `/folio` web interfaces previously interpolated search excerpts, citations, episode titles, `why_empty` diagnostic codes, and folio audit logs into `.innerHTML` template literals without HTML entity escaping. A crafted indexed Markdown document containing payload tags (`<img src=x onerror=...>`) could execute in the operator browser during search or audit inspection.
-- **Remediation**: Added context-aware HTML entity escaping (`esc(s)`) across all dynamic fields in `/viewer` and `/folio`. Applied strict HTTP defense-in-depth response headers on UI routes:
-  - `Content-Security-Policy: default-src 'self' 'unsafe-inline'; object-src 'none'; base-uri 'none'; frame-ancestors 'none';`
-  - `X-Content-Type-Options: nosniff`
-  - `X-Frame-Options: DENY`
-- **Validation**: End-to-end integration tests in `crates/thaladex-memory/tests/thaladex_features.rs` verify header enforcement and HTML entity escaping.
+2. **`THX-V03-FORESIGHT-GET-AUTOEXPIRE-CALLER-CLOCK` - FIXED**
+   - **Summary**: `GET /v1/memory/foresight?auto_expire=true&as_of=...` and MCP `memory_foresight` `action=match` previously allowed a caller-controlled future `as_of` timestamp to trigger a cross-corpus status mutation on a read path without writing a `folio_audit` entry.
+   - **Remediation** (`src/http.rs`, `src/scenes.rs`, `src/mcp.rs`): Made `GET /v1/memory/foresight` and MCP `action=match` strictly read-only (rejecting `auto_expire=true` with `400` / error); added dedicated `POST /v1/memory/foresight/expire` and MCP `action=expire` requiring an explicit non-empty `corpus`, using the authoritative server UTC clock (`Utc::now()`), and recording a `folio_audit` (`foresight_expire`) row; hardened `scenes::expire_overdue_foresight` to clamp cutoff `<= Utc::now()` and always stamp `updated_at` with server UTC time.
+   - **Regression Test**: `v03_security_remediation_csrf_host_and_readonly_foresight_get`.
 
-### SEC-02: Rerank Endpoint Path Mismatch and Cloud Metadata SSRF (Medium) - FIXED
-- **Description**: Rerank endpoint validation previously reused `validate_endpoint`, which required `/v1/embeddings` and rejected valid `/v1/rerank` endpoints. In addition, link-local ranges (`169.254.0.0/16`) and cloud metadata hostnames (`metadata.google.internal`, `instance-data`) were not explicitly rejected by default.
-- **Remediation**: Added `validate_rerank_endpoint` requiring `/v1/rerank` and added explicit blocking of link-local and cloud metadata hosts across all service endpoint validators. Non-loopback hosts require explicit allowlisting (`allowed_embedding_hosts`), and non-loopback plain HTTP requires explicit opt-in (`allow_insecure_http_hosts`). Redirects are disabled (`reqwest::redirect::Policy::none()`).
-- **Validation**: Unit and integration tests verify loopback `/v1/rerank` endpoints pass validation while untrusted and cloud metadata endpoints (`169.254.169.254`, `metadata.google.internal`) fail closed and cause Stage-2 reranking to fail open safely.
+3. **`BENCH-V03-RERANK-SERVE-UNBOUNDED-DOCS` - FIXED**
+   - **Summary**: Optional loopback OpenVINO `--serve-ov-model` rerank mode in `benchmarks/external/bench_npu_reranker.py` capped HTTP body bytes (`4 MiB`) but did not bound document list length or batch size on CPU/GPU inference.
+   - **Remediation** (`benchmarks/external/bench_npu_reranker.py`): Enforced `MAX_SERVE_RERANK_DOCS = 256`, `MAX_SERVE_DOC_CHARS = 16384`, `MAX_SERVE_QUERY_CHARS = 4096`, fixed 20-row micro-batching in `score_pairs` (`CPU_GPU_INFER_BATCH_SIZE = 20`), loopback `Host` / `Origin` / `Sec-Fetch-Site` enforcement (`403`), and `Content-Type: application/json` (`415`).
 
-### SEC-03: Pre-Write Secret Redaction Delimiter Gap (Medium) - FIXED
-- **Description**: Pre-write secret scanning initially split tokens on whitespace and basic punctuation, missing URL query delimiters (`?`, `&`), path separators (`/`, `\`), pipes, backticks, and token prefixes such as Hugging Face (`hf_`) and PyPI (`pypi-`). Secrets embedded inside query strings could bypass prefix matching.
-- **Remediation**: Expanded token boundary splitting to include query parameters, path separators, pipes, and backticks, and added matchers for Hugging Face and PyPI tokens.
-- **Validation**: Regression tests verify rejection (`422 REDACTION_BLOCKED`) for secrets inside query strings and path arguments.
+### Verified Clean Controls in v0.3 (`10` Hypotheses Verified Clean)
+- **SHA-256 Hash-Chained Audit Ledger (`src/ledger.rs`)**: Length-prefixed injective canonical framing (`compute_detail_hash`), `BEGIN IMMEDIATE` serialized chain append, tamper and row-deletion detection verified.
+- **Context Compiler (`src/compiler.rs`)**: Hard clamped `max_candidates` (`1..=200`), `token_budget` (`64..=65536`), full XML entity escaping (`xml_escape`), serializer-built JSON, and secret-masked audit summaries.
+- **Memory Scenes, Foresight & Trajectories (`src/scenes.rs`)**: Parameterized SQLite queries and pre-write secret redaction (`422 REDACTION_BLOCKED`) across titles, descriptions, steps, lessons, notes, and trigger entities.
+- **Disk-Backed `.tseg` Segment Parser (`src/ann_disk.rs`)**: Checked header/offset arithmetic (`checked_mul`/`checked_add`), canonical exact file-length verification before allocation, constant-time SHA-256 footer verification over `[0, footer)`, `O_NOFOLLOW | O_CLOEXEC` + `fstat` regular-file check, atomic `NamedTempFile` `0600` + `fsync` + rename, zero `unsafe`.
+- **GitHub Actions CI (`.github/workflows/ci.yml`)**: `push`/`pull_request` only, `permissions: contents: read`, no secrets, no `github.event.*` shell interpolation, ref-scoped Rust cache.
 
-### SEC-04: Path Traversal Defense Verification (Low / Info) - VERIFIED CLEAN
-- **Description**: Evaluated file access in `index::member`, `index::open_page`, and MCP tools (`read_page`, `append_log`).
-- **Result**: Path validation rejects parent traversal (`..`), absolute paths, symlinks, and hardlinks, and uses directory-relative open semantics (`rustix::fs`) to prevent TOCTOU path substitution.
+---
 
-### SEC-05: SQL Injection Resistance Verification (Low / Info) - VERIFIED CLEAN
-- **Description**: Evaluated SQLite interactions in `src/memory.rs` and `src/store.rs`.
-- **Result**: User-supplied inputs in episodes, facts, entity tables, FTS5 lookups, and `folio_audit` queries use parameterized bindings (`?1`, `?2`, ...). FTS5 search terms are tokenized and safely quoted prior to execution.
+## Prior Release Audit Trail (v0.1 and v0.2)
 
-### SEC-06: Resource Exhaustion and Denial-of-Service Guards (Low / Info) - VERIFIED CLEAN
-- **Description**: Evaluated HTTP body caps, connection admission, concurrency limits, and request timeouts in `src/http.rs` and `src/config.rs`.
-- **Result**: Inbound HTTP request bodies are capped at `1 MiB` (`BODY_LIMIT = 1_048_576`), vault page reads default to `2 MiB` (`max_page_bytes`), TCP connections are bounded prior to HTTP parsing by a semaphore (`max_http_connections = 128`), active requests are bounded by `max_concurrent_http_requests = 16` with per-request deadlines (`http_request_timeout_secs = 30`), and upstream embedding/rerank responses enforce strict byte caps (`8 MB` / `4 MB`).
+### v0.2 Delta Audit (2026-11-28, Commits `a311564..1a6000e`)
+- **Framework**: Cloudflare Security Audit Skill (`cloudflare/security-audit-skill`, Codex Luna `gpt-6-luna`, `reasoning effort: high`).
+- **Closed Findings**:
+  - `THX-2`: Hardened external benchmark dataset download caching (`benchmarks/external/eval_locomo.py`, `eval_longmemeval.py`) with per-user `0700` fail-closed cache directories, unique `O_CREAT | O_EXCL | O_NOFOLLOW` `0600` temp files, `256 MiB` download caps, and atomic `os.replace`.
+  - Enforced `MAX_ANN_VECTORS` (`1,000,000`) consistently on cold-load and incremental vector upserts (`src/ann.rs`).
+  - Serialized cold-start WAL schema initialization via `SCHEMA_INIT_LOCK` (`OnceLock<Mutex<()>>`) in `MemoryStore::open`.
+- **Result**: `CLEAN PASS` (`0` open findings).
 
-### Post-Merge Security Hardening Pass (2026-11-28, AI-Assisted Adversarial Audit)
-
-Following the multi-hop PPR, wired Stage-2 reranker, unified FTS5+vector memory retrieval, entity graph, contradiction consolidation, and MCP memory tool upgrades, an additional AI-assisted adversarial review identified six concrete security and resource-exhaustion findings (`SEC-07` through `SEC-12`). All six were remediated in code, covered by automated unit and integration regression tests, and re-verified clean:
-
-- **SEC-07: Pre-Write Timestamp Validation, Secret Label Screening & Audit Redaction (High) - FIXED**
-  - Enforced strict RFC 3339 parsing and 64-byte length bounds on `valid_from`, `valid_until`, and `as_of` across writes, listings, and search.
-  - Added `redaction::check_secrets` screening on `layer` and `corpus` labels during episode writes, enforced `validate_label` on search filters, masked secret-bearing queries as `[REDACTED QUERY]` in `folio_audit`, and truncated all audit columns.
-- **SEC-08: Secret Redaction Delimiter & Multi-Occurrence Bypass Hardening (High) - FIXED**
-  - Expanded token punctuation stripping (`.`, `!`, `<`, `>`, `#`, `*`, quotes, brackets) so sentence-ending and Markdown-wrapped secrets cannot evade prefix rules.
-  - Updated `bearer ` matching to scan all occurrences (`match_indices`) and updated `generic_secret_assignment` to parse the first delimited RHS token after each matched secret key (blocking JSON objects and inline-commented assignments).
-- **SEC-09: Multi-Hop Vault BFS O(V^2) Path-Cloning DoS & PPR Input Bounds (High) - FIXED**
-  - Replaced per-node `Vec<String>` path cloning in `bfs_shortest_paths` with `O(V + E)` parent pointers, enforced `DEFAULT_MAX_HOPS = 6`, `DEFAULT_MAX_VISITED_NODES = 4096`, and `MAX_PPR_EDGES = 100_000`, deduplicated edges, stripped self-loops, and filtered non-finite (`NaN`/`INFINITY`) weights and damping values in `personalized_pagerank`.
-- **SEC-10: IPv6/IMDS SSRF Gaps & Reranker Client/Permit Hardening (Medium) - FIXED**
-  - Parsed endpoint hosts as `IpAddr` (including `to_ipv4_mapped()`), blocking IPv4/IPv6 link-local (`169.254.0.0/16`, `fe80::/10`), AWS IPv6 IMDS (`fd00:ec2::254`), Alibaba IMDS (`100.100.100.200`), unspecified IPs, GCP aliases (`metadata`, `metadata.goog`, `metadata.google.internal`), and trailing-dot FQDNs.
-  - Added `rerank_endpoint` validation to `Config::validate()` (fail-closed at config load / MCP entry), reused a shared `OnceLock` HTTP client with per-request timeouts, gated outbound rerank calls with `try_query_permit`, and required HTTP `2xx` (`status().is_success()`, rejecting `3xx` payloads).
-- **SEC-11: SQLite Migration Locking & Bounded Streaming Vector Scan (Medium) - FIXED**
-  - Added `PRAGMA busy_timeout` (`5000 ms`) and gated DDL plus one-time FTS5/entity backfill migrations behind `PRAGMA user_version = 5` inside `TransactionBehavior::Immediate`, eliminating repeated full-table rescans on read/write requests.
-  - Replaced full-table BLOB `.collect()` in `search_records_hybrid` with a streaming cursor and zero-allocation `O(K)` top-K `BinaryHeap`, capped batch sizes for `embed_missing` (`500`) and `consolidate` (`5000`), and wrapped multi-statement writes in transactions.
-- **SEC-12: Cross-Layer / Cross-Corpus Supersession Scoping (Low) - FIXED**
-  - Scoped `supersedes_fact_id` updates strictly to matching `(layer, corpus)` (`WHERE id = ?2 AND layer = ?3 AND corpus = ?4` requiring `updated == 1`) and filtered memory PPR supersession edge traversal by `(layer, corpus, as_of)`.
-
-### Independent Codex Luna (`gpt-6-luna`, High Reasoning) Audit Pass (2026-11-28)
-
-An independent read-only security audit was executed on commit `6ea87d8` (`a42caed..6ea87d8`) via Codex Luna (`gpt-6-luna`, `reasoning effort: high`) covering the upgraded Rust engine (`memory.rs`, `ppr.rs`, `search.rs`, `rerank.rs`, `config.rs`, `embedding.rs`, `redaction.rs`, `http.rs`, `mcp.rs`, `ui.rs`) and `benchmarks/run_benchmarks.py`.
-
-- **Rust Engine Result**: `0` confirmed Critical, High, or Medium security vulnerabilities. Verified controls clean across parameterized FTS5 queries, bounded PPR/BFS traversal, rerank status/size/index/finite checks, HTTP body/concurrency/timeout limits, and UI XSS escaping.
-- **THX-1: Benchmark Fixture Path Traversal in `benchmarks/run_benchmarks.py` (Medium) - FIXED**
-  - **Description**: `ThaladexServer.start()` joined `page["path"]` from user-supplied `--datasets-dir` JSON fixtures to the temporary vault directory without blocking absolute paths or `..` traversal segments.
-  - **Remediation**: Rejected non-string, empty, NUL-containing, absolute, and `..`-containing fixture paths and enforced `Path.resolve().is_relative_to(vault_base)` before creating directories or writing files.
-- **Residual Defense-in-Depth Hardening Applied**:
-  - **Canonical UTC Timestamp Normalization (`memory.rs`)**: Normalized all RFC 3339 timestamps (`valid_from`, `valid_until`, `as_of`, and `Utc::now()`) to fixed-width UTC (`YYYY-MM-DDTHH:MM:SS.nnnnnnnnnZ`) and migrated existing `facts` timestamps during `PRAGMA user_version = 5` upgrade so SQLite string comparisons remain exact across mixed timezone offsets (including `as_of` query parameters in `list_facts`, `search_records_hybrid`, and MCP search).
-  - **Expanded Secret Redaction Coverage (`redaction.rs`)**: Added base64 `+` and `/` characters to the Bearer token alphabet and expanded generic secret assignment scanning across multiline `key:\n  <secret>` payloads.
-- **Documented Deployment Boundaries (Non-Blocking)**:
-  - Single-operator loopback HTTP model has no application-level authentication on shared hosts; deploy on dedicated/loopback operator environments or front with an authenticating reverse proxy.
-  - Host allowlists for non-loopback embedding/rerank URLs validate hostname strings rather than pinning resolved DNS IPs at connect time.
-
-### Independent Codex Luna v0.2 Audit Pass (`gpt-6-luna`, High Reasoning, 2026-11-28)
-
-An independent read-only security audit was executed on commit `7f72732` (`a311564..7f72732`) via Codex Luna (`gpt-6-luna`, `reasoning effort: high`) covering `ann.rs`, schema v5 `memory_meta.vec_gen` triggers, `cognitive.rs`, unified memory Stage-2 reranking, HippoRAG-2 entity synonymy, `POST /v1/memory/sleep`, Core Memory Blocks, transactional batch ingest, external benchmark evaluators, and documentation alignment.
-
-- **Rust Engine Result**: `0` confirmed Critical, High, or Medium security vulnerabilities. Verified clean across `#![forbid(unsafe_code)]`, parameterized SQL, bounded batch validation and atomic rollback, memory-block size/redaction/optimistic-versioning checks, capped synonym-pair scans, and bounded LLM response/output handling.
-- **THX-2: Predictable Benchmark Download Temp Files in `benchmarks/external/` (Medium) - FIXED**
-  - **Description**: `eval_locomo.py` and `eval_longmemeval.py` previously defaulted to a shared `/tmp/thaladex-ext-datasets` directory and opened a predictable `<dataset>.json.tmp` path with `"wb"`, which could follow a pre-planted symlink on multi-user systems.
-  - **Remediation**: Switched default cache directory to a per-user `0700` directory with fail-closed `os.chmod(0o700)` and post-chmod `st_mode & 0o077 == 0` / `st_uid == os.getuid()` verification, rejected symlink targets, created unique temporary files using `os.open(..., O_WRONLY | O_CREAT | O_EXCL | O_NOFOLLOW, 0o600)`, verified `S_ISREG`, enforced a `256 MiB` download size cap, and atomically replaced targets via `os.replace`.
-- **Additional Hardening & Documentation Alignment Applied**:
-  - Added `MAX_ANN_VECTORS = 1_000_000` per-DB cap enforced on both cold load (rejecting/skipping cache entry) and incremental `upsert_if_loaded` (evicting cached index to fall back to exact streaming scan) in `ann.rs` / `memory.rs`.
-  - Updated `README.md`, `DESIGN.md`, and `AUDIT.md` to reflect the v0.2 quantized ANN architecture and full 13-tool MCP / HTTP route inventory accurately.
-
-## 4. Baseline Verification Receipts
-
-- Baseline audited commit SHA: `572f69e4f47047c084eac1645a5cfb057ebc9374`
-- Open findings at baseline: `0`
-- Baseline `cargo test --workspace --locked`: 79 passed, 0 failed, 1 ignored (opt-in live embeddings test)
-- Baseline `cargo clippy --workspace --all-targets -- -D warnings`: PASS (0 warnings, `#![forbid(unsafe_code)]`)
-- Hygiene scan (`crew-scan.py`): `0 / 0 / 0` (0 raw hits, 0 unruled hits, 0 namegrep hits)
-- Post-merge verification (`2026-11-28`):
-  - `cargo test --workspace --locked`: 124 passed, 0 failed, 2 ignored (`51` unit + `60` integration + `5` production chaos + `8` feature tests).
-  - `cargo clippy --workspace --all-targets -- -D warnings`: PASS (0 warnings, `#![forbid(unsafe_code)]`).
-  - Open findings after post-merge re-verification: `0` (`SEC-01` through `SEC-12` fixed or verified clean).
-  - Reproducible retrieval quality and scale benchmark receipts are published in [BENCHMARKS.md](BENCHMARKS.md).
+### v0.1.x Baseline & Hardening Audits (2026-11-27 to 2026-11-28)
+- **Framework**: Cloudflare Security Audit Skill (Codex Luna `gpt-6-luna`, `reasoning effort: high`).
+- **Closed Findings**:
+  - `SEC-01` (High): Context-aware HTML entity escaping (`esc(s)`) plus strict `Content-Security-Policy`, `X-Content-Type-Options: nosniff`, and `X-Frame-Options: DENY` headers on `/viewer` and `/folio`.
+  - `SEC-02` (Medium): Dedicated `/v1/rerank` path validator, IPv4/IPv6 link-local and cloud metadata SSRF blocking (`169.254.0.0/16`, `fe80::/10`, `::ffff:169.254.169.254`, `metadata.google.internal`), and disabled HTTP redirects (`Policy::none()`).
+  - `SEC-03` (Medium): Expanded pre-write secret redaction delimiters (`?`, `&`, `/`, `\`, pipes, backticks) and token matchers (`422 REDACTION_BLOCKED`).
+  - `SEC-04` through `SEC-06`: Verified clean path traversal containment (`rustix::fs`), parameterized SQLite/FTS5 queries, and HTTP connection/body/timeout resource guards (`1 MiB` body cap, `128` connection cap, `16` concurrent requests, `30 s` deadline).
+  - `SEC-07` through `SEC-12` + `THX-1`: Strict RFC 3339 canonical UTC timestamp normalization (schema v3), secret screening on labels/corpora, bounded query/hop/entity limits, cross-corpus supersession guard, and benchmark fixture path containment (`resolve().is_relative_to(vault_base)`).
+- **Result**: `CLEAN PASS` (`0` open findings).

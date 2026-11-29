@@ -60,7 +60,7 @@ All numbers are reproducible with the scripts in [`benchmarks/`](benchmarks/); f
 | Zero-VRAM Stage-2 reranker (Arc 140T iGPU) | `bge-reranker-v2-m3` FP16 `96.9 ms` p50 / 20 docs, LoCoMo R@10 `0.6694` -> `0.7439` |
 | Disk-backed `.tseg` ANN (1M x 384d, NVMe) | `2.34 ms` warm p50, `119.96 MiB` index RAM, `0.9967` Recall@10 |
 | Production chaos (`prod_stress.py`) | 4/4 PASS, `1,702.41 req/s`, `49/49` `SIGKILL` durability, `21.44 MiB` peak RSS |
-| Workspace tests | `146 passed, 0 failed, 3 ignored`, `0` clippy warnings |
+| Workspace tests | `147 passed, 0 failed, 3 ignored`, `0` clippy warnings |
 
 The E2E runs pair the zero-VRAM memory path with a local `Qwen3-8B-Q4_K_M` reader and judge on a discrete RTX 3060 12GB. Retrieval recall reaches `0.96` to `1.00` on several categories where answer accuracy stays low, so the 8B reader, not retrieval, is the main ceiling; rerun with any stronger model via `--llm-url`.
 

@@ -15,7 +15,7 @@ This document publishes Thaladex's reproducible retrieval-quality, scale, end-to
   - Stage-2 reranking: OpenVINO `bge-reranker-v2-m3` FP16 on the **Intel Arc 140T iGPU**, served over loopback `POST /v1/rerank` by `benchmarks/external/bench_npu_reranker.py --serve-ov-model`
 - **Optional LLM sidekick (E2E evaluation only)**: discrete NVIDIA RTX 3060 12GB running `Qwen3-8B-Q4_K_M` through an OpenAI-compatible `/v1/chat/completions` server, used strictly as the Answer and Judge LLM
 - **Runners**: Python 3.14 standard library only (`benchmarks/run_benchmarks.py`, `benchmarks/prod_stress.py`, `benchmarks/external/*.py`)
-- **v0.3 Workspace Rust Tests**: **`146 passed, 0 failed, 3 ignored`**, `0` clippy warnings (`-D warnings`), `#![forbid(unsafe_code)]` (the ignored tests are heavy opt-in release stress benchmarks such as the 1M x 384d disk ANN run)
+- **v0.3 Workspace Rust Tests**: **`147 passed, 0 failed, 3 ignored`**, `0` clippy warnings (`-D warnings`), `#![forbid(unsafe_code)]` (the ignored tests are heavy opt-in release stress benchmarks such as the 1M x 384d disk ANN run)
 - **v0.2 baseline**: `124 passed, 0 failed, 2 ignored` (`51` unit + `60` integration + `5` production chaos + `8` feature tests)
 
 ## 2. v0.3 Verified Benchmarks
@@ -141,7 +141,7 @@ All **4/4** live binary production gates passed against the v0.3 release binary 
 | Dual-Backend Failover & Offline Degradation | **PASS** | Mock loopback endpoints: primary hybrid (`4` hits) -> secondary failover hybrid (`3` hits) -> offline `keyword-only` + `why_empty == embedding_backend_offline` |
 | Adversarial HTTP Chaos Sweep | **PASS** | Oversized `>1 MiB` `413` (`3/3`), malformed JSON `400` (`3/3`), secret redaction `422` (`7/7`, canary never echoed, `0` DB leaks), FTS5 bombs `200` (`3/3`), UI CSP/XSS headers on `/`, `/viewer`, `/folio` (`200`) |
 
-Workspace verification for the same release: **`146 passed, 0 failed, 3 ignored`**, `0` clippy warnings with `-D warnings`.
+Workspace verification for the same release: **`147 passed, 0 failed, 3 ignored`**, `0` clippy warnings with `-D warnings`.
 
 ## 3. v0.2 Baseline References (Retrieval-Only, Zero-LLM)
 
