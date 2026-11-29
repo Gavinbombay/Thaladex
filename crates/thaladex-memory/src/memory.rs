@@ -1140,12 +1140,28 @@ impl MemoryStore {
             }
         }
 
+        crate::scenes::ensure_scenes_schema(&conn)?;
+
         Ok(Self { conn, db_path })
     }
 
     fn begin_immediate_tx(&self) -> Result<rusqlite::Transaction<'_>> {
         rusqlite::Transaction::new_unchecked(&self.conn, TransactionBehavior::Immediate)
             .map_err(Into::into)
+    }
+
+    pub fn connection(&self) -> &Connection {
+        &self.conn
+    }
+
+    pub fn proactive_context_signals(
+        &self,
+        query: &str,
+        corpus: Option<&str>,
+        as_of: Option<&str>,
+        limit: usize,
+    ) -> Result<crate::scenes::ProactiveContextSignals> {
+        crate::scenes::proactive_context_signals(&self.conn, query, corpus, as_of, limit)
     }
 
     fn record_audit_on(
@@ -3886,13 +3902,25 @@ impl MemoryStore {
             }
         }
 
+        let (scenes_rebuilt, expired_foresight_count) = if apply {
+            let report = crate::scenes::rebuild_scenes(
+                &self.conn,
+                corpus,
+                crate::scenes::DEFAULT_TEMPORAL_WINDOW_SECS,
+            )?;
+            let expired = crate::scenes::expire_overdue_foresight(&self.conn, None, corpus)?;
+            (report.scenes_rebuilt, expired)
+        } else {
+            (0, 0)
+        };
+
         let _ = self.record_audit(
             "sleep_consolidate",
             layer.unwrap_or("all"),
             corpus.unwrap_or("all"),
             "sleep",
             &format!(
-                "Sleep consolidation (apply={apply}): vectors={vectors_embedded}, synonyms={synonym_edges_linked}, near_dups={}",
+                "Sleep consolidation (apply={apply}): vectors={vectors_embedded}, synonyms={synonym_edges_linked}, near_dups={}, scenes={scenes_rebuilt}, expired_foresight={expired_foresight_count}",
                 near_duplicates.len()
             ),
         );
@@ -3911,7 +3939,9 @@ impl MemoryStore {
             "semantic_contradictions": semantic_contradictions,
             "semantic_supersessions_applied": semantic_supersessions_applied,
             "reflections": reflections,
-            "reflections_created": reflections_created
+            "reflections_created": reflections_created,
+            "scenes_rebuilt": scenes_rebuilt,
+            "expired_foresight_count": expired_foresight_count
         }))
     }
 

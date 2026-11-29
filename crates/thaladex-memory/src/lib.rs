@@ -14,6 +14,7 @@ pub mod memory;
 pub mod ppr;
 pub mod redaction;
 pub mod rerank;
+pub mod scenes;
 pub mod search;
 pub mod store;
 pub mod ui;

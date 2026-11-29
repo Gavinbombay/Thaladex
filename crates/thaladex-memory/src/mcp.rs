@@ -5,6 +5,7 @@ use crate::{
     embedding::Embedder,
     index,
     memory::{self, BatchIngestRequest, MemoryStore, NewEpisode, NewFact, UpsertMemoryBlock},
+    scenes::{self, NewForesightState, RecordTrajectoryRequest},
     search,
 };
 use anyhow::{Context, Result, bail, ensure};
@@ -174,11 +175,73 @@ pub fn tools() -> Value {
             }
         },
         {
+            "name": "memory_scenes",
+            "description": "List, match, or deterministically rebuild hierarchical thematic memory scenes",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "action": {"type": "string", "enum": ["list", "rebuild"], "default": "list"},
+                    "corpus": {"type": "string", "maxLength": memory::MAX_LABEL_CHARS},
+                    "query": {"type": "string", "maxLength": search::MAX_QUERY_CHARS},
+                    "temporal_window_secs": {"type": "integer", "minimum": 60, "maximum": 31536000},
+                    "limit": {"type": "integer", "minimum": 1, "maximum": 100}
+                },
+                "additionalProperties": false
+            }
+        },
+        {
             "name": "memory_verify_ledger",
             "description": "Verify the tamper-evident SHA-256 hash chain over folio_audit entries",
             "inputSchema": {
                 "type": "object",
                 "properties": {},
+                "additionalProperties": false
+            }
+        },
+        {
+            "name": "memory_foresight",
+            "description": "Manage proactive foresight states: add, list, resolve, or match upcoming and entity-triggered items",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "action": {"type": "string", "enum": ["add", "list", "resolve", "match"]},
+                    "id": {"type": "integer", "minimum": 1},
+                    "corpus": {"type": "string", "maxLength": memory::MAX_LABEL_CHARS},
+                    "title": {"type": "string", "maxLength": scenes::MAX_FORESIGHT_TITLE_CHARS},
+                    "description": {"type": "string", "maxLength": scenes::MAX_FORESIGHT_DESC_CHARS},
+                    "trigger_entities": {"type": "array", "items": {"type": "string", "maxLength": memory::MAX_LABEL_CHARS}, "maxItems": scenes::MAX_TRIGGER_ENTITIES},
+                    "due_at": {"type": "string", "maxLength": 64},
+                    "priority": {"type": "integer", "minimum": 1, "maximum": 5, "default": 3},
+                    "source_episode_id": {"type": "integer", "minimum": 1},
+                    "status": {"type": "string", "enum": ["open", "resolved", "expired"]},
+                    "note": {"type": "string", "maxLength": scenes::MAX_FORESIGHT_DESC_CHARS},
+                    "query": {"type": "string", "maxLength": search::MAX_QUERY_CHARS},
+                    "as_of": {"type": "string", "maxLength": 64},
+                    "horizon_secs": {"type": "integer", "minimum": 0, "maximum": 31536000},
+                    "auto_expire": {"type": "boolean", "default": false},
+                    "limit": {"type": "integer", "minimum": 1, "maximum": 100}
+                },
+                "required": ["action"],
+                "additionalProperties": false
+            }
+        },
+        {
+            "name": "memory_trajectories",
+            "description": "Record procedural agent trajectories with Bayesian confidence updates or match relevant past workflows",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "action": {"type": "string", "enum": ["record", "match", "list"]},
+                    "corpus": {"type": "string", "maxLength": memory::MAX_LABEL_CHARS},
+                    "task_pattern": {"type": "string", "maxLength": scenes::MAX_TRAJECTORY_PATTERN_CHARS},
+                    "trigger_entities": {"type": "array", "items": {"type": "string", "maxLength": memory::MAX_LABEL_CHARS}, "maxItems": scenes::MAX_TRIGGER_ENTITIES},
+                    "steps": {"type": "array", "items": {"type": "string", "maxLength": scenes::MAX_TRAJECTORY_STEP_CHARS}, "maxItems": scenes::MAX_TRAJECTORY_STEPS},
+                    "outcome": {"type": "string", "enum": ["success", "failure", "partial"], "default": "success"},
+                    "lesson": {"type": "string", "maxLength": scenes::MAX_TRAJECTORY_LESSON_CHARS},
+                    "query": {"type": "string", "maxLength": search::MAX_QUERY_CHARS},
+                    "limit": {"type": "integer", "minimum": 1, "maximum": 100}
+                },
+                "required": ["action"],
                 "additionalProperties": false
             }
         }
@@ -583,6 +646,177 @@ pub(crate) fn call_with_build(
             let store = MemoryStore::open(&config.state_root)?;
             let report = store.verify_ledger()?;
             Ok(serde_json::to_value(report)?)
+        }
+        "memory_scenes" => {
+            let action = args
+                .get("action")
+                .and_then(Value::as_str)
+                .unwrap_or("list");
+            let corpus = args
+                .get("corpus")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty());
+            let store = MemoryStore::open(&config.state_root)?;
+            match action {
+                "rebuild" => {
+                    let window = args
+                        .get("temporal_window_secs")
+                        .and_then(Value::as_i64)
+                        .unwrap_or(scenes::DEFAULT_TEMPORAL_WINDOW_SECS);
+                    let report = scenes::rebuild_scenes(store.connection(), corpus, window)?;
+                    let _ = store.record_audit(
+                        "scenes_rebuild",
+                        "all",
+                        corpus.unwrap_or("all"),
+                        "scenes",
+                        &format!("Rebuilt {} scene(s)", report.scenes_rebuilt),
+                    );
+                    Ok(serde_json::to_value(report)?)
+                }
+                "list" => {
+                    let query = args
+                        .get("query")
+                        .and_then(Value::as_str)
+                        .filter(|s| !s.trim().is_empty());
+                    if let Some(q_str) = query {
+                        let matches =
+                            scenes::match_scenes(store.connection(), q_str, corpus, limit)?;
+                        let items: Vec<_> = matches.iter().map(|m| m.scene.clone()).collect();
+                        Ok(json!({"scenes": items, "matches": matches}))
+                    } else {
+                        let items = scenes::list_scenes(store.connection(), corpus, limit)?;
+                        Ok(json!({"scenes": items}))
+                    }
+                }
+                _ => bail!("invalid memory_scenes action"),
+            }
+        }
+        "memory_foresight" => {
+            let action = string(args, "action")?;
+            let store = MemoryStore::open(&config.state_root)?;
+            match action {
+                "add" => {
+                    let req: NewForesightState = serde_json::from_value(args.clone())
+                        .context("invalid foresight arguments")?;
+                    let item = scenes::add_foresight(store.connection(), &req)?;
+                    let _ = store.record_audit(
+                        "foresight_add",
+                        "all",
+                        &item.corpus,
+                        &format!("foresight:{}", item.id),
+                        &item.title,
+                    );
+                    Ok(serde_json::to_value(item)?)
+                }
+                "list" => {
+                    let corpus = args
+                        .get("corpus")
+                        .and_then(Value::as_str)
+                        .filter(|s| !s.is_empty());
+                    let status = args
+                        .get("status")
+                        .and_then(Value::as_str)
+                        .filter(|s| !s.is_empty());
+                    let items =
+                        scenes::list_foresight(store.connection(), corpus, status, limit)?;
+                    Ok(json!({"foresight": items}))
+                }
+                "resolve" => {
+                    let id = args
+                        .get("id")
+                        .and_then(Value::as_i64)
+                        .context("missing integer id")?;
+                    let note = args
+                        .get("note")
+                        .and_then(Value::as_str)
+                        .filter(|s| !s.is_empty());
+                    let item = scenes::resolve_foresight(store.connection(), id, note)?;
+                    let _ = store.record_audit(
+                        "foresight_resolve",
+                        "all",
+                        &item.corpus,
+                        &format!("foresight:{}", item.id),
+                        &format!("Resolved foresight:{}", item.id),
+                    );
+                    Ok(serde_json::to_value(item)?)
+                }
+                "match" => {
+                    let query = args.get("query").and_then(Value::as_str).unwrap_or("");
+                    let as_of = args
+                        .get("as_of")
+                        .and_then(Value::as_str)
+                        .filter(|s| !s.is_empty());
+                    let corpus = args
+                        .get("corpus")
+                        .and_then(Value::as_str)
+                        .filter(|s| !s.is_empty());
+                    let horizon_secs = args
+                        .get("horizon_secs")
+                        .and_then(Value::as_i64)
+                        .unwrap_or(scenes::DEFAULT_FORESIGHT_HORIZON_SECS);
+                    let auto_expire = args
+                        .get("auto_expire")
+                        .and_then(Value::as_bool)
+                        .unwrap_or(false);
+                    let matches = scenes::query_active_foresight_with_options(
+                        store.connection(),
+                        query,
+                        as_of,
+                        corpus,
+                        limit,
+                        horizon_secs,
+                        auto_expire,
+                    )?;
+                    let items: Vec<_> = matches.iter().map(|m| m.foresight.clone()).collect();
+                    Ok(json!({"foresight": items, "matches": matches}))
+                }
+                _ => bail!("invalid memory_foresight action"),
+            }
+        }
+        "memory_trajectories" => {
+            let action = string(args, "action")?;
+            let store = MemoryStore::open(&config.state_root)?;
+            match action {
+                "record" => {
+                    let req: RecordTrajectoryRequest = serde_json::from_value(args.clone())
+                        .context("invalid trajectory arguments")?;
+                    let traj = scenes::record_trajectory(store.connection(), &req)?;
+                    let _ = store.record_audit(
+                        "trajectory_record",
+                        "procedural",
+                        &traj.corpus,
+                        &format!("trajectory:{}", traj.id),
+                        &traj.task_pattern,
+                    );
+                    Ok(serde_json::to_value(traj)?)
+                }
+                "match" => {
+                    let query = args.get("query").and_then(Value::as_str).unwrap_or("");
+                    let corpus = args
+                        .get("corpus")
+                        .and_then(Value::as_str)
+                        .filter(|s| !s.is_empty());
+                    if query.trim().is_empty() {
+                        let items = scenes::list_trajectories(store.connection(), corpus, limit)?;
+                        Ok(json!({"trajectories": items, "matches": []}))
+                    } else {
+                        let matches =
+                            scenes::match_trajectories(store.connection(), query, corpus, limit)?;
+                        let items: Vec<_> =
+                            matches.iter().map(|m| m.trajectory.clone()).collect();
+                        Ok(json!({"trajectories": items, "matches": matches}))
+                    }
+                }
+                "list" => {
+                    let corpus = args
+                        .get("corpus")
+                        .and_then(Value::as_str)
+                        .filter(|s| !s.is_empty());
+                    let items = scenes::list_trajectories(store.connection(), corpus, limit)?;
+                    Ok(json!({"trajectories": items}))
+                }
+                _ => bail!("invalid memory_trajectories action"),
+            }
         }
         "backlinks" | "recent_changes" => {
             let index = index::load(config).or_else(|_| build(config))?;
