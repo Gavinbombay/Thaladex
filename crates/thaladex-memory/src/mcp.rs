@@ -155,7 +155,7 @@ pub fn tools() -> Value {
         },
         {
             "name": "memory_compile_context",
-            "description": "Compile a token-budgeted, MMR-diversified context pack from pinned Core Memory Blocks, hybrid cognitive memory, and optional vault chunks with full drop explanations",
+            "description": "Compile a token-budgeted, MMR-diversified context pack from pinned Core Memory Blocks, hybrid cognitive memory, proactive foresight states, memory scenes, agent trajectories, and optional vault chunks with full drop explanations",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -167,6 +167,9 @@ pub fn tools() -> Value {
                     "corpus": {"type": "string", "maxLength": memory::MAX_LABEL_CHARS},
                     "include_core_blocks": {"type": "boolean", "default": true},
                     "include_vault": {"type": "boolean", "default": true},
+                    "include_foresight": {"type": "boolean", "default": true},
+                    "include_scenes": {"type": "boolean", "default": true},
+                    "include_trajectories": {"type": "boolean", "default": true},
                     "max_candidates": {"type": "integer", "minimum": 1, "maximum": compiler::MAX_CANDIDATES_CAP, "default": compiler::DEFAULT_MAX_CANDIDATES},
                     "pack_format": {"type": "string", "enum": ["json", "markdown", "xml"], "default": "markdown"}
                 },

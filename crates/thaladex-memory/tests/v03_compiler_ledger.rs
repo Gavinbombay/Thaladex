@@ -16,6 +16,7 @@ use thaladex_memory::{
     ledger::{GENESIS_PREV_HASH, ensure_ledger_columns, verify_ledger},
     mcp,
     memory::{MemoryStore, NewEpisode, NewFact, UpsertMemoryBlock},
+    scenes::{self, DEFAULT_TEMPORAL_WINDOW_SECS, NewForesightState, RecordTrajectoryRequest},
 };
 
 fn test_config(dir: &TempDir) -> Config {
@@ -785,4 +786,395 @@ fn compiler_deterministic_across_repeated_runs() {
     assert_eq!(a.tokens_used, b.tokens_used);
     assert_eq!(a.selected.len(), b.selected.len());
     assert_eq!(a.dropped.len(), b.dropped.len());
+}
+
+const PROACTIVE_KINDS: [&str; 3] = ["foresight", "scene", "trajectory"];
+
+struct CognitiveSeed {
+    foresight_citation: String,
+    scene_citation: String,
+    trajectory_citation: String,
+}
+
+/// Seeds the full cognitive stack in corpus `fleet`: a core block, an episode with a
+/// fact, a rebuilt memory scene, an open high-priority foresight state, and a
+/// successful procedural agent trajectory, plus one vault note.
+fn seed_cognitive_stack(cfg: &Config) -> CognitiveSeed {
+    fs::write(
+        cfg.vault_root.join("colab.md"),
+        "# Colab\nColab Ultra G4 Blackwell VMs expose 96 GB of VRAM for inference.\n",
+    )
+    .unwrap();
+    index::build(cfg).unwrap();
+
+    let store = MemoryStore::open(&cfg.state_root).unwrap();
+    store
+        .set_memory_block(&UpsertMemoryBlock {
+            namespace: "fleet".into(),
+            block_key: "guardrails".into(),
+            content: "Never buy Colab compute units; keep a 200 CU floor.".into(),
+            max_chars: None,
+            expected_version: None,
+        })
+        .unwrap();
+    let ep = store
+        .add_episode(&NewEpisode {
+            layer: "episodic".into(),
+            corpus: "fleet".into(),
+            title: "Colab Blackwell job setup".into(),
+            content: "Configured HF_HUB_DISABLE_XET=1 on the Colab G4 Blackwell runner.".into(),
+            source: "test".into(),
+        })
+        .unwrap();
+    store
+        .add_fact(&NewFact {
+            episode_id: ep.id,
+            statement: "Colab G4 jobs require HF_HUB_DISABLE_XET=1.".into(),
+            subject: Some("Colab G4".into()),
+            predicate: Some("requires".into()),
+            object: Some("HF_HUB_DISABLE_XET=1".into()),
+            ..Default::default()
+        })
+        .unwrap();
+
+    let report =
+        scenes::rebuild_scenes(store.connection(), Some("fleet"), DEFAULT_TEMPORAL_WINDOW_SECS)
+            .unwrap();
+    assert!(!report.scenes.is_empty(), "scene rebuild must cluster the seeded episode");
+
+    let foresight = scenes::add_foresight(
+        store.connection(),
+        &NewForesightState {
+            corpus: "fleet".into(),
+            title: "Check Colab compute unit balance before Blackwell run".into(),
+            description: "Confirm the reserve stays above the hard floor before launching."
+                .into(),
+            trigger_entities: vec!["Colab".into(), "Blackwell".into()],
+            due_at: Some("2030-01-01T00:00:00Z".into()),
+            priority: 5,
+            source_episode_id: Some(ep.id),
+        },
+    )
+    .unwrap();
+
+    let trajectory = scenes::record_trajectory(
+        store.connection(),
+        &RecordTrajectoryRequest {
+            corpus: "fleet".into(),
+            task_pattern: "Run Colab G4 Blackwell inference job".into(),
+            trigger_entities: vec!["Colab".into(), "Blackwell".into()],
+            steps: vec![
+                "Base64-encode the remote bash script".into(),
+                "Export the Xet download toggle".into(),
+                "Verify zero leaked sessions after exit".into(),
+            ],
+            outcome: "success".into(),
+            lesson: "Prefer the idle watchdog over tight walltime guesses.".into(),
+        },
+    )
+    .unwrap();
+
+    let signals = store
+        .proactive_context_signals(
+            "Launch Colab Blackwell G4 inference job",
+            Some("fleet"),
+            None,
+            10,
+        )
+        .unwrap();
+    assert_eq!(signals.foresight.len(), 1);
+    assert_eq!(signals.scenes.len(), 1);
+    assert_eq!(signals.trajectories.len(), 1);
+    let scene_id = signals.scenes[0].scene.id;
+    drop(store);
+
+    CognitiveSeed {
+        foresight_citation: format!("foresight:{}", foresight.id),
+        scene_citation: format!("scene:{scene_id}"),
+        trajectory_citation: format!("trajectory:{}", trajectory.id),
+    }
+}
+
+/// Shared invariants for every compile response, regardless of transport.
+fn assert_compile_invariants(resp: &Value, budget: u64) {
+    let used = resp["tokens_used"].as_u64().unwrap();
+    assert!(used <= budget, "tokens_used {used} exceeds budget {budget}");
+    assert_eq!(resp["token_budget"].as_u64().unwrap(), budget);
+    let selected = resp["selected"].as_array().unwrap();
+    let sum: u64 = selected.iter().map(|s| s["tokens"].as_u64().unwrap()).sum();
+    assert_eq!(sum, used);
+    for item in selected.iter().chain(resp["dropped"].as_array().unwrap()) {
+        let score = item["score"].as_f64().unwrap();
+        assert!((0.0..=1.0).contains(&score), "score {score} out of range: {item}");
+    }
+    for d in resp["dropped"].as_array().unwrap() {
+        let why = d["why_dropped"].as_str().unwrap();
+        assert!(
+            matches!(why, "budget_exceeded" | "redundant" | "superseded" | "empty"),
+            "unexpected why_dropped {why}"
+        );
+    }
+}
+
+fn selected_kinds(resp: &Value) -> Vec<String> {
+    resp["selected"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|s| s["kind"].as_str().unwrap().to_string())
+        .collect()
+}
+
+fn selected_citation_of(resp: &Value, kind: &str) -> Option<String> {
+    resp["selected"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|s| s["kind"] == kind)
+        .map(|s| s["citation"].as_str().unwrap().to_string())
+}
+
+fn mcp_compile(cfg: &Config, id: u64, arguments: Value) -> Value {
+    let resp = mcp::dispatch(
+        cfg,
+        &json!({
+            "jsonrpc": "2.0",
+            "id": id,
+            "method": "tools/call",
+            "params": {"name": "memory_compile_context", "arguments": arguments}
+        }),
+    )
+    .unwrap();
+    assert_eq!(resp["result"]["isError"], json!(false), "mcp error: {resp}");
+    serde_json::from_str(resp["result"]["content"][0]["text"].as_str().unwrap()).unwrap()
+}
+
+#[test]
+fn compiler_pulls_foresight_scenes_and_trajectories_within_budget_over_http_and_mcp() {
+    let dir = TempDir::new().unwrap();
+    let cfg = test_config(&dir);
+    let seed = seed_cognitive_stack(&cfg);
+    let query = "Launch Colab Blackwell G4 inference job";
+    let budget = 1024u64;
+
+    // MCP schema advertises the new toggles with default true.
+    let tools = mcp::tools();
+    let compile_tool = tools
+        .as_array()
+        .or_else(|| tools["tools"].as_array())
+        .unwrap()
+        .iter()
+        .find(|t| t["name"] == "memory_compile_context")
+        .unwrap()
+        .clone();
+    for flag in ["include_foresight", "include_scenes", "include_trajectories"] {
+        let prop = &compile_tool["inputSchema"]["properties"][flag];
+        assert_eq!(prop["type"], json!("boolean"), "{flag} missing from schema");
+        assert_eq!(prop["default"], json!(true));
+    }
+
+    let check_full_stack = |resp: &Value| {
+        assert_compile_invariants(resp, budget);
+        assert!(resp["why_empty"].is_null());
+        let kinds = selected_kinds(resp);
+        assert!(kinds.iter().any(|k| k == "core_block"), "kinds: {kinds:?}");
+        assert!(
+            kinds.iter().any(|k| k == "fact" || k == "episode"),
+            "kinds: {kinds:?}"
+        );
+        assert_eq!(
+            selected_citation_of(resp, "foresight").as_deref(),
+            Some(seed.foresight_citation.as_str())
+        );
+        assert_eq!(
+            selected_citation_of(resp, "scene").as_deref(),
+            Some(seed.scene_citation.as_str())
+        );
+        assert_eq!(
+            selected_citation_of(resp, "trajectory").as_deref(),
+            Some(seed.trajectory_citation.as_str())
+        );
+        let selected = resp["selected"].as_array().unwrap();
+        let foresight = selected.iter().find(|s| s["kind"] == "foresight").unwrap();
+        let text = foresight["text"].as_str().unwrap();
+        assert!(text.starts_with("Foresight (open, priority 5/5"), "{text}");
+        assert!(!text.contains('\n'));
+        // Top-matched priority-5 open foresight is boosted to the top of the 0..1 band.
+        assert!(foresight["score"].as_f64().unwrap() >= 0.95);
+        let traj = selected.iter().find(|s| s["kind"] == "trajectory").unwrap();
+        assert!(traj["text"].as_str().unwrap().contains("Steps: 1) "));
+        let scene = selected.iter().find(|s| s["kind"] == "scene").unwrap();
+        assert!(scene["text"].as_str().unwrap().starts_with("Scene ("));
+    };
+
+    // 1. Library + JSON pack.
+    let lib = compile_context(
+        &cfg,
+        &CompileRequest {
+            query: query.into(),
+            token_budget: budget as usize,
+            corpus: Some("fleet".into()),
+            pack_format: PackFormat::Json,
+            ..CompileRequest::default()
+        },
+    )
+    .unwrap();
+    let lib_val = serde_json::to_value(&lib).unwrap();
+    check_full_stack(&lib_val);
+    let packed: Value = serde_json::from_str(&lib.compiled_text).unwrap();
+    let packed_kinds: Vec<&str> = packed["items"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter_map(|i| i["kind"].as_str())
+        .collect();
+    for kind in PROACTIVE_KINDS {
+        assert!(packed_kinds.contains(&kind), "json pack missing {kind}");
+    }
+
+    // 2. MCP + markdown pack.
+    let mcp_md = mcp_compile(
+        &cfg,
+        11,
+        json!({"query": query, "token_budget": budget, "corpus": "fleet", "pack_format": "markdown"}),
+    );
+    check_full_stack(&mcp_md);
+    let md = mcp_md["compiled_text"].as_str().unwrap();
+    assert!(md.starts_with("# Compiled Context"));
+    assert!(md.contains(&format!("{} (foresight)", seed.foresight_citation)));
+    assert!(md.contains(&format!("{} (scene)", seed.scene_citation)));
+    assert!(md.contains(&format!("{} (trajectory)", seed.trajectory_citation)));
+
+    // 3. HTTP + xml pack.
+    let (base, _handle) = spawn_test_http_server(cfg.clone());
+    let http_resp = reqwest::blocking::Client::new()
+        .post(format!("{base}/v1/context/compile"))
+        .json(&json!({"query": query, "token_budget": budget, "corpus": "fleet", "pack_format": "xml"}))
+        .send()
+        .unwrap();
+    assert_eq!(http_resp.status(), 200);
+    let http_body: Value = http_resp.json().unwrap();
+    check_full_stack(&http_body);
+    let xml = http_body["compiled_text"].as_str().unwrap();
+    assert!(xml.starts_with("<compiled_context "));
+    assert!(xml.trim_end().ends_with("</compiled_context>"));
+    for (kind, citation) in [
+        ("foresight", &seed.foresight_citation),
+        ("scene", &seed.scene_citation),
+        ("trajectory", &seed.trajectory_citation),
+    ] {
+        assert!(
+            xml.contains(&format!("kind=\"{kind}\" citation=\"{citation}\"")),
+            "xml missing {kind}"
+        );
+    }
+
+    // 4. Tight budget: strict token invariant and clean drop reasons across all kinds.
+    let tight = mcp_compile(
+        &cfg,
+        12,
+        json!({"query": query, "token_budget": 64, "corpus": "fleet", "pack_format": "json"}),
+    );
+    assert_compile_invariants(&tight, 64);
+    let dropped_proactive: Vec<&Value> = tight["dropped"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .filter(|d| PROACTIVE_KINDS.contains(&d["kind"].as_str().unwrap()))
+        .collect();
+    assert!(
+        !dropped_proactive.is_empty(),
+        "tight budget should drop at least one proactive candidate"
+    );
+    assert!(
+        dropped_proactive
+            .iter()
+            .all(|d| matches!(d["why_dropped"].as_str().unwrap(), "budget_exceeded" | "redundant"))
+    );
+}
+
+#[test]
+fn compiler_proactive_toggles_cleanly_exclude_each_kind() {
+    let dir = TempDir::new().unwrap();
+    let cfg = test_config(&dir);
+    seed_cognitive_stack(&cfg);
+    let query = "Launch Colab Blackwell G4 inference job";
+
+    let all_kinds = |resp: &Value| -> Vec<String> {
+        resp["selected"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .chain(resp["dropped"].as_array().unwrap())
+            .map(|s| s["kind"].as_str().unwrap().to_string())
+            .collect()
+    };
+
+    for (flag, excluded) in [
+        ("include_foresight", "foresight"),
+        ("include_scenes", "scene"),
+        ("include_trajectories", "trajectory"),
+    ] {
+        let mut args = json!({"query": query, "token_budget": 1024, "corpus": "fleet"});
+        args[flag] = json!(false);
+        let resp = mcp_compile(&cfg, 20, args.clone());
+        assert_compile_invariants(&resp, 1024);
+        let kinds = all_kinds(&resp);
+        assert!(
+            !kinds.iter().any(|k| k == excluded),
+            "{flag}=false must exclude {excluded}: {kinds:?}"
+        );
+        for other in PROACTIVE_KINDS.iter().filter(|k| **k != excluded) {
+            assert!(
+                selected_kinds(&resp).iter().any(|k| k == other),
+                "{flag}=false must keep {other}"
+            );
+        }
+        // The library path honors the same toggle via the typed request.
+        let mut req: CompileRequest = serde_json::from_value(args).unwrap();
+        req.pack_format = PackFormat::Xml;
+        let lib = compile_context(&cfg, &req).unwrap();
+        assert!(!lib.compiled_text.contains(&format!("kind=\"{excluded}\"")));
+        assert!(lib.selected.iter().all(|s| s.kind != excluded));
+    }
+
+    // All proactive kinds off: classic stack only, still non-empty and within budget.
+    let off = compile_context(
+        &cfg,
+        &CompileRequest {
+            query: query.into(),
+            token_budget: 1024,
+            corpus: Some("fleet".into()),
+            include_foresight: false,
+            include_scenes: false,
+            include_trajectories: false,
+            ..CompileRequest::default()
+        },
+    )
+    .unwrap();
+    assert!(off.tokens_used <= off.token_budget);
+    assert!(off.why_empty.is_none());
+    assert!(off.selected.iter().any(|s| s.kind == "core_block"));
+    assert!(off.selected.iter().all(|s| !PROACTIVE_KINDS.contains(&s.kind.as_str())));
+    assert!(off.dropped.iter().all(|d| !PROACTIVE_KINDS.contains(&d.kind.as_str())));
+
+    // Defaults remain backwards-compatible: omitting the flags includes every kind.
+    let defaults: CompileRequest = serde_json::from_value(json!({"query": query})).unwrap();
+    assert!(defaults.include_foresight && defaults.include_scenes && defaults.include_trajectories);
+
+    // Empty proactive tables never error and never mask why_empty.
+    let empty_dir = TempDir::new().unwrap();
+    let empty_cfg = test_config(&empty_dir);
+    index::build(&empty_cfg).unwrap();
+    let empty = compile_context(
+        &empty_cfg,
+        &CompileRequest {
+            query: query.into(),
+            token_budget: 256,
+            ..CompileRequest::default()
+        },
+    )
+    .unwrap();
+    assert!(empty.selected.is_empty());
+    assert_eq!(empty.why_empty.as_deref(), Some("no_candidates"));
 }

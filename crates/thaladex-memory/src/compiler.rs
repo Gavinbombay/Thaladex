@@ -3,7 +3,9 @@ use crate::{
     embedding::Embedder,
     index,
     memory::{self, MemoryStore},
-    redaction, rerank, search,
+    redaction, rerank,
+    scenes::ProactiveContextSignals,
+    search,
 };
 use anyhow::Result;
 use serde::{Deserialize, Serialize};
@@ -20,6 +22,16 @@ pub const MAX_CANDIDATES_CAP: usize = 200;
 /// Token-set Jaccard similarity at or above this threshold classifies a candidate
 /// as a near-duplicate of an already selected item (`why_dropped == "redundant"`).
 pub const REDUNDANCY_JACCARD_THRESHOLD: f64 = 0.80;
+
+/// Source group tag for pre-calibrated proactive signals (foresight, scenes,
+/// trajectories). Their `raw_score` is already a deterministic value in `[0.0, 1.0]`.
+pub const PROACTIVE_SOURCE_GROUP: &str = "proactive";
+
+/// Upper bound on matched items harvested per proactive signal kind.
+pub const MAX_PROACTIVE_SIGNALS_PER_KIND: usize = 50;
+
+/// Maximum number of trajectory steps rendered into a compiled candidate.
+const MAX_TRAJECTORY_STEPS_RENDERED: usize = 12;
 
 fn default_token_budget() -> usize {
     DEFAULT_TOKEN_BUDGET
@@ -63,6 +75,15 @@ pub struct CompileRequest {
     pub include_core_blocks: bool,
     #[serde(default = "default_true")]
     pub include_vault: bool,
+    /// Include matched open Foresight States (`kind == "foresight"`).
+    #[serde(default = "default_true")]
+    pub include_foresight: bool,
+    /// Include matched thematic Memory Scenes (`kind == "scene"`).
+    #[serde(default = "default_true")]
+    pub include_scenes: bool,
+    /// Include matched Procedural Agent Trajectories (`kind == "trajectory"`).
+    #[serde(default = "default_true")]
+    pub include_trajectories: bool,
     #[serde(default = "default_max_candidates")]
     pub max_candidates: usize,
     #[serde(default)]
@@ -71,15 +92,19 @@ pub struct CompileRequest {
 
 impl Default for CompileRequest {
     fn default() -> Self {
+        let budget = DEFAULT_TOKEN_BUDGET;
         Self {
             query: String::new(),
-            token_budget: DEFAULT_TOKEN_BUDGET,
+            token_budget: budget,
             diversity_lambda: DEFAULT_DIVERSITY_LAMBDA,
             as_of: None,
             layer: None,
             corpus: None,
             include_core_blocks: true,
             include_vault: true,
+            include_foresight: true,
+            include_scenes: true,
+            include_trajectories: true,
             max_candidates: DEFAULT_MAX_CANDIDATES,
             pack_format: PackFormat::Markdown,
         }
@@ -258,7 +283,7 @@ fn format_compiled_text(
     pack_format: PackFormat,
     selected: &[SelectedItem],
     tokens_used: usize,
-    token_budget: usize,
+    budget: usize,
 ) -> String {
     match pack_format {
         PackFormat::Markdown => {
@@ -268,7 +293,7 @@ fn format_compiled_text(
                 "<!-- query: {} | tokens: {}/{} | items: {} -->\n",
                 query.replace("-->", "-- >").replace('\n', " "),
                 tokens_used,
-                token_budget,
+                budget,
                 selected.len()
             ));
             if selected.is_empty() {
@@ -292,7 +317,7 @@ fn format_compiled_text(
                 "<compiled_context query=\"{}\" tokens_used=\"{}\" token_budget=\"{}\">\n",
                 xml_escape(query),
                 tokens_used,
-                token_budget
+                budget
             ));
             for item in selected {
                 out.push_str(&format!(
@@ -313,7 +338,7 @@ fn format_compiled_text(
             let payload = json!({
                 "query": query,
                 "tokens_used": tokens_used,
-                "token_budget": token_budget,
+                "token_budget": budget,
                 "items": selected,
             });
             serde_json::to_string_pretty(&payload).unwrap_or_else(|_| "{}".to_string())
@@ -366,19 +391,19 @@ pub fn compile_candidates(
     // Stage 1: Partition out empty and superseded items cleanly before scoring.
     for cand in candidates {
         let trimmed = cand.text.trim();
-        let tokens = estimate_tokens(trimmed);
+        let est = estimate_tokens(trimmed);
         if cand.superseded {
             dropped.push(DroppedItem {
                 id: cand.id,
                 kind: cand.kind,
                 citation: cand.citation,
                 score: cand.raw_score.max(0.0),
-                tokens,
+                tokens: est,
                 why_dropped: "superseded".to_string(),
             });
             continue;
         }
-        if trimmed.is_empty() || tokens == 0 {
+        if trimmed.is_empty() || est == 0 {
             dropped.push(DroppedItem {
                 id: cand.id,
                 kind: cand.kind,
@@ -397,7 +422,8 @@ pub fn compile_candidates(
 
     // Stage 2: Normalize scores per source group into [0.0, 1.0] so heterogeneous sources
     // (hybrid memory RRF, reranker logits, vault RRF, core blocks) share the same scale
-    // as token Jaccard similarity in MMR.
+    // as token Jaccard similarity in MMR. Proactive signals (foresight, scenes,
+    // trajectories) arrive pre-calibrated in [0.0, 1.0] and are only clamped.
     let mut max_memory_raw = 0.0_f64;
     let mut max_vault_raw = 0.0_f64;
     for cand in &active {
@@ -406,7 +432,7 @@ pub fn compile_candidates(
         } else {
             0.0
         };
-        if !cand.pinned {
+        if !cand.pinned && cand.source_group != PROACTIVE_SOURCE_GROUP {
             if cand.source_group == "vault" {
                 max_vault_raw = max_vault_raw.max(s);
             } else {
@@ -420,12 +446,18 @@ pub fn compile_candidates(
     let mut mmr_pool: Vec<PreparedCandidate> = Vec::new();
 
     for cand in active {
-        let tokens = estimate_tokens(&cand.text);
+        let est = estimate_tokens(&cand.text);
         let terms = tokenize_terms(&cand.text);
         let norm_text = normalize_for_exact_dedup(&cand.text);
         let score = if cand.pinned {
             let overlap = jaccard_similarity(&terms, &query_terms);
             (0.90 + 0.10 * overlap).clamp(0.0, 1.0)
+        } else if cand.source_group == PROACTIVE_SOURCE_GROUP {
+            if cand.raw_score.is_finite() {
+                cand.raw_score.clamp(0.0, 1.0)
+            } else {
+                0.0
+            }
         } else {
             let denom = if cand.source_group == "vault" {
                 max_vault_raw
@@ -444,7 +476,7 @@ pub fn compile_candidates(
             citation: cand.citation,
             text: cand.text,
             norm_text,
-            tokens,
+            tokens: est,
             terms,
             score,
             pinned: cand.pinned,
@@ -615,20 +647,20 @@ pub fn compile_candidates(
             break;
         };
 
-        let (chosen, _, _) = next_pool.swap_remove(chosen_idx);
-        tokens_used += chosen.tokens;
-        selected_ids.insert(chosen.id.clone());
-        selected_citations.insert(chosen.citation.clone());
-        selected_norm_texts.insert(chosen.norm_text);
-        selected_terms.push(chosen.terms);
+        let (pick, _, _) = next_pool.swap_remove(chosen_idx);
+        tokens_used += pick.tokens;
+        selected_ids.insert(pick.id.clone());
+        selected_citations.insert(pick.citation.clone());
+        selected_norm_texts.insert(pick.norm_text);
+        selected_terms.push(pick.terms);
         selected.push(SelectedItem {
-            id: chosen.id,
-            kind: chosen.kind,
-            citation: chosen.citation,
-            score: chosen.score,
+            id: pick.id,
+            kind: pick.kind,
+            citation: pick.citation,
+            score: pick.score,
             marginal_gain: best_gain,
-            tokens: chosen.tokens,
-            text: chosen.text,
+            tokens: pick.tokens,
+            text: pick.text,
         });
 
         remaining_pool = next_pool.into_iter().map(|(c, _, _)| c).collect();
@@ -665,6 +697,187 @@ pub fn compile_candidates(
         diversity_score,
         why_empty,
     }
+}
+
+/// Collapses internal whitespace (including newlines) into single spaces so proactive
+/// signal text renders cleanly as one paragraph in markdown, xml, and json packs.
+fn collapse_ws(text: &str) -> String {
+    text.split_whitespace().collect::<Vec<_>>().join(" ")
+}
+
+/// Deterministic relative strength in `[0.0, 1.0]` of `score` against the per-kind max.
+fn relative_strength(score: f64, max: f64) -> f64 {
+    if max.is_finite() && max > 0.0 && score.is_finite() && score > 0.0 {
+        (score / max).clamp(0.0, 1.0)
+    } else {
+        0.0
+    }
+}
+
+fn max_finite(scores: impl Iterator<Item = f64>) -> f64 {
+    scores
+        .filter(|s| s.is_finite() && *s > 0.0)
+        .fold(0.0_f64, f64::max)
+}
+
+/// Converts proactive retrieval signals (Foresight States, Memory Scenes, Procedural
+/// Agent Trajectories) into typed, pre-calibrated compiler candidates.
+///
+/// Score calibration (deterministic, always within `[0.0, 1.0]`):
+/// - `foresight`: `0.50 + 0.30 * rel + 0.15 * priority_norm + 0.05 * due_soon`, where
+///   `priority_norm = (priority - 1) / 4`. A top-matched priority-5 open foresight due
+///   within the horizon reaches `1.0`, on par with the strongest fact.
+/// - `scene`: `0.35 + 0.50 * rel` (at most `0.85`).
+/// - `trajectory`: `0.35 + 0.40 * rel + 0.10 * success_rate` (at most `0.85`).
+///
+/// `rel` is the signal's own score divided by the maximum score of its kind, so the
+/// heterogeneous raw scales of the scenes engine never leak into fact/episode scoring.
+pub fn proactive_candidates(
+    signals: &ProactiveContextSignals,
+    include_foresight: bool,
+    include_scenes: bool,
+    include_trajectories: bool,
+) -> Vec<CandidateItem> {
+    let mut out = Vec::new();
+
+    if include_foresight {
+        let max_score = max_finite(signals.foresight.iter().map(|m| m.score));
+        for m in &signals.foresight {
+            let f = &m.foresight;
+            let rel = relative_strength(m.score, max_score);
+            let priority_norm = ((f.priority.clamp(1, 5) - 1) as f64) / 4.0;
+            let due_soon = m.match_reasons.iter().any(|r| r == "due_within_horizon");
+            let due_bonus = if due_soon { 0.05 } else { 0.0 };
+            let score = (0.50 + 0.30 * rel + 0.15 * priority_norm + due_bonus).clamp(0.0, 1.0);
+
+            let mut header = format!("{}, priority {}/5", f.status, f.priority.clamp(1, 5));
+            if let Some(due) = f.due_at.as_deref().filter(|d| !d.trim().is_empty()) {
+                header.push_str(&format!(", due {}", due.trim()));
+            }
+            let mut text = format!("Foresight ({header}): {}", collapse_ws(&f.title));
+            let desc = collapse_ws(&f.description);
+            if !desc.is_empty() {
+                text.push_str(&format!(". {desc}"));
+            }
+            if !f.trigger_entities.is_empty() {
+                text.push_str(&format!(
+                    ". Triggers: {}",
+                    collapse_ws(&f.trigger_entities.join(", "))
+                ));
+            }
+            out.push(CandidateItem {
+                id: format!("foresight:{}", f.id),
+                kind: "foresight".to_string(),
+                citation: format!("foresight:{}", f.id),
+                text,
+                raw_score: score,
+                source_group: PROACTIVE_SOURCE_GROUP,
+                pinned: false,
+                superseded: false,
+            });
+        }
+    }
+
+    if include_scenes {
+        let max_score = max_finite(signals.scenes.iter().map(|m| m.score));
+        for m in &signals.scenes {
+            let s = &m.scene;
+            let rel = relative_strength(m.score, max_score);
+            let score = (0.35 + 0.50 * rel).clamp(0.0, 1.0);
+
+            let span = if s.start_at == s.end_at || s.end_at.trim().is_empty() {
+                format!("at {}", s.start_at)
+            } else {
+                format!("from {} to {}", s.start_at, s.end_at)
+            };
+            let mut text = format!(
+                "Scene ({} memories, {span}): {}",
+                s.member_count.max(0),
+                collapse_ws(&s.title)
+            );
+            let summary = collapse_ws(&s.summary);
+            if !summary.is_empty() && summary != collapse_ws(&s.title) {
+                text.push_str(&format!(". {summary}"));
+            }
+            if !s.centroid_entities.is_empty() {
+                text.push_str(&format!(
+                    ". Entities: {}",
+                    collapse_ws(&s.centroid_entities.join(", "))
+                ));
+            }
+            out.push(CandidateItem {
+                id: format!("scene:{}", s.id),
+                kind: "scene".to_string(),
+                citation: format!("scene:{}", s.id),
+                text,
+                raw_score: score,
+                source_group: PROACTIVE_SOURCE_GROUP,
+                pinned: false,
+                superseded: false,
+            });
+        }
+    }
+
+    if include_trajectories {
+        let max_score = max_finite(signals.trajectories.iter().map(|m| m.score));
+        for m in &signals.trajectories {
+            let t = &m.trajectory;
+            let rel = relative_strength(m.score, max_score);
+            let success_rate = if m.success_rate.is_finite() {
+                m.success_rate.clamp(0.0, 1.0)
+            } else {
+                0.0
+            };
+            let score = (0.35 + 0.40 * rel + 0.10 * success_rate).clamp(0.0, 1.0);
+
+            let trials = t.success_count.max(0) + t.failure_count.max(0);
+            let mut text = format!(
+                "Trajectory ({}, {}/{} successful, confidence {:.2}): {}",
+                t.outcome,
+                t.success_count.max(0),
+                trials,
+                t.confidence.clamp(0.0, 1.0),
+                collapse_ws(&t.task_pattern)
+            );
+            let steps: Vec<String> = t
+                .steps
+                .iter()
+                .map(|s| collapse_ws(s))
+                .filter(|s| !s.is_empty())
+                .collect();
+            if !steps.is_empty() {
+                let rendered: Vec<String> = steps
+                    .iter()
+                    .take(MAX_TRAJECTORY_STEPS_RENDERED)
+                    .enumerate()
+                    .map(|(i, s)| format!("{}) {s}", i + 1))
+                    .collect();
+                text.push_str(&format!(". Steps: {}", rendered.join("; ")));
+                if steps.len() > MAX_TRAJECTORY_STEPS_RENDERED {
+                    text.push_str(&format!(
+                        "; (+{} more)",
+                        steps.len() - MAX_TRAJECTORY_STEPS_RENDERED
+                    ));
+                }
+            }
+            let lesson = collapse_ws(&t.lesson);
+            if !lesson.is_empty() {
+                text.push_str(&format!(". Lesson: {lesson}"));
+            }
+            out.push(CandidateItem {
+                id: format!("trajectory:{}", t.id),
+                kind: "trajectory".to_string(),
+                citation: format!("trajectory:{}", t.id),
+                text,
+                raw_score: score,
+                source_group: PROACTIVE_SOURCE_GROUP,
+                pinned: false,
+                superseded: false,
+            });
+        }
+    }
+
+    out
 }
 
 pub fn compile_context(config: &Config, req: &CompileRequest) -> Result<CompileResponse> {
@@ -834,7 +1047,21 @@ pub(crate) fn compile_context_with_build(
         });
     }
 
-    // 3. Harvest optional Vault & Code chunks via existing search engine.
+    // 3. Harvest proactive cognitive signals: open Foresight States, thematic Memory
+    //    Scenes, and Procedural Agent Trajectories. The scenes schema is created on demand,
+    //    so empty tables simply yield no candidates (and never mask `why_empty`).
+    if req.include_foresight || req.include_scenes || req.include_trajectories {
+        let signal_limit = max_candidates.clamp(1, MAX_PROACTIVE_SIGNALS_PER_KIND);
+        let signals = store.proactive_context_signals(&req.query, corpus, as_of, signal_limit)?;
+        candidates.extend(proactive_candidates(
+            &signals,
+            req.include_foresight,
+            req.include_scenes,
+            req.include_trajectories,
+        ));
+    }
+
+    // 4. Harvest optional Vault & Code chunks via existing search engine.
     if req.include_vault {
         let idx = index::load(config).or_else(|_| build(config))?;
         let opts = search::SearchOptions {
