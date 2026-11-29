@@ -6,12 +6,13 @@ use crate::{
         BatchIngestRequest, MemoryStore, NewEpisode, NewFact, UpsertMemoryBlock,
         is_redaction_blocked, is_version_conflict,
     },
+    scenes::{self, NewForesightState, RecordTrajectoryRequest},
     ui,
 };
 use axum::{
     Extension, Json, Router,
     body::to_bytes,
-    extract::{Query, Request, State},
+    extract::{Path, Query, Request, State},
     http::StatusCode,
     response::{IntoResponse, Response},
     routing::{get, post},
@@ -462,6 +463,318 @@ async fn memory_graph(
     }
 }
 
+#[derive(Debug, Default, Deserialize)]
+struct RebuildScenesBody {
+    #[serde(default)]
+    corpus: Option<String>,
+    #[serde(default)]
+    temporal_window_secs: Option<i64>,
+}
+
+async fn memory_scenes_rebuild(
+    State(config): State<Shared>,
+    Extension(permit): Extension<WorkPermit>,
+    request: Request,
+) -> Response {
+    let bytes = match to_bytes(request.into_body(), BODY_LIMIT).await {
+        Ok(b) => b,
+        Err(_) => return error(StatusCode::PAYLOAD_TOO_LARGE),
+    };
+    let req: RebuildScenesBody = if bytes.is_empty() {
+        RebuildScenesBody::default()
+    } else {
+        match serde_json::from_slice(&bytes) {
+            Ok(v) => v,
+            Err(_) => return error(StatusCode::BAD_REQUEST),
+        }
+    };
+    let corpus = req.corpus.filter(|s| !s.trim().is_empty());
+    let window = req
+        .temporal_window_secs
+        .unwrap_or(scenes::DEFAULT_TEMPORAL_WINDOW_SECS);
+    match tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        let store = MemoryStore::open(&config.state_root)?;
+        let report = scenes::rebuild_scenes(store.connection(), corpus.as_deref(), window)?;
+        let _ = store.record_audit(
+            "scenes_rebuild",
+            "all",
+            corpus.as_deref().unwrap_or("all"),
+            "scenes",
+            &format!("Rebuilt {} scene(s)", report.scenes_rebuilt),
+        );
+        Ok::<scenes::RebuildScenesReport, anyhow::Error>(report)
+    })
+    .await
+    {
+        Ok(Ok(report)) => Json(report).into_response(),
+        Ok(Err(err)) => {
+            if let Some(blocked) = is_redaction_blocked(&err) {
+                (
+                    StatusCode::UNPROCESSABLE_ENTITY,
+                    Json(json!({"error":"REDACTION_BLOCKED","code":"REDACTION_BLOCKED","rule":blocked.rule})),
+                )
+                    .into_response()
+            } else {
+                error(StatusCode::BAD_REQUEST)
+            }
+        }
+        Err(_) => error(StatusCode::INTERNAL_SERVER_ERROR),
+    }
+}
+
+async fn memory_scenes_list(
+    State(config): State<Shared>,
+    Extension(permit): Extension<WorkPermit>,
+    Query(q): Query<std::collections::HashMap<String, String>>,
+) -> Response {
+    let corpus = q.get("corpus").filter(|s| !s.is_empty()).cloned();
+    let query = q.get("query").filter(|s| !s.trim().is_empty()).cloned();
+    let limit = q.get("limit").and_then(|s| s.parse().ok()).unwrap_or(50);
+    match tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        let store = MemoryStore::open(&config.state_root)?;
+        if let Some(q_str) = query {
+            let matches = scenes::match_scenes(store.connection(), &q_str, corpus.as_deref(), limit)?;
+            let matched_scenes: Vec<_> = matches.iter().map(|m| m.scene.clone()).collect();
+            Ok::<Value, anyhow::Error>(json!({"scenes": matched_scenes, "matches": matches}))
+        } else {
+            let items = scenes::list_scenes(store.connection(), corpus.as_deref(), limit)?;
+            Ok::<Value, anyhow::Error>(json!({"scenes": items}))
+        }
+    })
+    .await
+    {
+        Ok(Ok(val)) => Json(val).into_response(),
+        Ok(Err(_)) => error(StatusCode::BAD_REQUEST),
+        Err(_) => error(StatusCode::INTERNAL_SERVER_ERROR),
+    }
+}
+
+async fn memory_foresight_add(
+    State(config): State<Shared>,
+    Extension(permit): Extension<WorkPermit>,
+    request: Request,
+) -> Response {
+    let bytes = match to_bytes(request.into_body(), BODY_LIMIT).await {
+        Ok(b) => b,
+        Err(_) => return error(StatusCode::PAYLOAD_TOO_LARGE),
+    };
+    let req: NewForesightState = match serde_json::from_slice(&bytes) {
+        Ok(v) => v,
+        Err(_) => return error(StatusCode::BAD_REQUEST),
+    };
+    match tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        let store = MemoryStore::open(&config.state_root)?;
+        let item = scenes::add_foresight(store.connection(), &req)?;
+        let _ = store.record_audit(
+            "foresight_add",
+            "all",
+            &item.corpus,
+            &format!("foresight:{}", item.id),
+            &item.title,
+        );
+        Ok::<scenes::ForesightState, anyhow::Error>(item)
+    })
+    .await
+    {
+        Ok(Ok(item)) => (StatusCode::CREATED, Json(item)).into_response(),
+        Ok(Err(err)) => {
+            if let Some(blocked) = is_redaction_blocked(&err) {
+                (
+                    StatusCode::UNPROCESSABLE_ENTITY,
+                    Json(json!({"error":"REDACTION_BLOCKED","code":"REDACTION_BLOCKED","rule":blocked.rule})),
+                )
+                    .into_response()
+            } else {
+                error(StatusCode::BAD_REQUEST)
+            }
+        }
+        Err(_) => error(StatusCode::INTERNAL_SERVER_ERROR),
+    }
+}
+
+async fn memory_foresight_list(
+    State(config): State<Shared>,
+    Extension(permit): Extension<WorkPermit>,
+    Query(q): Query<std::collections::HashMap<String, String>>,
+) -> Response {
+    let corpus = q.get("corpus").filter(|s| !s.is_empty()).cloned();
+    let status = q.get("status").filter(|s| !s.is_empty()).cloned();
+    let query = q.get("query").filter(|s| !s.trim().is_empty()).cloned();
+    let as_of = q.get("as_of").filter(|s| !s.is_empty()).cloned();
+    let horizon_secs = q
+        .get("horizon_secs")
+        .and_then(|s| s.parse::<i64>().ok())
+        .unwrap_or(scenes::DEFAULT_FORESIGHT_HORIZON_SECS);
+    let auto_expire = q
+        .get("auto_expire")
+        .is_some_and(|s| matches!(s.as_str(), "true" | "1" | "yes"));
+    let limit = q.get("limit").and_then(|s| s.parse().ok()).unwrap_or(50);
+    match tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        let store = MemoryStore::open(&config.state_root)?;
+        if query.is_some() || as_of.is_some() || auto_expire {
+            let matches = scenes::query_active_foresight_with_options(
+                store.connection(),
+                query.as_deref().unwrap_or(""),
+                as_of.as_deref(),
+                corpus.as_deref(),
+                limit,
+                horizon_secs,
+                auto_expire,
+            )?;
+            let items: Vec<_> = matches.iter().map(|m| m.foresight.clone()).collect();
+            Ok::<Value, anyhow::Error>(json!({"foresight": items, "matches": matches}))
+        } else {
+            let items = scenes::list_foresight(
+                store.connection(),
+                corpus.as_deref(),
+                status.as_deref(),
+                limit,
+            )?;
+            Ok::<Value, anyhow::Error>(json!({"foresight": items}))
+        }
+    })
+    .await
+    {
+        Ok(Ok(val)) => Json(val).into_response(),
+        Ok(Err(_)) => error(StatusCode::BAD_REQUEST),
+        Err(_) => error(StatusCode::INTERNAL_SERVER_ERROR),
+    }
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct ResolveForesightBody {
+    #[serde(default)]
+    note: Option<String>,
+}
+
+async fn memory_foresight_resolve(
+    State(config): State<Shared>,
+    Extension(permit): Extension<WorkPermit>,
+    Path(id): Path<i64>,
+    request: Request,
+) -> Response {
+    let bytes = match to_bytes(request.into_body(), BODY_LIMIT).await {
+        Ok(b) => b,
+        Err(_) => return error(StatusCode::PAYLOAD_TOO_LARGE),
+    };
+    let req: ResolveForesightBody = if bytes.is_empty() {
+        ResolveForesightBody::default()
+    } else {
+        match serde_json::from_slice(&bytes) {
+            Ok(v) => v,
+            Err(_) => return error(StatusCode::BAD_REQUEST),
+        }
+    };
+    match tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        let store = MemoryStore::open(&config.state_root)?;
+        let item = scenes::resolve_foresight(store.connection(), id, req.note.as_deref())?;
+        let _ = store.record_audit(
+            "foresight_resolve",
+            "all",
+            &item.corpus,
+            &format!("foresight:{}", item.id),
+            &format!("Resolved foresight:{}", item.id),
+        );
+        Ok::<scenes::ForesightState, anyhow::Error>(item)
+    })
+    .await
+    {
+        Ok(Ok(item)) => Json(item).into_response(),
+        Ok(Err(err)) => {
+            if let Some(blocked) = is_redaction_blocked(&err) {
+                (
+                    StatusCode::UNPROCESSABLE_ENTITY,
+                    Json(json!({"error":"REDACTION_BLOCKED","code":"REDACTION_BLOCKED","rule":blocked.rule})),
+                )
+                    .into_response()
+            } else if scenes::is_not_found(&err).is_some() {
+                error(StatusCode::NOT_FOUND)
+            } else {
+                error(StatusCode::BAD_REQUEST)
+            }
+        }
+        Err(_) => error(StatusCode::INTERNAL_SERVER_ERROR),
+    }
+}
+
+async fn memory_trajectories_record(
+    State(config): State<Shared>,
+    Extension(permit): Extension<WorkPermit>,
+    request: Request,
+) -> Response {
+    let bytes = match to_bytes(request.into_body(), BODY_LIMIT).await {
+        Ok(b) => b,
+        Err(_) => return error(StatusCode::PAYLOAD_TOO_LARGE),
+    };
+    let req: RecordTrajectoryRequest = match serde_json::from_slice(&bytes) {
+        Ok(v) => v,
+        Err(_) => return error(StatusCode::BAD_REQUEST),
+    };
+    match tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        let store = MemoryStore::open(&config.state_root)?;
+        let traj = scenes::record_trajectory(store.connection(), &req)?;
+        let _ = store.record_audit(
+            "trajectory_record",
+            "procedural",
+            &traj.corpus,
+            &format!("trajectory:{}", traj.id),
+            &traj.task_pattern,
+        );
+        Ok::<scenes::AgentTrajectory, anyhow::Error>(traj)
+    })
+    .await
+    {
+        Ok(Ok(traj)) => (StatusCode::CREATED, Json(traj)).into_response(),
+        Ok(Err(err)) => {
+            if let Some(blocked) = is_redaction_blocked(&err) {
+                (
+                    StatusCode::UNPROCESSABLE_ENTITY,
+                    Json(json!({"error":"REDACTION_BLOCKED","code":"REDACTION_BLOCKED","rule":blocked.rule})),
+                )
+                    .into_response()
+            } else {
+                error(StatusCode::BAD_REQUEST)
+            }
+        }
+        Err(_) => error(StatusCode::INTERNAL_SERVER_ERROR),
+    }
+}
+
+async fn memory_trajectories_list(
+    State(config): State<Shared>,
+    Extension(permit): Extension<WorkPermit>,
+    Query(q): Query<std::collections::HashMap<String, String>>,
+) -> Response {
+    let corpus = q.get("corpus").filter(|s| !s.is_empty()).cloned();
+    let query = q.get("query").filter(|s| !s.trim().is_empty()).cloned();
+    let limit = q.get("limit").and_then(|s| s.parse().ok()).unwrap_or(50);
+    match tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        let store = MemoryStore::open(&config.state_root)?;
+        if let Some(q_str) = query {
+            let matches =
+                scenes::match_trajectories(store.connection(), &q_str, corpus.as_deref(), limit)?;
+            let items: Vec<_> = matches.iter().map(|m| m.trajectory.clone()).collect();
+            Ok::<Value, anyhow::Error>(json!({"trajectories": items, "matches": matches}))
+        } else {
+            let items = scenes::list_trajectories(store.connection(), corpus.as_deref(), limit)?;
+            Ok::<Value, anyhow::Error>(json!({"trajectories": items}))
+        }
+    })
+    .await
+    {
+        Ok(Ok(val)) => Json(val).into_response(),
+        Ok(Err(_)) => error(StatusCode::BAD_REQUEST),
+        Err(_) => error(StatusCode::INTERNAL_SERVER_ERROR),
+    }
+}
+
 async fn folio_api(
     State(config): State<Shared>,
     Extension(permit): Extension<WorkPermit>,
@@ -566,6 +879,11 @@ pub fn router(config: Config) -> anyhow::Result<Router> {
         .route("/v1/memory/blocks", get(memory_list_blocks).put(memory_set_block))
         .route("/v1/memory/ingest/batch", post(memory_ingest_batch))
         .route("/v1/memory/graph", get(memory_graph))
+        .route("/v1/memory/scenes/rebuild", post(memory_scenes_rebuild))
+        .route("/v1/memory/scenes", get(memory_scenes_list))
+        .route("/v1/memory/foresight", get(memory_foresight_list).post(memory_foresight_add))
+        .route("/v1/memory/foresight/{id}/resolve", post(memory_foresight_resolve))
+        .route("/v1/memory/trajectories", get(memory_trajectories_list).post(memory_trajectories_record))
         .route("/v1/folio", get(folio_api))
         .fallback(|| async { error(StatusCode::NOT_FOUND) })
         .method_not_allowed_fallback(|| async { error(StatusCode::METHOD_NOT_ALLOWED) })
