@@ -15,7 +15,7 @@ This document publishes Thaladex's reproducible retrieval-quality, scale, end-to
   - Stage-2 reranking: OpenVINO `bge-reranker-v2-m3` FP16 on the **Intel Arc 140T iGPU**, served over loopback `POST /v1/rerank` by `benchmarks/external/bench_npu_reranker.py --serve-ov-model`
 - **Optional LLM sidekick (E2E evaluation only)**: discrete NVIDIA RTX 3060 12GB running `Qwen3-8B-Q4_K_M` through an OpenAI-compatible `/v1/chat/completions` server, used strictly as the Answer and Judge LLM
 - **Runners**: Python 3.14 standard library only (`benchmarks/run_benchmarks.py`, `benchmarks/prod_stress.py`, `benchmarks/external/*.py`)
-- **v0.3 Workspace Rust Tests**: **`155 passed, 0 failed, 3 ignored`**, `0` clippy warnings (`-D warnings`), `#![forbid(unsafe_code)]` (the ignored tests are heavy opt-in release stress benchmarks such as the 1M x 384d disk ANN run)
+- **v0.3 Workspace Rust Tests**: **`170 passed, 0 failed, 3 ignored`**, `0` clippy warnings (`-D warnings`), `#![forbid(unsafe_code)]` (the ignored tests are heavy opt-in release stress benchmarks such as the 1M x 384d disk ANN run)
 - **v0.2 baseline**: `124 passed, 0 failed, 2 ignored` (`51` unit + `60` integration + `5` production chaos + `8` feature tests)
 
 ## 2. v0.3 Verified Benchmarks
@@ -141,7 +141,7 @@ All **4/4** live binary production gates passed against the v0.3 release binary 
 | Dual-Backend Failover & Offline Degradation | **PASS** | Mock loopback endpoints: primary hybrid (`4` hits) -> secondary failover hybrid (`3` hits) -> offline `keyword-only` + `why_empty == embedding_backend_offline` |
 | Adversarial HTTP Chaos Sweep | **PASS** | Oversized `>1 MiB` `413` (`3/3`), malformed JSON `400` (`3/3`), secret redaction `422` (`7/7`, canary never echoed, `0` DB leaks), FTS5 bombs `200` (`3/3`), UI CSP/XSS headers on `/`, `/viewer`, `/folio` (`200`) |
 
-Workspace verification for the same release: **`155 passed, 0 failed, 3 ignored`**, `0` clippy warnings with `-D warnings`.
+Workspace verification for the same release: **`170 passed, 0 failed, 3 ignored`**, `0` clippy warnings with `-D warnings`.
 
 
 ### 2.4B Apples-to-Apples 30B LLM (`Qwen3-30B-A3B`) & Embedder Shootout (`bge-small` NPU vs `bge-m3` 1024d)
@@ -337,3 +337,32 @@ Notes:
 - **The iGPU matches the discrete GPU on the reranker.** `bge-reranker-v2-m3` FP16 on the Arc 140T (`96.9 ms`) is within about 2% of the RTX 3060 (`95.4 ms`) while using zero discrete VRAM, which is why Thaladex places Stage-2 on the iGPU and leaves the discrete GPU entirely to the LLM.
 - **A discrete GPU mainly helps bulk ingest.** The RTX 3060 embeds roughly 10x faster than the NPU in batch mode, useful for one-off re-indexing of large corpora; interactive query latency on the NPU (`16.5 ms`) is already well below reader LLM latency.
 - **Reranking beats bigger embedders on short turns.** In our ablations, adding a Stage-2 cross-encoder to the 33M `bge-small-en-v1.5` embedder improved short conversational-turn retrieval (LoCoMo) more than swapping to 600M-class embedders (`bge-m3`, `Qwen3-Embedding-0.6B`). The 8K-context `bge-m3` did help on long multi-turn sessions (LongMemEval-style), where the 512-token `bge-small` window truncates content.
+
+
+---
+
+## 2.5 v0.3.2 3-Model 5-Way Head-to-Head Shootout (2026-12-01)
+
+Same LoCoMo (`conv-26`, 93 QA including 20 Cat 5 Adversarial) and LongMemEval (`60` QA / `102` sessions) slices, identical strict binary JSON judge (`temperature = 0.0`, `seed = 42`), local NPU embedder (`bge-small-en-v1.5`), and local iGPU reranker (`bge-reranker-v2-m3` FP16).
+
+![Thaladex 3-Model Accuracy](docs/assets/github-bench-3model-accuracy.png)
+
+![Thaladex Efficiency](docs/assets/github-bench-efficiency.png)
+
+### `Qwen3-30B-A3B-Instruct-2507` (`Q4_K_M`, Dual-GPU CUDA 20 GB VRAM)
+| Engine | LoCoMo (93 QA) | Cat 5 No Hallucination | LongMemEval (60 QA) | 2-Bench Avg | Total Ingest | Write LLM Calls | Peak RAM | GPU Avg W |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| **Thaladex v0.3.2** | **70.97%** | **90.0%** | 55.00% | **62.98% (#1)** | **41.7s** | **0** | **14.9 to 20.6 MiB** | **34.8 to 56.2 W** |
+| Mem0 2.2.1 | 70.97% | 80.0% | 51.67% | 61.32% | 101.1 min | 518 | 145.4 to 187.1 MiB | 207.8 to 210.2 W |
+| Qdrant Local | 53.76% | 80.0% | **58.33%** | 56.05% | 33.1s | 0 | 116.4 to 152.0 MiB | 67.2 to 92.6 W |
+| ChromaDB Local | 54.84% | 80.0% | 56.67% | 55.76% | 31.9s | 0 | 120.0 to 160.0 MiB | 74.5 to 105.0 W |
+| 8K Sliding Window | 37.63% | 90.0% | 1.67% | 19.65% | 0.0s | 0 | 30.4 to 54.2 MiB | 76.4 to 158.3 W |
+
+### `Qwen3-30B-A3B-Thinking-2507` (`Q4_K_M`, Dual-GPU CUDA 20 GB VRAM)
+| Engine | LoCoMo (93 QA) | LongMemEval (60 QA) | 2-Bench Avg | Total Ingest | Write LLM Calls | Peak RAM | GPU Avg W |
+| :--- | :---: | :---: | :---: | :---: | :---: | :---: | :---: |
+| **Thaladex v0.3.2** | **39.78%** | **40.00% (#1)** | **39.89% (#1)** | **42.1s** | **0** | **14.8 to 20.6 MiB** | **33.5 to 66.3 W** |
+| Qdrant Local | 39.78% | 36.67% | 38.23% | 33.1s | 0 | 115.2 to 152.1 MiB | 68.3 to 104.4 W |
+| ChromaDB Local | 37.63% | 36.67% | 37.15% | 31.7s | 0 | 120.4 to 161.1 MiB | 77.2 to 95.9 W |
+| 8K Sliding Window | 25.81% | 0.00% | 12.90% | 0.0s | 0 | 30.5 to 54.3 MiB | 88.6 to 146.4 W |
+| Mem0 2.2.1 | 21.51% | 1.67% | 11.59% | **5.99 hours** | 518 | 146.3 to 160.6 MiB | 205.2 W |

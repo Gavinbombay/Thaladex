@@ -60,7 +60,22 @@ All numbers are reproducible with the scripts in [`benchmarks/`](benchmarks/); f
 | Zero-VRAM Stage-2 reranker (Arc 140T iGPU) | `bge-reranker-v2-m3` FP16 `96.9 ms` p50 / 20 docs, LoCoMo R@10 `0.6694` -> `0.7439` |
 | Disk-backed `.tseg` ANN (1M x 384d, NVMe) | `2.34 ms` warm p50, `119.96 MiB` index RAM, `0.9967` Recall@10 |
 | Production chaos (`prod_stress.py`) | 4/4 PASS, `1,702.41 req/s`, `49/49` `SIGKILL` durability, `21.44 MiB` peak RSS |
-| Workspace tests | `155 passed, 0 failed, 3 ignored`, `0` clippy warnings |
+| Workspace tests | `170 passed, 0 failed, 3 ignored`, `0` clippy warnings |
+
+### 3-Model Head-to-Head Shootout (v0.3.2, Zero Write-Time LLM Calls)
+
+![Thaladex 3-Model Accuracy](docs/assets/github-bench-3model-accuracy.png)
+
+![Thaladex Efficiency](docs/assets/github-bench-efficiency.png)
+
+| Model (Same Hardware & Prompts) | Thaladex v0.3.2 | Mem0 2.2.1 | Qdrant Local | ChromaDB Local | 8K Window |
+| :--- | :---: | :---: | :---: | :---: | :---: |
+| **`Qwen3-8B` (2-Bench Avg)** | **46.1% (#1)** | 43.0% | 39.3% | 39.3% | 16.2% |
+| **`Qwen3-30B-A3B-Instruct` (2-Bench Avg)** | **63.0% (#1)** | 61.3% | 56.1% | 55.8% | 19.7% |
+| **`Qwen3-30B-A3B-Thinking` (2-Bench Avg)** | **39.9% (#1)** | 11.6% | 38.2% | 37.2% | 12.9% |
+| **Total Ingest (1,796 turns / 121 sessions)** | **41.7s (0 LLM calls)** | 101.1 min to 5.99 hr (518 LLM calls) | 33.1s (0) | 31.9s (0) | 0s |
+| **Peak Process RAM (RSS)** | **14.9 to 20.6 MiB** | 145.4 to 187.1 MiB | 116.4 to 152.0 MiB | 120.0 to 160.0 MiB | 54.2 MiB |
+| **Measured GPU Power Draw (Ingest + Search)** | **34.8 to 56.2 W** | 205.2 to 210.2 W | 67.2 to 104.4 W | 74.5 to 105.0 W | 76.4 to 158.3 W |
 
 The E2E runs pair the zero-VRAM memory path with a local `Qwen3-8B-Q4_K_M` reader and judge on a discrete RTX 3060 12GB. Retrieval recall reaches `0.96` to `1.00` on several categories where answer accuracy stays low, so the 8B reader, not retrieval, is the main ceiling; rerun with any stronger model via `--llm-url`.
 
