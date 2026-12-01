@@ -60,7 +60,7 @@ pub fn frontmatter(text: &str) -> anyhow::Result<(Frontmatter, usize)> {
     };
     let end = end + 1;
     let metadata = serde_yaml::from_str(&lines[1..end].join("\n")).unwrap_or_else(|error| {
-        eprintln!("Warning: invalid YAML frontmatter; using default metadata: {error}");
+        crate::log::warn("chunk", format_args!("invalid YAML frontmatter; using default metadata: {error}"));
         Frontmatter::default()
     });
     Ok((metadata, end + 1))

@@ -11,7 +11,6 @@ use crate::{
 use anyhow::{Context, Result, bail, ensure};
 use fs2::FileExt;
 use serde_json::{Value, json};
-use std::collections::HashSet;
 use std::io::Write;
 
 pub fn tools() -> Value {
@@ -171,7 +170,9 @@ pub fn tools() -> Value {
                     "include_scenes": {"type": "boolean", "default": true},
                     "include_trajectories": {"type": "boolean", "default": true},
                     "max_candidates": {"type": "integer", "minimum": 1, "maximum": compiler::MAX_CANDIDATES_CAP, "default": compiler::DEFAULT_MAX_CANDIDATES},
-                    "pack_format": {"type": "string", "enum": ["json", "markdown", "xml"], "default": "markdown"}
+                    "expand_neighbors": {"type": "boolean", "default": true},
+                    "max_per_episode": {"type": "integer", "minimum": 0},
+                    "pack_format": {"type": "string", "enum": ["compact", "json", "markdown", "xml"], "default": "markdown"}
                 },
                 "required": ["query"],
                 "additionalProperties": false
@@ -356,6 +357,10 @@ fn attach_memory_search(
         .get("auto_temporal")
         .and_then(Value::as_bool)
         .unwrap_or(false);
+    let expand_neighbors = args
+        .get("expand_neighbors")
+        .and_then(Value::as_bool)
+        .unwrap_or(false);
     if let Some(l) = layer {
         memory::validate_label(l, "layer")?;
     }
@@ -389,7 +394,8 @@ fn attach_memory_search(
         .as_deref()
         .is_some_and(|ep| !ep.trim().is_empty());
     let fetch_limit = if rerank_enabled {
-        limit.saturating_mul(3).clamp(10, 60)
+        let target = config.rerank_candidates.unwrap_or(24).clamp(5, 60);
+        target.max(limit).min(60)
     } else {
         limit
     };
@@ -425,43 +431,44 @@ fn attach_memory_search(
             .as_deref()
             .filter(|s| !s.trim().is_empty())
             .unwrap_or("bge-reranker");
+        let doc_count = docs.len();
         if let Some(ranked) = crate::rerank::rerank_documents(
             config,
             config.rerank_endpoint.as_deref(),
             model,
             query,
             &docs,
-            limit,
+            doc_count,
         ) {
-            let mut reordered = Vec::with_capacity(limit.min(mem_hits.len()));
-            let mut used = HashSet::with_capacity(ranked.len());
-            for cand in ranked {
-                if reordered.len() >= limit {
-                    break;
-                }
-                if used.insert(cand.index) {
-                    let mut item = mem_hits[cand.index].clone();
-                    if let Some(map) = item.as_object_mut() {
-                        map.insert("rerank_score".to_string(), json!(cand.score));
-                    }
-                    reordered.push(item);
-                }
-            }
-            for (idx, item) in mem_hits.iter().enumerate() {
-                if reordered.len() >= limit {
-                    break;
-                }
-                if used.insert(idx) {
-                    reordered.push(item.clone());
-                }
-            }
-            mem_hits = reordered;
+            // Blend normalized Stage-1 RRF with normalized Stage-2 rerank scores so the
+            // cross-encoder refines, rather than overwrites, hybrid retrieval order.
+            mem_hits = memory::blend_rerank_scores(mem_hits, &ranked, config.rerank_blend_weight());
+            mem_hits.truncate(limit);
             memory_reranked = true;
         } else {
             mem_hits.truncate(limit);
         }
     } else {
         mem_hits.truncate(limit);
+    }
+
+    if expand_neighbors {
+        for hit in &mut mem_hits {
+            if hit.get("record_type").and_then(Value::as_str) == Some("fact")
+                && let Some(fid) = hit.get("id").and_then(Value::as_i64)
+                && let Some(ep_id) = hit.get("episode_id").and_then(Value::as_i64)
+                && let Ok((prev, next)) =
+                    store.episode_neighbor_facts(ep_id, fid, layer, corpus, as_of)
+                && let Some(obj) = hit.as_object_mut()
+            {
+                if let Some(p) = prev {
+                    obj.insert("context_before".into(), json!(p.statement));
+                }
+                if let Some(n) = next {
+                    obj.insert("context_after".into(), json!(n.statement));
+                }
+            }
+        }
     }
 
     let audit_query = if crate::redaction::check_secrets(query).is_err() {
@@ -923,7 +930,7 @@ pub fn dispatch(config: &Config, request: &Value) -> Option<Value> {
                     json!({"content":[{"type":"text","text":value.to_string()}],"isError":false})
                 }
                 Err(error) => {
-                    eprintln!("MCP tool failed: {error:#}");
+                    crate::log::error("mcp", format_args!("MCP tool failed: {error:#}"));
                     let msg = if memory::is_redaction_blocked(&error).is_some() {
                         "REDACTION_BLOCKED: Content blocked by secret redaction policy."
                     } else if memory::is_version_conflict(&error).is_some() {

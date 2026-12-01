@@ -11,6 +11,7 @@ pub mod embedding;
 pub mod http;
 pub mod index;
 pub mod ledger;
+pub mod log;
 pub mod mcp;
 pub mod memory;
 pub mod ppr;

@@ -478,22 +478,35 @@ fn build_with_lock(config: &Config, wait: bool) -> Result<Index> {
                 )?,
             ),
         };
-        for chunk in &mut page_chunks {
-            chunk.vector = cached
+        let mut uncached_indices: Vec<usize> = Vec::new();
+        let mut uncached_texts: Vec<String> = Vec::new();
+        for (ci, chunk) in page_chunks.iter_mut().enumerate() {
+            if let Some(hit) = cached
                 .get(chunk.digest.as_str())
                 .and_then(|v| *v)
                 .filter(|v| Some(v.len()) == dimension)
                 .cloned()
-                .or_else(|| {
-                    let contextual = crate::chunk::contextual_breadcrumb(
-                        &chunk.path,
-                        &chunk.heading_path,
-                        &chunk.text,
-                    );
-                    embedder.embed(&contextual, dimension)
-                });
-            if dimension.is_none() {
-                dimension = chunk.vector.as_ref().map(Vec::len);
+            {
+                chunk.vector = Some(hit);
+            } else {
+                uncached_indices.push(ci);
+                uncached_texts.push(crate::chunk::contextual_breadcrumb(
+                    &chunk.path,
+                    &chunk.heading_path,
+                    &chunk.text,
+                ));
+            }
+        }
+        if !uncached_texts.is_empty() {
+            let refs: Vec<&str> = uncached_texts.iter().map(String::as_str).collect();
+            let embedded = embedder.embed_batch(&refs, dimension);
+            for (ci, maybe_vec) in uncached_indices.into_iter().zip(embedded) {
+                if let Some(vec) = maybe_vec {
+                    if dimension.is_none() {
+                        dimension = Some(vec.len());
+                    }
+                    page_chunks[ci].vector = Some(vec);
+                }
             }
         }
         let vector = page_chunks.first().and_then(|c| c.vector.clone());

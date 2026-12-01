@@ -53,6 +53,12 @@ pub struct Config {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rerank_model: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rerank_candidates: Option<usize>,
+    /// Weight of the normalized Stage-2 rerank score when blending with the
+    /// normalized Stage-1 hybrid RRF score (`0.0..=1.0`, default `0.65`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rerank_blend_weight: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub llm_endpoint: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub llm_model: Option<String>,
@@ -89,6 +95,8 @@ impl Default for Config {
             http_request_timeout_secs: default_http_request_timeout_secs(),
             rerank_endpoint: None,
             rerank_model: None,
+            rerank_candidates: None,
+            rerank_blend_weight: None,
             llm_endpoint: None,
             llm_model: None,
             llm_api_key_env: None,
@@ -124,6 +132,13 @@ pub fn default_overlap() -> usize {
     20
 }
 impl Config {
+    /// Effective RRF + rerank blend weight (`rerank_blend_weight`, default `0.65`).
+    pub fn rerank_blend_weight(&self) -> f64 {
+        self.rerank_blend_weight
+            .filter(|w| w.is_finite())
+            .map_or(crate::memory::DEFAULT_RERANK_BLEND_WEIGHT, |w| w.clamp(0.0, 1.0))
+    }
+
     pub(crate) fn absolute_code_roots(&self) -> Result<Vec<PathBuf>> {
         let mut roots = self
             .code_roots
@@ -294,6 +309,18 @@ impl Config {
         if let Some(ref endpoint) = self.rerank_endpoint {
             self.validate_rerank_endpoint(endpoint)?;
         }
+        if let Some(cands) = self.rerank_candidates {
+            ensure!(
+                (1..=60).contains(&cands),
+                "rerank_candidates must be between 1 and 60"
+            );
+        }
+        if let Some(w) = self.rerank_blend_weight {
+            ensure!(
+                w.is_finite() && (0.0..=1.0).contains(&w),
+                "rerank_blend_weight must be a finite number between 0.0 and 1.0"
+            );
+        }
         if let Some(ref endpoint) = self.llm_endpoint {
             self.validate_chat_endpoint(endpoint)?;
         }
@@ -424,5 +451,25 @@ bind = "127.0.0.1:5890"
         let bad_src = format!("{base}\nmcp_profile = \"minimal\"\n");
         let bad = toml::from_str::<Config>(&bad_src);
         assert!(bad.is_err());
+    }
+
+    #[test]
+    fn rerank_blend_weight_defaults_validates_and_clamps() {
+        let mut cfg = Config::default();
+        assert!((cfg.rerank_blend_weight() - 0.65).abs() < 1e-12);
+        assert!(cfg.validate().is_ok());
+        for ok in [0.0, 0.35, 1.0] {
+            cfg.rerank_blend_weight = Some(ok);
+            assert!(cfg.validate().is_ok(), "{ok} should validate");
+            assert!((cfg.rerank_blend_weight() - ok).abs() < 1e-12);
+        }
+        for bad in [-0.01, 1.01, f64::NAN, f64::INFINITY] {
+            cfg.rerank_blend_weight = Some(bad);
+            assert!(cfg.validate().is_err(), "{bad} should be rejected");
+        }
+        cfg.rerank_blend_weight = Some(f64::NAN);
+        assert!((cfg.rerank_blend_weight() - 0.65).abs() < 1e-12);
+        cfg.rerank_blend_weight = Some(3.0);
+        assert!((cfg.rerank_blend_weight() - 1.0).abs() < 1e-12);
     }
 }

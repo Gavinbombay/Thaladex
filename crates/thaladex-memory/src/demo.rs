@@ -240,6 +240,7 @@ endpoints = []
 # Optional Stage-2 cross-encoder reranker (loopback by default):
 # rerank_endpoint = "http://127.0.0.1:5820/v1/rerank"
 # rerank_model = "bge-reranker-v2-m3"
+# rerank_blend_weight = 0.65   # 0.65 * rerank_norm + 0.35 * rrf_norm
 
 # Optional local chat endpoint for OpenIE fact extraction & sleep reflection:
 # llm_endpoint = "http://127.0.0.1:11434/v1/chat/completions"

@@ -1,6 +1,6 @@
 use crate::config::Config;
 use crate::memory::canonical_utc_rfc3339;
-use chrono::{NaiveDate, TimeZone, Utc};
+use chrono::{Datelike, Duration, NaiveDate, TimeZone, Utc, Weekday};
 use serde::{Deserialize, Serialize};
 use serde_json::json;
 use std::io::Read;
@@ -141,6 +141,30 @@ fn call_chat_completion(
     if config.validate_chat_endpoint(endpoint).is_err() {
         return None;
     }
+    let result = call_chat_completion_inner(
+        config,
+        endpoint,
+        system_prompt,
+        user_prompt,
+        max_tokens,
+        json_mode,
+    );
+    crate::embedding::record_sidecar_health(
+        &config.state_root,
+        crate::embedding::SidecarKind::Llm,
+        result.is_some(),
+    );
+    result
+}
+
+fn call_chat_completion_inner(
+    config: &Config,
+    endpoint: &str,
+    system_prompt: &str,
+    user_prompt: &str,
+    max_tokens: u32,
+    json_mode: bool,
+) -> Option<String> {
     let _permit = crate::embedding::try_query_permit(&config.state_root).ok()?;
     let client = shared_client()?;
     let model = config
@@ -557,6 +581,548 @@ pub fn parse_temporal_hint(query: &str) -> Option<TemporalHint> {
     None
 }
 
+
+/// A deterministic calendar date resolved from a relative temporal phrase
+/// anchored against a fact's `valid_from` timestamp (zero LLM calls).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ResolvedRelativeDate {
+    pub phrase: String,
+    pub iso_date: String,
+    pub readable: String,
+}
+
+fn month_full_name(month: u32) -> &'static str {
+    match month {
+        1 => "January",
+        2 => "February",
+        3 => "March",
+        4 => "April",
+        5 => "May",
+        6 => "June",
+        7 => "July",
+        8 => "August",
+        9 => "September",
+        10 => "October",
+        11 => "November",
+        12 => "December",
+        _ => "",
+    }
+}
+
+fn format_readable_date(d: NaiveDate) -> String {
+    format!("{} {}, {}", month_full_name(d.month()), d.day(), d.year())
+}
+
+fn parse_weekday_name(tok: &str) -> Option<Weekday> {
+    match tok {
+        "monday" | "mon" => Some(Weekday::Mon),
+        "tuesday" | "tue" | "tues" => Some(Weekday::Tue),
+        "wednesday" | "wed" => Some(Weekday::Wed),
+        "thursday" | "thu" | "thur" | "thurs" => Some(Weekday::Thu),
+        "friday" | "fri" => Some(Weekday::Fri),
+        "saturday" | "sat" => Some(Weekday::Sat),
+        "sunday" | "sun" => Some(Weekday::Sun),
+        _ => None,
+    }
+}
+
+fn parse_small_count(tok: &str) -> Option<i64> {
+    if let Ok(n) = tok.parse::<i64>() {
+        return (1..=365).contains(&n).then_some(n);
+    }
+    match tok {
+        "a" | "an" | "one" => Some(1),
+        "two" | "couple" => Some(2),
+        "three" => Some(3),
+        "four" => Some(4),
+        "five" => Some(5),
+        "six" => Some(6),
+        "seven" => Some(7),
+        "eight" => Some(8),
+        "nine" => Some(9),
+        "ten" => Some(10),
+        "eleven" => Some(11),
+        "twelve" => Some(12),
+        _ => None,
+    }
+}
+
+fn shift_year_month(year: i32, month: u32, delta_months: i32) -> Option<(i32, u32)> {
+    let total = year.checked_mul(12)?.checked_add((month as i32) - 1)?.checked_add(delta_months)?;
+    let new_year = total.div_euclid(12);
+    let new_month = (total.rem_euclid(12) + 1) as u32;
+    (1900..=2100).contains(&new_year).then_some((new_year, new_month))
+}
+
+fn parse_anchor_naive_date(anchor_rfc3339: &str) -> Option<NaiveDate> {
+    let s = anchor_rfc3339.trim();
+    if s.len() < 10 {
+        return None;
+    }
+    parse_iso_date(&s[..10])
+}
+
+fn push_unique_date(
+    out: &mut Vec<ResolvedRelativeDate>,
+    phrase: String,
+    iso_date: String,
+    readable: String,
+) {
+    if out.len() >= 8 {
+        return;
+    }
+    if !out.iter().any(|x| x.iso_date == iso_date && x.phrase == phrase) {
+        out.push(ResolvedRelativeDate {
+            phrase,
+            iso_date,
+            readable,
+        });
+    }
+}
+
+/// Resolve deterministic relative date expressions inside `statement` against
+/// `anchor_rfc3339` (the fact's `valid_from` session timestamp). Pure Rust,
+/// zero LLM calls, safe on arbitrary user text.
+pub fn resolve_relative_dates(statement: &str, anchor_rfc3339: &str) -> Vec<ResolvedRelativeDate> {
+    let Some(anchor) = parse_anchor_naive_date(anchor_rfc3339) else {
+        return Vec::new();
+    };
+    let tokens: Vec<String> = statement
+        .split_whitespace()
+        .map(|w| clean_token(w).to_ascii_lowercase())
+        .filter(|w| !w.is_empty())
+        .collect();
+    if tokens.is_empty() {
+        return Vec::new();
+    }
+
+    let mut out: Vec<ResolvedRelativeDate> = Vec::new();
+    let mut i = 0usize;
+    while i < tokens.len() {
+        let t0 = tokens[i].as_str();
+        let t1 = tokens.get(i + 1).map(String::as_str);
+        let t2 = tokens.get(i + 2).map(String::as_str);
+        let t3 = tokens.get(i + 3).map(String::as_str);
+
+        // "day before yesterday"
+        if t0 == "day" && t1 == Some("before") && t2 == Some("yesterday") {
+            let d = anchor - Duration::days(2);
+            push_unique_date(
+                &mut out,
+                "day before yesterday".into(),
+                d.format("%Y-%m-%d").to_string(),
+                format_readable_date(d),
+            );
+            i += 3;
+            continue;
+        }
+        // "day after tomorrow"
+        if t0 == "day" && t1 == Some("after") && t2 == Some("tomorrow") {
+            let d = anchor + Duration::days(2);
+            push_unique_date(
+                &mut out,
+                "day after tomorrow".into(),
+                d.format("%Y-%m-%d").to_string(),
+                format_readable_date(d),
+            );
+            i += 3;
+            continue;
+        }
+        // "yesterday"
+        if t0 == "yesterday" {
+            let d = anchor - Duration::days(1);
+            push_unique_date(
+                &mut out,
+                "yesterday".into(),
+                d.format("%Y-%m-%d").to_string(),
+                format_readable_date(d),
+            );
+            i += 1;
+            continue;
+        }
+        // "tomorrow"
+        if t0 == "tomorrow" {
+            let d = anchor + Duration::days(1);
+            push_unique_date(
+                &mut out,
+                "tomorrow".into(),
+                d.format("%Y-%m-%d").to_string(),
+                format_readable_date(d),
+            );
+            i += 1;
+            continue;
+        }
+        // "today" / "tonight" / "this morning|afternoon|evening"
+        if t0 == "today" || t0 == "tonight" {
+            push_unique_date(
+                &mut out,
+                t0.into(),
+                anchor.format("%Y-%m-%d").to_string(),
+                format_readable_date(anchor),
+            );
+            i += 1;
+            continue;
+        }
+        if t0 == "this" && matches!(t1, Some("morning" | "afternoon" | "evening")) {
+            let phrase = format!("this {}", t1.unwrap_or(""));
+            push_unique_date(
+                &mut out,
+                phrase,
+                anchor.format("%Y-%m-%d").to_string(),
+                format_readable_date(anchor),
+            );
+            i += 2;
+            continue;
+        }
+        // "this past <weekday>"
+        if t0 == "this" && t1 == Some("past")
+            && let Some(wd) = t2.and_then(parse_weekday_name)
+        {
+            let cur = anchor.weekday().num_days_from_monday() as i64;
+            let tgt = wd.num_days_from_monday() as i64;
+            let mut back = (cur - tgt).rem_euclid(7);
+            if back == 0 {
+                back = 7;
+            }
+            let d = anchor - Duration::days(back);
+            push_unique_date(
+                &mut out,
+                format!("this past {}", t2.unwrap_or("")),
+                d.format("%Y-%m-%d").to_string(),
+                format_readable_date(d),
+            );
+            i += 3;
+            continue;
+        }
+        // "last <unit|weekday>" / "past <weekday>"
+        if t0 == "last" || t0 == "past" {
+            if let Some(wd) = t1.and_then(parse_weekday_name) {
+                let cur = anchor.weekday().num_days_from_monday() as i64;
+                let tgt = wd.num_days_from_monday() as i64;
+                let mut back = (cur - tgt).rem_euclid(7);
+                if back == 0 {
+                    back = 7;
+                }
+                let d = anchor - Duration::days(back);
+                push_unique_date(
+                    &mut out,
+                    format!("{t0} {}", t1.unwrap_or("")),
+                    d.format("%Y-%m-%d").to_string(),
+                    format_readable_date(d),
+                );
+                i += 2;
+                continue;
+            }
+            if t0 == "last" {
+                match t1 {
+                    Some("week") => {
+                        let d = anchor - Duration::days(7);
+                        push_unique_date(
+                            &mut out,
+                            "last week".into(),
+                            d.format("%Y-%m-%d").to_string(),
+                            format!("week of {}", format_readable_date(d)),
+                        );
+                        i += 2;
+                        continue;
+                    }
+                    Some("month") => {
+                        if let Some((y, m)) = shift_year_month(anchor.year(), anchor.month(), -1) {
+                            push_unique_date(
+                                &mut out,
+                                "last month".into(),
+                                format!("{y:04}-{m:02}"),
+                                format!("{} {y}", month_full_name(m)),
+                            );
+                        }
+                        i += 2;
+                        continue;
+                    }
+                    Some("year") => {
+                        let y = anchor.year() - 1;
+                        if (1900..=2100).contains(&y) {
+                            push_unique_date(
+                                &mut out,
+                                "last year".into(),
+                                format!("{y:04}"),
+                                format!("{y}"),
+                            );
+                        }
+                        i += 2;
+                        continue;
+                    }
+                    _ => {}
+                }
+            }
+        }
+        // "next <unit|weekday>"
+        if t0 == "next" {
+            if let Some(wd) = t1.and_then(parse_weekday_name) {
+                let cur = anchor.weekday().num_days_from_monday() as i64;
+                let tgt = wd.num_days_from_monday() as i64;
+                let mut fwd = (tgt - cur).rem_euclid(7);
+                if fwd == 0 {
+                    fwd = 7;
+                }
+                let d = anchor + Duration::days(fwd);
+                push_unique_date(
+                    &mut out,
+                    format!("next {}", t1.unwrap_or("")),
+                    d.format("%Y-%m-%d").to_string(),
+                    format_readable_date(d),
+                );
+                i += 2;
+                continue;
+            }
+            match t1 {
+                Some("week") => {
+                    let d = anchor + Duration::days(7);
+                    push_unique_date(
+                        &mut out,
+                        "next week".into(),
+                        d.format("%Y-%m-%d").to_string(),
+                        format!("week of {}", format_readable_date(d)),
+                    );
+                    i += 2;
+                    continue;
+                }
+                Some("month") => {
+                    if let Some((y, m)) = shift_year_month(anchor.year(), anchor.month(), 1) {
+                        push_unique_date(
+                            &mut out,
+                            "next month".into(),
+                            format!("{y:04}-{m:02}"),
+                            format!("{} {y}", month_full_name(m)),
+                        );
+                    }
+                    i += 2;
+                    continue;
+                }
+                Some("year") => {
+                    let y = anchor.year() + 1;
+                    if (1900..=2100).contains(&y) {
+                        push_unique_date(
+                            &mut out,
+                            "next year".into(),
+                            format!("{y:04}"),
+                            format!("{y}"),
+                        );
+                    }
+                    i += 2;
+                    continue;
+                }
+                _ => {}
+            }
+        }
+        // "couple of <unit> ago"
+        if t0 == "couple" && t1 == Some("of") && t3 == Some("ago") {
+            match t2 {
+                Some("days") => {
+                    let d = anchor - Duration::days(2);
+                    push_unique_date(
+                        &mut out,
+                        "couple of days ago".into(),
+                        d.format("%Y-%m-%d").to_string(),
+                        format_readable_date(d),
+                    );
+                    i += 4;
+                    continue;
+                }
+                Some("weeks") => {
+                    let d = anchor - Duration::days(14);
+                    push_unique_date(
+                        &mut out,
+                        "couple of weeks ago".into(),
+                        d.format("%Y-%m-%d").to_string(),
+                        format_readable_date(d),
+                    );
+                    i += 4;
+                    continue;
+                }
+                Some("months") => {
+                    if let Some((y, m)) = shift_year_month(anchor.year(), anchor.month(), -2) {
+                        push_unique_date(
+                            &mut out,
+                            "couple of months ago".into(),
+                            format!("{y:04}-{m:02}"),
+                            format!("{} {y}", month_full_name(m)),
+                        );
+                    }
+                    i += 4;
+                    continue;
+                }
+                Some("years") => {
+                    let y = anchor.year() - 2;
+                    if (1900..=2100).contains(&y) {
+                        push_unique_date(
+                            &mut out,
+                            "couple of years ago".into(),
+                            format!("{y:04}"),
+                            format!("{y}"),
+                        );
+                    }
+                    i += 4;
+                    continue;
+                }
+                _ => {}
+            }
+        }
+        // "<N> <day|week|month|year>(s) ago"
+        if let Some(n) = parse_small_count(t0)
+            && t2 == Some("ago")
+        {
+            match t1 {
+                Some("day" | "days") => {
+                    let d = anchor - Duration::days(n);
+                    push_unique_date(
+                        &mut out,
+                        format!("{t0} {} ago", t1.unwrap_or("")),
+                        d.format("%Y-%m-%d").to_string(),
+                        format_readable_date(d),
+                    );
+                    i += 3;
+                    continue;
+                }
+                Some("week" | "weeks") => {
+                    let d = anchor - Duration::days(n * 7);
+                    push_unique_date(
+                        &mut out,
+                        format!("{t0} {} ago", t1.unwrap_or("")),
+                        d.format("%Y-%m-%d").to_string(),
+                        format_readable_date(d),
+                    );
+                    i += 3;
+                    continue;
+                }
+                Some("month" | "months") => {
+                    if let Some((y, m)) = shift_year_month(anchor.year(), anchor.month(), -(n as i32)) {
+                        push_unique_date(
+                            &mut out,
+                            format!("{t0} {} ago", t1.unwrap_or("")),
+                            format!("{y:04}-{m:02}"),
+                            format!("{} {y}", month_full_name(m)),
+                        );
+                    }
+                    i += 3;
+                    continue;
+                }
+                Some("year" | "years") => {
+                    let y = anchor.year() - (n as i32);
+                    if (1900..=2100).contains(&y) {
+                        push_unique_date(
+                            &mut out,
+                            format!("{t0} {} ago", t1.unwrap_or("")),
+                            format!("{y:04}"),
+                            format!("{y}"),
+                        );
+                    }
+                    i += 3;
+                    continue;
+                }
+                _ => {}
+            }
+        }
+        // "in <N> <day|week|month|year>(s)"
+        if t0 == "in"
+            && let Some(n) = t1.and_then(parse_small_count)
+        {
+            match t2 {
+                Some("day" | "days") => {
+                    let d = anchor + Duration::days(n);
+                    push_unique_date(
+                        &mut out,
+                        format!("in {} {}", t1.unwrap_or(""), t2.unwrap_or("")),
+                        d.format("%Y-%m-%d").to_string(),
+                        format_readable_date(d),
+                    );
+                    i += 3;
+                    continue;
+                }
+                Some("week" | "weeks") => {
+                    let d = anchor + Duration::days(n * 7);
+                    push_unique_date(
+                        &mut out,
+                        format!("in {} {}", t1.unwrap_or(""), t2.unwrap_or("")),
+                        d.format("%Y-%m-%d").to_string(),
+                        format_readable_date(d),
+                    );
+                    i += 3;
+                    continue;
+                }
+                Some("month" | "months") => {
+                    if let Some((y, m)) = shift_year_month(anchor.year(), anchor.month(), n as i32) {
+                        push_unique_date(
+                            &mut out,
+                            format!("in {} {}", t1.unwrap_or(""), t2.unwrap_or("")),
+                            format!("{y:04}-{m:02}"),
+                            format!("{} {y}", month_full_name(m)),
+                        );
+                    }
+                    i += 3;
+                    continue;
+                }
+                Some("year" | "years") => {
+                    let y = anchor.year() + (n as i32);
+                    if (1900..=2100).contains(&y) {
+                        push_unique_date(
+                            &mut out,
+                            format!("in {} {}", t1.unwrap_or(""), t2.unwrap_or("")),
+                            format!("{y:04}"),
+                            format!("{y}"),
+                        );
+                    }
+                    i += 3;
+                    continue;
+                }
+                _ => {}
+            }
+        }
+        i += 1;
+    }
+    out
+}
+
+/// Compact human-readable date annotation appended at read/compile time when a
+/// fact contains relative date expressions, leaving stored statements verbatim.
+pub fn format_resolved_date_note(statement: &str, anchor_rfc3339: &str) -> Option<String> {
+    let resolved = resolve_relative_dates(statement, anchor_rfc3339);
+    if resolved.is_empty() {
+        return None;
+    }
+    let parts: Vec<String> = resolved
+        .into_iter()
+        .map(|r| {
+            if r.readable == r.iso_date {
+                format!("{} = {}", r.phrase, r.readable)
+            } else {
+                format!("{} = {} ({})", r.phrase, r.readable, r.iso_date)
+            }
+        })
+        .collect();
+    Some(format!("[resolved dates: {}]", parts.join("; ")))
+}
+
+/// Text indexed into `facts_fts`: original verbatim statement plus any
+/// resolved calendar dates so lexical search for "May 7 2023" matches a turn
+/// that originally said "yesterday" on May 8, 2023.
+pub fn fts_date_enrichment(statement: &str, anchor_rfc3339: &str) -> String {
+    let resolved = resolve_relative_dates(statement, anchor_rfc3339);
+    if resolved.is_empty() {
+        return statement.to_string();
+    }
+    let mut enriched = String::with_capacity(statement.len() + 64);
+    enriched.push_str(statement);
+    for r in resolved {
+        enriched.push(' ');
+        enriched.push_str(&r.iso_date);
+        if r.readable != r.iso_date {
+            enriched.push(' ');
+            enriched.push_str(&r.readable);
+        }
+    }
+    enriched
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -698,5 +1264,36 @@ mod tests {
         assert_eq!(refl.reflections[0].layer.as_deref(), Some("procedural"));
 
         handle.join().unwrap();
+    }
+
+    #[test]
+    fn resolve_relative_dates_handles_days_weeks_months_years_and_weekdays() {
+        // Anchor: Monday, May 8, 2023
+        let anchor = "2023-05-08T13:56:00Z";
+        let r1 = resolve_relative_dates("I went to the support group yesterday and painted the day before yesterday.", anchor);
+        assert_eq!(r1.len(), 2);
+        assert_eq!(r1[0].phrase, "yesterday");
+        assert_eq!(r1[0].iso_date, "2023-05-07");
+        assert_eq!(r1[0].readable, "May 7, 2023");
+        assert_eq!(r1[1].phrase, "day before yesterday");
+        assert_eq!(r1[1].iso_date, "2023-05-06");
+
+        let r2 = resolve_relative_dates("We met last Friday, moved 3 days ago, and visited last month and last year.", anchor);
+        assert!(r2.iter().any(|x| x.phrase == "last friday" && x.iso_date == "2023-05-05"));
+        assert!(r2.iter().any(|x| x.phrase == "3 days ago" && x.iso_date == "2023-05-05"));
+        assert!(r2.iter().any(|x| x.phrase == "last month" && x.iso_date == "2023-04" && x.readable == "April 2023"));
+        assert!(r2.iter().any(|x| x.phrase == "last year" && x.iso_date == "2022"));
+
+        // Leap year & month boundary check: March 1, 2024 - 1 day = Feb 29, 2024
+        let r3 = resolve_relative_dates("Finished yesterday and starting tomorrow, plus in 2 weeks.", "2024-03-01T09:00:00Z");
+        assert!(r3.iter().any(|x| x.phrase == "yesterday" && x.iso_date == "2024-02-29"));
+        assert!(r3.iter().any(|x| x.phrase == "tomorrow" && x.iso_date == "2024-03-02"));
+        assert!(r3.iter().any(|x| x.phrase == "in 2 weeks" && x.iso_date == "2024-03-15"));
+
+        let enriched = fts_date_enrichment("I ran a 5K yesterday.", anchor);
+        assert!(enriched.contains("2023-05-07"));
+        assert!(enriched.contains("May 7, 2023"));
+        let note = format_resolved_date_note("I ran a 5K yesterday.", anchor).unwrap();
+        assert!(note.contains("yesterday = May 7, 2023 (2023-05-07)"));
     }
 }

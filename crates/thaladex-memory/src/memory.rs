@@ -1225,7 +1225,9 @@ impl MemoryStore {
         conn.busy_timeout(Duration::from_millis(5_000))?;
         conn.execute_batch(
             "PRAGMA foreign_keys = ON;
-             PRAGMA synchronous = NORMAL;",
+             PRAGMA synchronous = NORMAL;
+             PRAGMA temp_store = MEMORY;
+             PRAGMA cache_size = -16000;",
         )?;
 
         let user_version: i64 = conn.query_row("PRAGMA user_version", [], |r| r.get(0))?;
@@ -1624,6 +1626,65 @@ impl MemoryStore {
             crate::ann::AnnRegistry::update_fingerprint(&self.db_path, vec.len(), "", fp);
         }
         Ok(())
+    }
+
+    /// Write multiple record vectors in one atomic SQLite transaction and
+    /// refresh the in-memory ANN registry once at the end.
+    pub fn set_vectors_batch(&self, items: &[(&str, i64, &str, &[f32])]) -> Result<usize> {
+        if items.is_empty() {
+            return Ok(0);
+        }
+        for &(record_type, _, model, vec) in items {
+            ensure!(
+                matches!(record_type, "episode" | "fact"),
+                "record_type must be episode or fact"
+            );
+            ensure!(!model.trim().is_empty(), "model must not be empty");
+            ensure!(
+                !vec.is_empty() && vec.iter().all(|x| x.is_finite()),
+                "vector must be non-empty and finite"
+            );
+        }
+        let tx = self.begin_immediate_tx()?;
+        {
+            let mut stmt = tx.prepare(
+                "INSERT OR REPLACE INTO memory_vectors(record_type, record_id, model, dim, vector)
+                 VALUES (?1, ?2, ?3, ?4, ?5)",
+            )?;
+            for &(record_type, record_id, model, vec) in items {
+                let blob = encode_vector(vec);
+                stmt.execute(params![
+                    record_type,
+                    record_id,
+                    model.trim(),
+                    vec.len() as i64,
+                    blob
+                ])?;
+            }
+        }
+        tx.commit()?;
+        let mut dims_seen: HashSet<usize> = HashSet::new();
+        for &(record_type, record_id, _, vec) in items {
+            let key_type = if record_type == "episode" {
+                crate::ann::RECORD_TYPE_EPISODE
+            } else {
+                crate::ann::RECORD_TYPE_FACT
+            };
+            crate::ann::AnnRegistry::upsert_if_loaded(
+                &self.db_path,
+                vec.len(),
+                "",
+                (key_type, record_id),
+                vec,
+            );
+            dims_seen.insert(vec.len());
+        }
+        for dim in dims_seen {
+            if let Ok(fp) = self.vector_fingerprint(dim as i64) {
+                crate::ann::AnnRegistry::update_fingerprint(&self.db_path, dim, "", fp);
+            }
+        }
+        Ok(items.len())
     }
 
     fn vector_fingerprint(&self, dim: i64) -> Result<(i64, i64, i64)> {
@@ -2039,7 +2100,6 @@ impl MemoryStore {
         }
         let mut expected_dim = self.model_dimension(model);
         let mut embedded = 0usize;
-        let mut consecutive_failures = 0usize;
 
         let missing_episodes: Vec<(i64, String, String)> = {
             let mut stmt = self.conn.prepare(
@@ -2057,18 +2117,28 @@ impl MemoryStore {
             .collect::<std::result::Result<Vec<_>, _>>()?
         };
 
-        for (id, title, content) in missing_episodes {
-            let text = format!("{title}\n{content}");
-            if let Some(vec) = embedder.embed(&text, expected_dim) {
-                expected_dim = Some(vec.len());
-                self.set_vector("episode", id, model, &vec)?;
-                embedded += 1;
-                consecutive_failures = 0;
-            } else {
-                consecutive_failures += 1;
-                if consecutive_failures >= 3 {
-                    return Ok(embedded);
+        if !missing_episodes.is_empty() {
+            let ep_texts: Vec<String> = missing_episodes
+                .iter()
+                .map(|(_, title, content)| format!("{title}\n{content}"))
+                .collect();
+            let ep_refs: Vec<&str> = ep_texts.iter().map(String::as_str).collect();
+            let ep_vecs = embedder.embed_batch(&ep_refs, expected_dim);
+            let mut stored_eps: Vec<(i64, Vec<f32>)> = Vec::with_capacity(missing_episodes.len());
+            for ((id, _, _), maybe_vec) in missing_episodes.into_iter().zip(ep_vecs) {
+                if let Some(vec) = maybe_vec {
+                    expected_dim = Some(vec.len());
+                    stored_eps.push((id, vec));
                 }
+            }
+            if !stored_eps.is_empty() {
+                let batch_refs: Vec<(&str, i64, &str, &[f32])> = stored_eps
+                    .iter()
+                    .map(|(id, v)| ("episode", *id, model, v.as_slice()))
+                    .collect();
+                embedded += self.set_vectors_batch(&batch_refs)?;
+            } else {
+                return Ok(embedded);
             }
         }
 
@@ -2093,17 +2163,24 @@ impl MemoryStore {
             .collect::<std::result::Result<Vec<_>, _>>()?
         };
 
-        for (id, statement) in missing_facts {
-            if let Some(vec) = embedder.embed(&statement, expected_dim) {
-                expected_dim = Some(vec.len());
-                self.set_vector("fact", id, model, &vec)?;
-                embedded += 1;
-                consecutive_failures = 0;
-            } else {
-                consecutive_failures += 1;
-                if consecutive_failures >= 3 {
-                    return Ok(embedded);
+        if !missing_facts.is_empty() {
+            let fact_refs: Vec<&str> = missing_facts.iter().map(|(_, s)| s.as_str()).collect();
+            let fact_vecs = embedder.embed_batch(&fact_refs, expected_dim);
+            let mut stored_facts: Vec<(i64, Vec<f32>)> = Vec::with_capacity(missing_facts.len());
+            for ((id, _), maybe_vec) in missing_facts.into_iter().zip(fact_vecs) {
+                if let Some(vec) = maybe_vec {
+                    expected_dim = Some(vec.len());
+                    stored_facts.push((id, vec));
                 }
+            }
+            if !stored_facts.is_empty() {
+                let batch_refs: Vec<(&str, i64, &str, &[f32])> = stored_facts
+                    .iter()
+                    .map(|(id, v)| ("fact", *id, model, v.as_slice()))
+                    .collect();
+                embedded += self.set_vectors_batch(&batch_refs)?;
+            } else {
+                return Ok(embedded);
             }
         }
 
@@ -2174,27 +2251,42 @@ impl MemoryStore {
             .collect::<std::result::Result<Vec<_>, _>>()?
         };
 
-        let mut embedded = 0usize;
-        let mut consecutive_failures = 0usize;
-        for (eid, display_name, canonical_name) in missing_entities {
-            let label = if display_name.trim().is_empty() {
-                canonical_name.as_str()
-            } else {
-                display_name.as_str()
-            };
-            if let Some(vec) = embedder.embed(label, expected_dim) {
-                expected_dim = Some(vec.len());
-                self.set_entity_vector(eid, model, &vec)?;
-                embedded += 1;
-                consecutive_failures = 0;
-            } else {
-                consecutive_failures += 1;
-                if consecutive_failures >= 3 {
-                    break;
+        if missing_entities.is_empty() {
+            return Ok(0);
+        }
+        let labels: Vec<&str> = missing_entities
+            .iter()
+            .map(|(_, display_name, canonical_name)| {
+                if display_name.trim().is_empty() {
+                    canonical_name.as_str()
+                } else {
+                    display_name.as_str()
                 }
+            })
+            .collect();
+        let vectors = embedder.embed_batch(&labels, expected_dim);
+        let mut pairs: Vec<(i64, Vec<f32>)> = Vec::new();
+        for ((eid, _, _), maybe_vec) in missing_entities.into_iter().zip(vectors) {
+            if let Some(vec) = maybe_vec {
+                pairs.push((eid, vec));
             }
         }
-        Ok(embedded)
+        if pairs.is_empty() {
+            return Ok(0);
+        }
+        let tx = self.begin_immediate_tx()?;
+        {
+            let mut stmt = tx.prepare(
+                "INSERT OR REPLACE INTO entity_vectors(entity_id, model, dim, vector)
+                 VALUES (?1, ?2, ?3, ?4)",
+            )?;
+            for (eid, vec) in &pairs {
+                let blob = encode_vector(vec);
+                stmt.execute(params![eid, model.trim(), vec.len() as i64, blob])?;
+            }
+        }
+        tx.commit()?;
+        Ok(pairs.len())
     }
 
     fn embed_fact_entities(&self, fact_id: i64, embedder: &Embedder, model: &str) {
@@ -2222,16 +2314,42 @@ impl MemoryStore {
             Err(_) => Vec::new(),
         };
 
-        let mut dim = expected_dim;
-        for (eid, display_name, canonical_name) in entities {
-            let label = if display_name.trim().is_empty() {
-                canonical_name.as_str()
-            } else {
-                display_name.as_str()
-            };
-            if let Some(vec) = embedder.embed(label, dim) {
-                dim = Some(vec.len());
-                let _ = self.set_entity_vector(eid, model, &vec);
+        if entities.is_empty() {
+            return;
+        }
+        let labels: Vec<&str> = entities
+            .iter()
+            .map(|(_, display_name, canonical_name)| {
+                if display_name.trim().is_empty() {
+                    canonical_name.as_str()
+                } else {
+                    display_name.as_str()
+                }
+            })
+            .collect();
+        let vecs = embedder.embed_batch(&labels, expected_dim);
+        let pairs: Vec<(i64, Vec<f32>)> = entities
+            .into_iter()
+            .zip(vecs)
+            .filter_map(|((eid, _, _), mv)| mv.map(|v| (eid, v)))
+            .collect();
+        if pairs.is_empty() {
+            return;
+        }
+        if let Ok(tx) = self.begin_immediate_tx() {
+            let ok = (|| -> rusqlite::Result<()> {
+                let mut stmt = tx.prepare(
+                    "INSERT OR REPLACE INTO entity_vectors(entity_id, model, dim, vector)
+                     VALUES (?1, ?2, ?3, ?4)",
+                )?;
+                for (eid, vec) in &pairs {
+                    let blob = encode_vector(vec);
+                    stmt.execute(params![eid, model.trim(), vec.len() as i64, blob])?;
+                }
+                Ok(())
+            })();
+            if ok.is_ok() {
+                let _ = tx.commit();
             }
         }
     }
@@ -2846,9 +2964,10 @@ impl MemoryStore {
             ],
         )?;
         let id = tx.last_insert_rowid();
+        let fts_text = crate::cognitive::fts_date_enrichment(statement, &valid_from);
         tx.execute(
             "INSERT INTO facts_fts(rowid, statement) VALUES (?1, ?2)",
-            params![id, statement],
+            params![id, fts_text],
         )?;
 
         let triple_info = Self::index_fact_entities_and_triple_on(
@@ -3241,6 +3360,92 @@ impl MemoryStore {
             .map_err(Into::into)
     }
 
+    fn row_to_fact(r: &rusqlite::Row<'_>) -> rusqlite::Result<Fact> {
+        let fid: i64 = r.get(0)?;
+        let ep_id: i64 = r.get(1)?;
+        let lay: String = r.get(2)?;
+        let acc: i64 = r.get(11)?;
+        let last_acc: String = r.get(12)?;
+        let retention = ebbinghaus_retention(&last_acc, acc, &lay);
+        Ok(Fact {
+            id: fid,
+            episode_id: ep_id,
+            layer: lay,
+            corpus: r.get(3)?,
+            statement: r.get(4)?,
+            confidence: r.get(5)?,
+            status: r.get(6)?,
+            citation: format!("episode:{ep_id}#fact:{fid}"),
+            valid_from: r.get(7)?,
+            valid_until: r.get(8)?,
+            ingested_at: r.get(9)?,
+            supersedes_fact_id: r.get(10)?,
+            access_count: acc,
+            last_accessed_at: last_acc,
+            retention,
+        })
+    }
+
+    /// Fetch the immediate preceding and following facts in the same episode,
+    /// strictly enforcing layer, corpus, active-status (unless `as_of` is set),
+    /// and bi-temporal `as_of` validity bounds.
+    pub fn episode_neighbor_facts(
+        &self,
+        episode_id: i64,
+        fact_id: i64,
+        layer: Option<&str>,
+        corpus: Option<&str>,
+        as_of: Option<&str>,
+    ) -> Result<(Option<Fact>, Option<Fact>)> {
+        let as_of_canon = as_of
+            .map(|ts| validate_timestamp(ts, "as_of"))
+            .transpose()?;
+        let as_of = as_of_canon.as_deref();
+        let active_only: i64 = if as_of.is_none() { 1 } else { 0 };
+
+        let prev = self
+            .conn
+            .query_row(
+                "SELECT id, episode_id, layer, corpus, statement, confidence, status,
+                        valid_from, valid_until, ingested_at, supersedes_fact_id,
+                        access_count, last_accessed_at
+                 FROM facts
+                 WHERE episode_id = ?1
+                   AND id < ?2
+                   AND (?3 IS NULL OR layer = ?3)
+                   AND (?4 IS NULL OR corpus = ?4)
+                   AND (?5 = 0 OR status != 'superseded')
+                   AND (?6 IS NULL OR (valid_from <= ?6 AND (valid_until IS NULL OR valid_until > ?6)))
+                 ORDER BY id DESC
+                 LIMIT 1",
+                params![episode_id, fact_id, layer, corpus, active_only, as_of],
+                Self::row_to_fact,
+            )
+            .optional()?;
+
+        let next = self
+            .conn
+            .query_row(
+                "SELECT id, episode_id, layer, corpus, statement, confidence, status,
+                        valid_from, valid_until, ingested_at, supersedes_fact_id,
+                        access_count, last_accessed_at
+                 FROM facts
+                 WHERE episode_id = ?1
+                   AND id > ?2
+                   AND (?3 IS NULL OR layer = ?3)
+                   AND (?4 IS NULL OR corpus = ?4)
+                   AND (?5 = 0 OR status != 'superseded')
+                   AND (?6 IS NULL OR (valid_from <= ?6 AND (valid_until IS NULL OR valid_until > ?6)))
+                 ORDER BY id ASC
+                 LIMIT 1",
+                params![episode_id, fact_id, layer, corpus, active_only, as_of],
+                Self::row_to_fact,
+            )
+            .optional()?;
+
+        Ok((prev, next))
+    }
+
     fn get_episode_filtered(
         &self,
         id: i64,
@@ -3424,7 +3629,7 @@ impl MemoryStore {
                     }
                 }
                 // Scoped reverse supersedes edges (newer facts superseding fid)
-                let mut rev_stmt = self.conn.prepare(
+                let mut rev_stmt = self.conn.prepare_cached(
                     "SELECT id FROM facts
                      WHERE supersedes_fact_id = ?1
                        AND (?2 IS NULL OR layer = ?2)
@@ -3452,7 +3657,7 @@ impl MemoryStore {
                     }
                 }
                 // fact <-> entity
-                let mut ent_stmt = self.conn.prepare(
+                let mut ent_stmt = self.conn.prepare_cached(
                     "SELECT DISTINCT entity_id FROM fact_entities WHERE fact_id = ?1 LIMIT ?2",
                 )?;
                 let ent_ids: Vec<i64> = ent_stmt
@@ -3475,7 +3680,7 @@ impl MemoryStore {
             } else if let Some(ep_str) = node.strip_prefix("episode:")
                 && let Ok(ep_id) = ep_str.parse::<i64>()
             {
-                let mut f_stmt = self.conn.prepare(
+                let mut f_stmt = self.conn.prepare_cached(
                     "SELECT id FROM facts
                      WHERE episode_id = ?1
                        AND (?2 IS NULL OR layer = ?2)
@@ -3506,7 +3711,7 @@ impl MemoryStore {
             } else if let Some(ent_str) = node.strip_prefix("entity:")
                 && let Ok(ent_id) = ent_str.parse::<i64>()
             {
-                let mut f_stmt = self.conn.prepare(
+                let mut f_stmt = self.conn.prepare_cached(
                     "SELECT DISTINCT fe.fact_id
                      FROM fact_entities fe
                      JOIN facts f ON f.id = fe.fact_id
@@ -3538,7 +3743,7 @@ impl MemoryStore {
                 }
 
                 // HippoRAG-2 dense/lexical entity synonymy traversal (bounded).
-                let mut syn_stmt = self.conn.prepare(
+                let mut syn_stmt = self.conn.prepare_cached(
                     "SELECT entity_b
                      FROM entity_synonym_edges
                      WHERE entity_a = ?1
@@ -4074,13 +4279,13 @@ impl MemoryStore {
         }
 
         // 3. Reciprocal Rank Fusion (k=60) + bi-temporal/retention modulation.
+        // Pre-rank candidate keys before SQLite row hydration so we only fetch
+        // the top slice instead of hydrating 250-500 rows per query.
         let mut candidate_keys: HashSet<RecordKey> = HashSet::new();
         candidate_keys.extend(lexical_ranks.keys().copied());
         candidate_keys.extend(vector_ranks.keys().copied());
 
-        let mut stage1_hits: Vec<(RecordKey, f64, Value)> = Vec::new();
-        let mut stage1_fact_ids: HashSet<i64> = HashSet::new();
-
+        let mut pre_scored: Vec<(RecordKey, f64)> = Vec::with_capacity(candidate_keys.len());
         for key in candidate_keys {
             let mut rrf = 0.0_f64;
             if let Some(&rank) = lexical_ranks.get(&key) {
@@ -4089,9 +4294,18 @@ impl MemoryStore {
             if let Some(&rank) = vector_ranks.get(&key) {
                 rrf += 1.0 / (RRF_K + rank as f64);
             }
-            if rrf <= 0.0 {
-                continue;
+            if rrf > 0.0 {
+                pre_scored.push((key, rrf));
             }
+        }
+        pre_scored.sort_by(|a, b| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0)));
+        let hydrate_cap = (capped_limit.saturating_mul(3)).clamp(40, 120);
+
+        let mut stage1_hits: Vec<(RecordKey, f64, Value)> =
+            Vec::with_capacity(hydrate_cap.min(pre_scored.len()));
+        let mut stage1_fact_ids: HashSet<i64> = HashSet::new();
+
+        for (key, rrf) in pre_scored.into_iter().take(hydrate_cap) {
             match key {
                 RecordKey::Fact(fid) => {
                     if let Some(f) = self.get_fact_filtered(fid, layer, corpus, as_of)? {
@@ -4102,27 +4316,37 @@ impl MemoryStore {
                         };
                         let score = rrf * f.confidence * f.retention * status_mult;
                         stage1_fact_ids.insert(f.id);
-                        stage1_hits.push((
-                            key,
-                            score,
-                            json!({
-                                "record_type": "fact",
-                                "id": f.id,
-                                "episode_id": f.episode_id,
-                                "layer": f.layer,
-                                "corpus": f.corpus,
-                                "citation": f.citation,
-                                "excerpt": f.statement,
-                                "score": score,
-                                "status": f.status,
-                                "valid_from": f.valid_from,
-                                "valid_until": f.valid_until,
-                                "retention": f.retention,
-                                "access_count": f.access_count + 1,
-                                "retrieval_mode": retrieval_mode,
-                                "graph_expanded": false
-                            }),
-                        ));
+                        let resolved_dates =
+                            crate::cognitive::resolve_relative_dates(&f.statement, &f.valid_from);
+                        let resolved_note = if resolved_dates.is_empty() {
+                            None
+                        } else {
+                            crate::cognitive::format_resolved_date_note(&f.statement, &f.valid_from)
+                        };
+                        let mut hit = json!({
+                            "record_type": "fact",
+                            "id": f.id,
+                            "episode_id": f.episode_id,
+                            "layer": f.layer,
+                            "corpus": f.corpus,
+                            "citation": f.citation,
+                            "excerpt": f.statement,
+                            "score": score,
+                            "status": f.status,
+                            "valid_from": f.valid_from,
+                            "valid_until": f.valid_until,
+                            "retention": f.retention,
+                            "access_count": f.access_count + 1,
+                            "retrieval_mode": retrieval_mode,
+                            "graph_expanded": false
+                        });
+                        if let Some(note) = resolved_note
+                            && let Some(obj) = hit.as_object_mut()
+                        {
+                            obj.insert("resolved_dates".into(), json!(resolved_dates));
+                            obj.insert("resolved_date_note".into(), json!(note));
+                        }
+                        stage1_hits.push((key, score, hit));
                     }
                 }
                 RecordKey::Episode(eid) => {
@@ -4256,7 +4480,7 @@ impl MemoryStore {
             }
 
             if entity_edge_count < MAX_ENTITY_EDGES {
-                let mut ent_stmt = self.conn.prepare(
+                let mut ent_stmt = self.conn.prepare_cached(
                     "SELECT e.id, e.canonical_name, e.display_name, fe.role
                      FROM fact_entities fe
                      JOIN entities e ON e.id = fe.entity_id
@@ -5116,9 +5340,10 @@ impl MemoryStore {
             ],
         )?;
         let id = tx.last_insert_rowid();
+        let fts_text = crate::cognitive::fts_date_enrichment(statement, valid_from);
         tx.execute(
             "INSERT INTO facts_fts(rowid, statement) VALUES (?1, ?2)",
-            params![id, statement],
+            params![id, fts_text],
         )?;
 
         let triple_info = Self::index_fact_entities_and_triple_on(
@@ -5458,47 +5683,42 @@ impl MemoryStore {
         )?;
         tx.commit()?;
 
-        // Optional embedding outside the transaction so network calls never hold SQLite locks.
+        // Optional batch embedding outside the write transaction so network calls
+        // never hold SQLite locks, followed by a single bulk SQLite vector transaction.
         let mut vectors_embedded = 0usize;
         if let Some(emb) = embedder
             && emb.has_endpoints()
             && !model.trim().is_empty()
         {
             let mut expected_dim = self.model_dimension(model);
-            let mut consecutive_failures = 0usize;
+            let mut record_meta: Vec<(&str, i64)> =
+                Vec::with_capacity(created_episodes.len() + created_facts.len());
+            let mut owned_texts: Vec<String> =
+                Vec::with_capacity(created_episodes.len() + created_facts.len());
             for ep in &created_episodes {
-                let text = format!("{}
-{}", ep.title, ep.content);
-                if let Some(vec) = emb.embed(&text, expected_dim) {
+                record_meta.push(("episode", ep.id));
+                owned_texts.push(format!("{}
+{}", ep.title, ep.content));
+            }
+            for fact in &created_facts {
+                record_meta.push(("fact", fact.id));
+                owned_texts.push(fact.statement.clone());
+            }
+            let text_refs: Vec<&str> = owned_texts.iter().map(String::as_str).collect();
+            let embedded_vecs = emb.embed_batch(&text_refs, expected_dim);
+            let mut to_store: Vec<(&str, i64, Vec<f32>)> = Vec::with_capacity(record_meta.len());
+            for ((rtype, rid), maybe_vec) in record_meta.into_iter().zip(embedded_vecs) {
+                if let Some(vec) = maybe_vec {
                     expected_dim = Some(vec.len());
-                    if self.set_vector("episode", ep.id, model, &vec).is_ok() {
-                        vectors_embedded += 1;
-                    }
-                    consecutive_failures = 0;
-                } else {
-                    consecutive_failures += 1;
-                    if consecutive_failures >= 3 {
-                        break;
-                    }
+                    to_store.push((rtype, rid, vec));
                 }
             }
-            if consecutive_failures < 3 {
-                for fact in &created_facts {
-                    if let Some(vec) = emb.embed(&fact.statement, expected_dim) {
-                        expected_dim = Some(vec.len());
-                        if self.set_vector("fact", fact.id, model, &vec).is_ok() {
-                            vectors_embedded += 1;
-                        }
-                        consecutive_failures = 0;
-                    } else {
-                        consecutive_failures += 1;
-                        if consecutive_failures >= 3 {
-                            break;
-                        }
-                    }
-                }
-            }
-            if consecutive_failures < 3 {
+            if !to_store.is_empty() {
+                let refs: Vec<(&str, i64, &str, &[f32])> = to_store
+                    .iter()
+                    .map(|(rt, id, v)| (*rt, *id, model, v.as_slice()))
+                    .collect();
+                vectors_embedded += self.set_vectors_batch(&refs).unwrap_or(0);
                 vectors_embedded += self
                     .embed_missing_entities(emb, model, 128, expected_dim)
                     .unwrap_or(0);
@@ -5522,6 +5742,106 @@ pub fn is_redaction_blocked(err: &anyhow::Error) -> Option<&RedactionBlocked> {
 
 pub fn is_version_conflict(err: &anyhow::Error) -> Option<&BlockVersionConflict> {
     err.downcast_ref::<BlockVersionConflict>()
+}
+
+/// Default weight given to the normalized Stage-2 cross-encoder score when blending
+/// it with the normalized Stage-1 hybrid RRF score (`blend = w * rerank + (1 - w) * rrf`).
+pub const DEFAULT_RERANK_BLEND_WEIGHT: f64 = 0.65;
+
+/// Min-max normalizes `scores` into `[0.0, 1.0]`.
+///
+/// Non-finite inputs are treated as the minimum finite score. When every finite score
+/// is equal (including a single candidate) all entries map to `1.0`, so a lone or tied
+/// candidate never loses its full Stage weight. An empty slice yields an empty vector.
+pub fn min_max_normalize(scores: &[f64]) -> Vec<f64> {
+    let finite = scores.iter().copied().filter(|s| s.is_finite());
+    let (mut lo, mut hi) = (f64::INFINITY, f64::NEG_INFINITY);
+    for s in finite {
+        lo = lo.min(s);
+        hi = hi.max(s);
+    }
+    if !lo.is_finite() || !hi.is_finite() {
+        return vec![0.0; scores.len()];
+    }
+    let span = hi - lo;
+    scores
+        .iter()
+        .map(|&s| {
+            let v = if s.is_finite() { s } else { lo };
+            if span <= f64::EPSILON {
+                1.0
+            } else {
+                ((v - lo) / span).clamp(0.0, 1.0)
+            }
+        })
+        .collect()
+}
+
+/// Blends Stage-1 hybrid memory hits with Stage-2 cross-encoder rerank scores.
+///
+/// Both the Stage-1 `score` (hybrid RRF) of every hit and the raw rerank scores are
+/// min-max normalized into `[0.0, 1.0]` independently, then combined as
+/// `blended = weight * rerank_norm + (1 - weight) * rrf_norm`. Hits the reranker did
+/// not score receive `rerank_norm = 0.0`. Hits are returned sorted by blended score
+/// (ties broken by original Stage-1 rank), annotated with `rerank_score` (raw, only
+/// when scored), `rrf_norm`, `rerank_norm`, and `blended_score`.
+///
+/// This keeps strong Stage-1 evidence (for example the second event of a temporal
+/// question) from being buried when the cross-encoder scores it slightly lower, while
+/// `weight = 1.0` reproduces pure rerank order and `weight = 0.0` keeps Stage-1 order.
+pub fn blend_rerank_scores(
+    hits: Vec<Value>,
+    ranked: &[crate::rerank::RerankCandidate],
+    weight: f64,
+) -> Vec<Value> {
+    if hits.is_empty() {
+        return hits;
+    }
+    let w = if weight.is_finite() {
+        weight.clamp(0.0, 1.0)
+    } else {
+        DEFAULT_RERANK_BLEND_WEIGHT
+    };
+    let stage1: Vec<f64> = hits
+        .iter()
+        .map(|h| h.get("score").and_then(Value::as_f64).unwrap_or(f64::NAN))
+        .collect();
+    let rrf_norm = min_max_normalize(&stage1);
+
+    let mut raw_rerank: Vec<Option<f64>> = vec![None; hits.len()];
+    for cand in ranked {
+        if cand.index < hits.len() && cand.score.is_finite() && raw_rerank[cand.index].is_none() {
+            raw_rerank[cand.index] = Some(cand.score);
+        }
+    }
+    let scored: Vec<f64> = raw_rerank.iter().filter_map(|s| *s).collect();
+    let scored_norm = min_max_normalize(&scored);
+    let mut rerank_norm = vec![0.0_f64; hits.len()];
+    let mut it = scored_norm.into_iter();
+    for (i, raw) in raw_rerank.iter().enumerate() {
+        if raw.is_some() {
+            rerank_norm[i] = it.next().unwrap_or(0.0);
+        }
+    }
+
+    let mut blended: Vec<(usize, f64, Value)> = hits
+        .into_iter()
+        .enumerate()
+        .map(|(i, mut h)| {
+            let b = w * rerank_norm[i] + (1.0 - w) * rrf_norm[i];
+            if let Some(map) = h.as_object_mut() {
+                if let Some(raw) = raw_rerank[i] {
+                    map.insert("rerank_score".to_string(), json!(raw));
+                }
+                map.insert("rrf_norm".to_string(), json!(rrf_norm[i]));
+                map.insert("rerank_norm".to_string(), json!(rerank_norm[i]));
+                map.insert("blended_score".to_string(), json!(b));
+            }
+            (i, b, h)
+        })
+        .collect();
+    blended.sort_by(|a, b| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0)));
+    blended.into_iter().map(|(_, _, h)| h).collect()
 }
 
 #[cfg(test)]
@@ -6728,5 +7048,81 @@ mod tests {
         assert_eq!(f1_after.status, "superseded");
         assert_eq!(f2_after.status, "active");
         assert_eq!(f2_after.supersedes_fact_id, Some(f1.id));
+    }
+
+    fn blend_hit(id: i64, score: f64) -> Value {
+        json!({"record_type": "fact", "id": id, "score": score})
+    }
+
+    fn rc(index: usize, score: f64) -> crate::rerank::RerankCandidate {
+        crate::rerank::RerankCandidate { index, score }
+    }
+
+    fn ids(hits: &[Value]) -> Vec<i64> {
+        hits.iter().map(|h| h["id"].as_i64().unwrap()).collect()
+    }
+
+    #[test]
+    fn min_max_normalize_handles_edges() {
+        assert!(min_max_normalize(&[]).is_empty());
+        assert_eq!(min_max_normalize(&[0.3]), vec![1.0]);
+        assert_eq!(min_max_normalize(&[2.0, 2.0]), vec![1.0, 1.0]);
+        assert_eq!(min_max_normalize(&[f64::NAN, f64::NAN]), vec![0.0, 0.0]);
+        let n = min_max_normalize(&[-4.0, 0.0, 6.0, f64::NAN]);
+        assert_eq!(n, vec![0.0, 0.4, 1.0, 0.0]);
+    }
+
+    #[test]
+    fn rerank_blend_keeps_strong_stage1_evidence_above_marginal_rerank_wins() {
+        // Stage-1 RRF: A strongest, B second, C weakest. The reranker barely prefers
+        // C over B and strongly prefers A. Pure rerank would put C above B; the blend
+        // keeps B (strong Stage-1 second-event evidence) above C.
+        let hits = vec![blend_hit(1, 0.0320), blend_hit(2, 0.0310), blend_hit(3, 0.0150)];
+        let ranked = vec![rc(0, 5.0), rc(2, 1.10), rc(1, 1.00)];
+
+        let pure = blend_rerank_scores(hits.clone(), &ranked, 1.0);
+        assert_eq!(ids(&pure), vec![1, 3, 2]);
+
+        let blended = blend_rerank_scores(hits.clone(), &ranked, DEFAULT_RERANK_BLEND_WEIGHT);
+        assert_eq!(ids(&blended), vec![1, 2, 3]);
+        for h in &blended {
+            let b = h["blended_score"].as_f64().unwrap();
+            assert!((0.0..=1.0).contains(&b));
+            let rn = h["rerank_norm"].as_f64().unwrap();
+            let fnorm = h["rrf_norm"].as_f64().unwrap();
+            assert!((b - (0.65 * rn + 0.35 * fnorm)).abs() < 1e-12);
+            assert!(h.get("rerank_score").is_some());
+        }
+        // Top hit has both normalized scores at 1.0.
+        assert!((blended[0]["blended_score"].as_f64().unwrap() - 1.0).abs() < 1e-12);
+
+        let stage1_only = blend_rerank_scores(hits, &ranked, 0.0);
+        assert_eq!(ids(&stage1_only), vec![1, 2, 3]);
+    }
+
+    #[test]
+    fn rerank_blend_lets_decisive_rerank_promote_and_handles_unscored_hits() {
+        // Decisive rerank win: C is the clear cross-encoder winner and is promoted.
+        let hits = vec![blend_hit(1, 0.0320), blend_hit(2, 0.0300), blend_hit(3, 0.0290)];
+        let ranked = vec![rc(2, 9.0), rc(0, 1.0), rc(1, 0.5)];
+        let blended = blend_rerank_scores(hits, &ranked, DEFAULT_RERANK_BLEND_WEIGHT);
+        assert_eq!(ids(&blended)[0], 3);
+
+        // Unscored hit gets rerank_norm 0 and no raw rerank_score; out-of-range,
+        // duplicate, and non-finite rerank entries are ignored.
+        let hits = vec![blend_hit(1, 0.03), blend_hit(2, 0.02), blend_hit(3, 0.01)];
+        let ranked = vec![rc(1, 2.0), rc(1, 9.0), rc(0, 1.0), rc(7, 4.0), rc(2, f64::NAN)];
+        let blended = blend_rerank_scores(hits, &ranked, DEFAULT_RERANK_BLEND_WEIGHT);
+        let third = blended.iter().find(|h| h["id"] == 3).unwrap();
+        assert_eq!(third["rerank_norm"].as_f64().unwrap(), 0.0);
+        assert!(third.get("rerank_score").is_none());
+        let second = blended.iter().find(|h| h["id"] == 2).unwrap();
+        assert_eq!(second["rerank_score"].as_f64().unwrap(), 2.0);
+
+        // Empty and NaN weight inputs are safe.
+        assert!(blend_rerank_scores(Vec::new(), &ranked, 0.65).is_empty());
+        let one = blend_rerank_scores(vec![blend_hit(9, 0.5)], &[], f64::NAN);
+        assert_eq!(one[0]["rrf_norm"].as_f64().unwrap(), 1.0);
+        assert!((one[0]["blended_score"].as_f64().unwrap() - 0.35).abs() < 1e-12);
     }
 }

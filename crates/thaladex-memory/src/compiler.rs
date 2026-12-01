@@ -10,7 +10,7 @@ use crate::{
 use anyhow::Result;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 pub const DEFAULT_TOKEN_BUDGET: usize = 2048;
 pub const MIN_TOKEN_BUDGET: usize = 64;
@@ -32,6 +32,10 @@ pub const MAX_PROACTIVE_SIGNALS_PER_KIND: usize = 50;
 
 /// Maximum number of trajectory steps rendered into a compiled candidate.
 const MAX_TRAJECTORY_STEPS_RENDERED: usize = 12;
+
+/// Selective neighbor expansion: only the top-N highest-scoring active fact hits are
+/// expanded with their +-1 sibling turns, keeping packs lean on long dialogues.
+pub const MAX_NEIGHBOR_EXPANSIONS: usize = 4;
 
 fn default_token_budget() -> usize {
     DEFAULT_TOKEN_BUDGET
@@ -56,6 +60,9 @@ pub enum PackFormat {
     Markdown,
     Json,
     Xml,
+    /// Lean framing for small-context readers: one `[n] text` entry per selected
+    /// item, no header, citations, or per-item metadata.
+    Compact,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -84,6 +91,15 @@ pub struct CompileRequest {
     /// Include matched Procedural Agent Trajectories (`kind == "trajectory"`).
     #[serde(default = "default_true")]
     pub include_trajectories: bool,
+    /// Expand top matched facts with immediate +-1 sibling turns from the same
+    /// episode so dialogue pronouns and multi-turn exchanges retain context.
+    #[serde(default = "default_true")]
+    pub expand_neighbors: bool,
+    /// Optional soft cap on selected memory items per source episode. Items beyond
+    /// the cap are deferred (not dropped) until no under-cap candidate fits, so a
+    /// single long session cannot crowd out a second session. `0` disables the cap.
+    #[serde(default)]
+    pub max_per_episode: Option<usize>,
     #[serde(default = "default_max_candidates")]
     pub max_candidates: usize,
     #[serde(default)]
@@ -105,6 +121,8 @@ impl Default for CompileRequest {
             include_foresight: true,
             include_scenes: true,
             include_trajectories: true,
+            expand_neighbors: true,
+            max_per_episode: None,
             max_candidates: DEFAULT_MAX_CANDIDATES,
             pack_format: PackFormat::Markdown,
         }
@@ -254,6 +272,17 @@ struct PreparedCandidate {
     terms: HashSet<String>,
     score: f64,
     pinned: bool,
+    episode_key: Option<String>,
+}
+
+/// Optional packing controls for [`compile_candidates_with_options`].
+#[derive(Debug, Clone, Default)]
+pub struct PackOptions {
+    /// Soft cap on selected items sharing one episode key (`None` or `0` = no cap).
+    pub max_per_episode: Option<usize>,
+    /// Candidate id to episode key mapping used by the soft per-episode cap.
+    /// Candidates without an entry are never capped.
+    pub episode_keys: HashMap<String, String>,
 }
 
 fn normalize_for_exact_dedup(text: &str) -> String {
@@ -343,6 +372,16 @@ fn format_compiled_text(
             });
             serde_json::to_string_pretty(&payload).unwrap_or_else(|_| "{}".to_string())
         }
+        PackFormat::Compact => {
+            if selected.is_empty() {
+                return "(empty)\n".to_string();
+            }
+            let mut out = String::new();
+            for (idx, item) in selected.iter().enumerate() {
+                out.push_str(&format!("[{}] {}\n", idx + 1, item.text.trim()));
+            }
+            out
+        }
     }
 }
 
@@ -378,6 +417,26 @@ pub fn compile_candidates(
     diversity_lambda: f64,
     pack_format: PackFormat,
 ) -> CompileResponse {
+    compile_candidates_with_options(
+        query,
+        candidates,
+        token_budget,
+        diversity_lambda,
+        pack_format,
+        &PackOptions::default(),
+    )
+}
+
+/// [`compile_candidates`] with optional packing controls (soft per-episode cap).
+pub fn compile_candidates_with_options(
+    query: &str,
+    candidates: Vec<CandidateItem>,
+    token_budget: usize,
+    diversity_lambda: f64,
+    pack_format: PackFormat,
+    opts: &PackOptions,
+) -> CompileResponse {
+    let episode_cap = opts.max_per_episode.filter(|c| *c > 0);
     let budget = token_budget.clamp(MIN_TOKEN_BUDGET, MAX_TOKEN_BUDGET);
     let lambda = if diversity_lambda.is_finite() {
         diversity_lambda.clamp(0.0, 1.0)
@@ -449,6 +508,11 @@ pub fn compile_candidates(
         let est = estimate_tokens(&cand.text);
         let terms = tokenize_terms(&cand.text);
         let norm_text = normalize_for_exact_dedup(&cand.text);
+        let episode_key = if cand.pinned {
+            None
+        } else {
+            opts.episode_keys.get(&cand.id).cloned()
+        };
         let score = if cand.pinned {
             let overlap = jaccard_similarity(&terms, &query_terms);
             (0.90 + 0.10 * overlap).clamp(0.0, 1.0)
@@ -480,6 +544,7 @@ pub fn compile_candidates(
             terms,
             score,
             pinned: cand.pinned,
+            episode_key,
         };
         if prep.pinned {
             pinned_pool.push(prep);
@@ -564,6 +629,7 @@ pub fn compile_candidates(
     }
 
     // Stage 4: Greedy Submodular MMR selection over remaining candidates.
+    let mut episode_counts: HashMap<String, usize> = HashMap::new();
     let mut remaining_pool = mmr_pool;
     while !remaining_pool.is_empty() {
         let remaining_budget = budget.saturating_sub(tokens_used);
@@ -600,35 +666,48 @@ pub fn compile_candidates(
         }
 
         // Find the candidate fitting in `remaining_budget` that maximizes MMR marginal utility
-        // divided by a mild length penalty.
+        // divided by a mild length penalty. With a soft per-episode cap, candidates whose
+        // episode already reached the cap are only considered when no under-cap
+        // candidate fits (deferred, never dropped by the cap itself).
+        let over_cap = |cand: &PreparedCandidate| -> bool {
+            match (episode_cap, cand.episode_key.as_ref()) {
+                (Some(cap), Some(key)) => episode_counts.get(key).copied().unwrap_or(0) >= cap,
+                _ => false,
+            }
+        };
         let mut best_idx: Option<usize> = None;
         let mut best_gain = f64::NEG_INFINITY;
 
-        for (idx, (cand, _max_sim, mmr_raw)) in next_pool.iter().enumerate() {
-            if cand.tokens > remaining_budget {
-                continue;
+        for allow_over_cap in [false, true] {
+            if allow_over_cap && (best_idx.is_some() || episode_cap.is_none()) {
+                break;
             }
-            let length_penalty = (1.0 + (cand.tokens as f64) / 64.0).sqrt();
-            let gain = mmr_raw / length_penalty;
-            let is_better = match best_idx {
-                None => true,
-                Some(cur) => {
-                    let cur_cand = &next_pool[cur].0;
-                    match gain.total_cmp(&best_gain) {
-                        std::cmp::Ordering::Greater => true,
-                        std::cmp::Ordering::Less => false,
-                        std::cmp::Ordering::Equal => cand
-                            .score
-                            .total_cmp(&cur_cand.score)
-                            .then_with(|| cur_cand.tokens.cmp(&cand.tokens))
-                            .then_with(|| cur_cand.id.cmp(&cand.id))
-                            .is_gt(),
-                    }
+            for (idx, (cand, _max_sim, mmr_raw)) in next_pool.iter().enumerate() {
+                if cand.tokens > remaining_budget || (!allow_over_cap && over_cap(cand)) {
+                    continue;
                 }
-            };
-            if is_better {
-                best_idx = Some(idx);
-                best_gain = gain;
+                let length_penalty = (1.0 + (cand.tokens as f64) / 64.0).sqrt();
+                let gain = mmr_raw / length_penalty;
+                let is_better = match best_idx {
+                    None => true,
+                    Some(cur) => {
+                        let cur_cand = &next_pool[cur].0;
+                        match gain.total_cmp(&best_gain) {
+                            std::cmp::Ordering::Greater => true,
+                            std::cmp::Ordering::Less => false,
+                            std::cmp::Ordering::Equal => cand
+                                .score
+                                .total_cmp(&cur_cand.score)
+                                .then_with(|| cur_cand.tokens.cmp(&cand.tokens))
+                                .then_with(|| cur_cand.id.cmp(&cand.id))
+                                .is_gt(),
+                        }
+                    }
+                };
+                if is_better {
+                    best_idx = Some(idx);
+                    best_gain = gain;
+                }
             }
         }
 
@@ -648,6 +727,9 @@ pub fn compile_candidates(
         };
 
         let (pick, _, _) = next_pool.swap_remove(chosen_idx);
+        if let Some(key) = pick.episode_key.as_ref() {
+            *episode_counts.entry(key.clone()).or_insert(0) += 1;
+        }
         tokens_used += pick.tokens;
         selected_ids.insert(pick.id.clone());
         selected_citations.insert(pick.citation.clone());
@@ -955,8 +1037,12 @@ pub(crate) fn compile_context_with_build(
         .as_deref()
         .is_some_and(|ep| !ep.trim().is_empty());
     if rerank_enabled && mem_hits.len() > 1 {
+        let rerank_limit = config
+            .rerank_candidates
+            .map_or(mem_hits.len(), |c| c.clamp(1, mem_hits.len()));
         let docs: Vec<String> = mem_hits
             .iter()
+            .take(rerank_limit)
             .map(|h| {
                 let excerpt = h.get("excerpt").and_then(Value::as_str).unwrap_or("");
                 if let Some(title) = h
@@ -975,35 +1061,58 @@ pub(crate) fn compile_context_with_build(
             .as_deref()
             .filter(|s| !s.trim().is_empty())
             .unwrap_or("bge-reranker");
+        let doc_count = docs.len();
         if let Some(ranked) = rerank::rerank_documents(
             config,
             config.rerank_endpoint.as_deref(),
             model,
             &req.query,
             &docs,
-            max_candidates,
+            doc_count,
         ) {
-            let mut reordered = Vec::with_capacity(mem_hits.len());
-            let mut used = HashSet::with_capacity(ranked.len());
-            for cand in ranked {
-                if used.insert(cand.index) {
-                    let mut item = mem_hits[cand.index].clone();
-                    if let Some(map) = item.as_object_mut() {
-                        map.insert("rerank_score".to_string(), json!(cand.score));
-                    }
-                    reordered.push(item);
-                }
-            }
-            for (idx, item) in mem_hits.iter().enumerate() {
-                if used.insert(idx) {
-                    reordered.push(item.clone());
-                }
-            }
-            mem_hits = reordered;
+            // Blend normalized Stage-1 RRF with normalized Stage-2 rerank scores so the
+            // cross-encoder refines, rather than overwrites, hybrid retrieval order.
+            mem_hits = memory::blend_rerank_scores(mem_hits, &ranked, config.rerank_blend_weight());
         }
     }
 
-    for h in mem_hits {
+    let mut seen_neighbor_fact_ids: HashSet<i64> = HashSet::new();
+    for h in &mem_hits {
+        if h.get("record_type").and_then(Value::as_str) == Some("fact")
+            && let Some(fid) = h.get("id").and_then(Value::as_i64)
+        {
+            seen_neighbor_fact_ids.insert(fid);
+        }
+    }
+
+    // Selective neighbor expansion: pick the top-N highest-scoring active fact hits
+    // (blended score when reranked, else Stage-1 score; ties keep retrieval rank).
+    let hit_score = |h: &Value| -> f64 {
+        h.get("blended_score")
+            .and_then(Value::as_f64)
+            .or_else(|| h.get("score").and_then(Value::as_f64))
+            .filter(|s| s.is_finite())
+            .unwrap_or(0.0)
+    };
+    let mut expand_targets: HashSet<usize> = HashSet::new();
+    if req.expand_neighbors {
+        let mut eligible: Vec<(usize, f64)> = mem_hits
+            .iter()
+            .enumerate()
+            .filter(|(_, h)| {
+                let is_fact = h.get("record_type").and_then(Value::as_str) == Some("fact");
+                let superseded = h.get("status").and_then(Value::as_str) == Some("superseded")
+                    && as_of.is_none();
+                is_fact && !superseded && h.get("episode_id").and_then(Value::as_i64).is_some()
+            })
+            .map(|(i, h)| (i, hit_score(h)))
+            .collect();
+        eligible.sort_by(|a, b| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0)));
+        expand_targets.extend(eligible.into_iter().take(MAX_NEIGHBOR_EXPANSIONS).map(|(i, _)| i));
+    }
+
+    let mut episode_keys: HashMap<String, String> = HashMap::new();
+    for (hit_idx, h) in mem_hits.into_iter().enumerate() {
         let rtype = h
             .get("record_type")
             .and_then(Value::as_str)
@@ -1015,7 +1124,7 @@ pub(crate) fn compile_context_with_build(
             .map(ToString::to_string)
             .unwrap_or_else(|| format!("{rtype}:{rec_id}"));
         let excerpt = h.get("excerpt").and_then(Value::as_str).unwrap_or("");
-        let text = if rtype == "episode" {
+        let mut text = if rtype == "episode" {
             match h
                 .get("title")
                 .and_then(Value::as_str)
@@ -1025,15 +1134,67 @@ pub(crate) fn compile_context_with_build(
                 _ => excerpt.to_string(),
             }
         } else {
-            excerpt.to_string()
+            let mut body = excerpt.to_string();
+            if let Some(note) = h.get("resolved_date_note").and_then(Value::as_str)
+                && !note.is_empty()
+            {
+                body.push(' ');
+                body.push_str(note);
+            }
+            body
         };
-        let raw_score = h
-            .get("rerank_score")
-            .and_then(Value::as_f64)
-            .or_else(|| h.get("score").and_then(Value::as_f64))
-            .unwrap_or(0.0);
+
         let status = h.get("status").and_then(Value::as_str).unwrap_or("active");
         let superseded = rtype == "fact" && status == "superseded" && as_of.is_none();
+
+        // Expand top active matched facts with immediate +-1 sibling turns from
+        // the same episode so conversational pronouns retain context.
+        if expand_targets.contains(&hit_idx)
+            && rtype == "fact"
+            && !superseded
+            && let Some(ep_id) = h.get("episode_id").and_then(Value::as_i64)
+            && let Ok((prev, next)) =
+                store.episode_neighbor_facts(ep_id, rec_id, layer, corpus, as_of)
+        {
+            let mut lines: Vec<String> = Vec::with_capacity(3);
+            if let Some(p) = prev
+                && seen_neighbor_fact_ids.insert(p.id)
+            {
+                let mut line = p.statement.clone();
+                if let Some(note) =
+                    crate::cognitive::format_resolved_date_note(&p.statement, &p.valid_from)
+                {
+                    line.push(' ');
+                    line.push_str(&note);
+                }
+                lines.push(line);
+            }
+            lines.push(text);
+            if let Some(n) = next
+                && seen_neighbor_fact_ids.insert(n.id)
+            {
+                let mut line = n.statement.clone();
+                if let Some(note) =
+                    crate::cognitive::format_resolved_date_note(&n.statement, &n.valid_from)
+                {
+                    line.push(' ');
+                    line.push_str(&note);
+                }
+                lines.push(line);
+            }
+            text = lines.join("\n");
+        }
+
+        let raw_score = hit_score(&h);
+
+        let episode_key = match rtype {
+            "episode" => Some(rec_id),
+            "fact" => h.get("episode_id").and_then(Value::as_i64),
+            _ => None,
+        };
+        if let Some(eid) = episode_key {
+            episode_keys.insert(format!("{rtype}:{rec_id}"), format!("episode:{eid}"));
+        }
 
         candidates.push(CandidateItem {
             id: format!("{rtype}:{rec_id}"),
@@ -1107,12 +1268,16 @@ pub(crate) fn compile_context_with_build(
         }
     }
 
-    let response = compile_candidates(
+    let response = compile_candidates_with_options(
         &req.query,
         candidates,
         req.token_budget,
         req.diversity_lambda,
         req.pack_format,
+        &PackOptions {
+            max_per_episode: req.max_per_episode,
+            episode_keys,
+        },
     );
 
     let audit_query = if redaction::check_secrets(&req.query).is_err() {

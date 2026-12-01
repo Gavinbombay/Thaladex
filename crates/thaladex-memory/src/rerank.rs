@@ -12,6 +12,7 @@ fn shared_client() -> Option<&'static reqwest::blocking::Client> {
         .get_or_init(|| {
             reqwest::blocking::Client::builder()
                 .no_proxy()
+                .tcp_nodelay(true)
                 .redirect(reqwest::redirect::Policy::none())
                 .build()
                 .ok()
@@ -52,6 +53,23 @@ pub fn rerank_documents(
     if documents.is_empty() || top_n == 0 || config.validate_rerank_endpoint(ep).is_err() {
         return None;
     }
+    let result = rerank_documents_inner(config, ep, model, query, documents, top_n);
+    crate::embedding::record_sidecar_health(
+        &config.state_root,
+        crate::embedding::SidecarKind::Rerank,
+        result.is_some(),
+    );
+    result
+}
+
+fn rerank_documents_inner(
+    config: &Config,
+    ep: &str,
+    model: &str,
+    query: &str,
+    documents: &[String],
+    top_n: usize,
+) -> Option<Vec<RerankCandidate>> {
     let _permit = crate::embedding::try_query_permit(&config.state_root).ok()?;
     let client = shared_client()?;
 

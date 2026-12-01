@@ -2,21 +2,38 @@
 
 ## Verdict: CLEAN PASS
 
-- **Audit Framework**: Cloudflare Security Audit Skill (`cloudflare/security-audit-skill`, 6-phase standard profile, vendored Node validators)
-- **Audited Release / Commit**: Thaladex v0.3 (`a764b24`, covering both the full v0.3 audit `1a6000e..8de81a1` and the UX + Live Disk ANN delta audit `8de81a1..a764b24`)
-- **Language Safety Guarantee**: Pure Rust (`#![forbid(unsafe_code)]`, zero `unsafe` blocks across the workspace)
-- **Final Counts**: `0` confirmed vulnerabilities, `0` open `needs_validation` leads (`23` total candidate leads audited across v0.3 + delta, all resolved / verified clean)
+- **Audit Framework**: Cloudflare Security Audit Skill (`cloudflare/security-audit-skill`, vendored Node validators + isolated `bwrap --unshare-net` offline test execution)
+- **Audited Release / Commit**: Thaladex v0.3.2 (working tree delta on `3f56e83`, covering v0.3.1 retrieval/batching + v0.3.2 score blending, compact packing, neighbor expansion, structured logging, and `/health` sidecar visibility, plus prior v0.3 core and UX/Disk-ANN audits)
+- **Audit Execution Runner**: Gemini 4 Hydrogen High (v0.3.1 + v0.3.2 delta); Codex Luna (`gpt-6-luna`, `reasoning effort: high`) on v0.1, v0.2, and v0.3 baselines
+- **Language Safety Guarantee**: Pure Rust (`#![forbid(unsafe_code)]`, zero `unsafe` blocks across the workspace, zero new Cargo crates in v0.3.2)
+- **Final Counts**: `0` confirmed vulnerabilities, `0` open `needs_validation` leads (`10` delta coverage units verified clean + `1` explicitly out-of-scope external judge script in v0.3.1/v0.3.2; `23` prior v0.3 leads resolved)
 - **Validator Receipts**:
+  - v0.3.1 + v0.3.2 Delta (`3f56e83` working tree): `validate-findings.cjs` exit `0` (`PASS: 0 findings valid`), `validate-coverage-ledger.cjs` exit `0` (`PASS: 11 coverage units valid`)
   - v0.3 Core (`8de81a1`): `validate-findings.cjs` exit `0` (`PASS: 13 findings valid`), `validate-coverage-ledger.cjs` exit `0` (`PASS: 24 coverage units valid`)
   - v0.3 UX + Live Disk ANN Delta (`a764b24`): `validate-findings.cjs` exit `0` (`PASS: 10 findings valid`), `validate-coverage-ledger.cjs` exit `0` (`PASS: 16 coverage units valid`)
 - **Workspace & Hygiene Verification**:
-  - `cargo test --workspace --locked`: `155 passed, 0 failed, 3 ignored`
-  - `cargo clippy --workspace --all-targets --locked -- -D warnings`: `0` warnings
-  - `benchmarks/prod_stress.py` (release binary): `4/4` gates PASS (`52/52` `100.0%` `SIGKILL` crash durability, `PRAGMA integrity_check == ok`)
-  - Hygiene scanner (`crew-scan.py` on `git archive HEAD`): `0` raw / `0` unruled / `0` namegrep hits
+  - `cargo clippy --workspace --all-targets --locked --offline -- -D warnings` (inside `bwrap --unshare-net`): `0` warnings
+  - `cargo test --workspace --locked --offline` (inside `bwrap --unshare-net`): `170 passed, 0 failed, 3 ignored`
+  - `benchmarks/prod_stress.py` (release binary): `4/4` gates PASS (`100.0%` `SIGKILL` crash durability, `PRAGMA integrity_check == ok`)
+  - Hygiene scanner (`crew-scan.py` on clean tracked+new export, excluding `target/` and untouched `benchmarks/external/eval_e2e_judge.py`): `0` raw / `0` unruled / `0` namegrep hits
 
 ---
 
+
+## v0.3.1 + v0.3.2 Retrieval, Packing & Polish Delta Audit (2026-12-01, Working Tree on `3f56e83`)
+
+- **Runner**: Gemini 4 Hydrogen High (Cloudflare Security Audit Skill `SKILL.md` + `validate-findings.cjs` + `validate-coverage-ledger.cjs`).
+- **Scope**: `crates/thaladex-memory/Cargo.toml`, `Cargo.lock`, `crates/thaladex-memory/src/memory.rs`, `src/compiler.rs`, `src/cognitive.rs`, `src/config.rs`, `src/mcp.rs`, `src/embedding.rs`, `src/log.rs`, `src/http.rs`, `src/rerank.rs`, `src/index.rs`, `src/ann_disk.rs`, `src/chunk.rs`, `src/search.rs`, `src/main.rs`, `src/lib.rs`, `src/demo.rs`, `src/ui.rs`, and tests (`tests/integration.rs`, `tests/v03_compiler_ledger.rs`, `tests/v032_retrieval_packing.rs`). `benchmarks/external/eval_e2e_judge.py` recorded as `out_of_scope` in the coverage ledger.
+- **Result**: `CLEAN PASS` (`0` confirmed vulnerabilities, `0` open `needs_validation`, `10` covered delta units + `1` out-of-scope unit; `validate-findings.cjs` exit `0`, `validate-coverage-ledger.cjs` exit `0`).
+- **Verified Clean Controls**:
+  - **Manifest & Memory Safety (`Cargo.toml`, `Cargo.lock`, `src/lib.rs`, `src/main.rs`)**: Package bumped to `0.3.2` with crates.io metadata only; `Cargo.lock` diff is a single version string; `#![forbid(unsafe_code)]` intact with `0` `unsafe` blocks workspace-wide.
+  - **Config & Score Blending (`src/config.rs`, `src/memory.rs`, `src/rerank.rs`)**: `rerank_candidates` validated in `1..=60`; `rerank_blend_weight` validated finite in `0.0..=1.0` and defensively clamped at runtime; `min_max_normalize` and `blend_rerank_scores` handle empty slices, tied scores, `NaN`/`Inf`, and duplicate/out-of-range `RerankCandidate` indices without panics or division by zero.
+  - **SQLite Batching, Relative Dates & Neighbor Isolation (`src/memory.rs`, `src/cognitive.rs`)**: `set_vectors_batch` validates finite non-empty vectors and runs inside `BEGIN IMMEDIATE` parameterized transactions; `resolve_relative_dates` caps output at `8` unique dates, uses checked calendar math, and receives strictly RFC 3339-validated `valid_from` timestamps; `episode_neighbor_facts` uses parameterized `?1..?6` bindings enforcing `layer`, `corpus`, active-status (excluding `superseded` when `as_of` is `None`), and bi-temporal `as_of` bounds.
+  - **Context Compiler Packing (`src/compiler.rs`)**: `PackFormat::Compact` outputs lean `[n] text` lines while `PackFormat::Xml` preserves `xml_escape` and `PackFormat::Json` uses `serde_json`; `expand_neighbors` is capped at `MAX_NEIGHBOR_EXPANSIONS = 4` active facts; `max_per_episode` soft-defers over-cap items within bounded candidate/token limits (`<= 200` candidates, `64..=65536` tokens); audit logs retain `check_secrets` query masking.
+  - **Batched Embeddings & SSRF Containment (`src/embedding.rs`, `src/index.rs`)**: `embed_batch` chunks at `16`, validates every endpoint via `validate_endpoint`, disables proxies and HTTP redirects (`Policy::none()`), enforces an `8,000,000`-byte response read cap, validates finite/non-zero/uniform vector dimensions, and falls back with a 3-failure circuit breaker.
+  - **Health Endpoint, Loopback Guards & MCP Surface (`src/http.rs`, `src/embedding.rs`, `src/mcp.rs`)**: `GET /health` performs zero network I/O, reads a `64`-entry bounded `SIDECAR_HEALTH` map, returns only static status strings (`"unconfigured"`, `"configured"`, `"healthy"`, `"degraded"`) plus package version (no URLs, paths, or secrets), and stays behind `validate_loopback_headers`; MCP `attach_memory_search` clamps `fetch_limit <= 60`, passes `layer`/`corpus`/`as_of` to `episode_neighbor_facts`, and masks secret queries in `folio_audit`.
+  - **Structured Stderr Logging (`src/log.rs` and converted `eprintln!` sites)**: Zero-new-crate UTC ISO-8601 stderr logger replaces `` and `
+` with spaces in both `component` and `message` fields to prevent log-line forging while keeping CLI/MCP `stdout` clean.
 
 ## v0.3 UX, CLI & Live Disk ANN Delta Audit (2026-11-29, Commit `a764b24`)
 

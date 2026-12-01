@@ -246,7 +246,12 @@ fn compiler_supports_markdown_xml_and_json_formats_and_bi_temporal_as_of() {
         })
         .unwrap();
 
-    for format in [PackFormat::Markdown, PackFormat::Xml, PackFormat::Json] {
+    for format in [
+        PackFormat::Markdown,
+        PackFormat::Xml,
+        PackFormat::Json,
+        PackFormat::Compact,
+    ] {
         let resp = compile_context(
             &cfg,
             &CompileRequest {
@@ -287,6 +292,15 @@ fn compiler_supports_markdown_xml_and_json_formats_and_bi_temporal_as_of() {
                 let parsed: Value = serde_json::from_str(&resp.compiled_text).unwrap();
                 assert_eq!(parsed["tokens_used"].as_u64().unwrap() as usize, resp.tokens_used);
                 assert_eq!(parsed["items"].as_array().unwrap().len(), resp.selected.len());
+            }
+            PackFormat::Compact => {
+                assert!(resp.compiled_text.starts_with("[1] "));
+                assert!(!resp.compiled_text.contains("# Compiled Context"));
+                assert!(!resp.compiled_text.contains("block:fleet:rules@v1"));
+                for (i, item) in resp.selected.iter().enumerate() {
+                    let entry = format!("[{}] {}", i + 1, item.text.trim());
+                    assert!(resp.compiled_text.contains(&entry));
+                }
             }
         }
     }
@@ -1177,4 +1191,153 @@ fn compiler_proactive_toggles_cleanly_exclude_each_kind() {
     .unwrap();
     assert!(empty.selected.is_empty());
     assert_eq!(empty.why_empty.as_deref(), Some("no_candidates"));
+}
+
+
+#[test]
+fn relative_date_fts_and_episode_neighbor_expansion_work_end_to_end() {
+    let tmp = TempDir::new().unwrap();
+    let vault = tmp.path().join("vault");
+    let state = tmp.path().join("state");
+    fs::create_dir_all(&vault).unwrap();
+    fs::create_dir_all(&state).unwrap();
+
+    let cfg = Config {
+        vault_root: vault.clone(),
+        state_root: state.clone(),
+        ..Config::default()
+    };
+    index::build(&cfg).unwrap();
+
+    let store = MemoryStore::open(&state).unwrap();
+    let ep = store
+        .add_episode(&NewEpisode {
+            layer: "project".into(),
+            corpus: "dialogue".into(),
+            title: "Session 1 (May 8, 2023)".into(),
+            content: "Dialogue between Melanie and Caroline.".into(),
+            source: "dialogue:s1".into(),
+        })
+        .unwrap();
+
+    // Turn 1: introduces the subject ("Yellowstone camping trip")
+    let f1 = store
+        .add_fact(&NewFact {
+            episode_id: ep.id,
+            statement: "Melanie: How was your camping trip to Yellowstone?".into(),
+            confidence: 0.95,
+            valid_from: Some("2023-05-08T13:56:00Z".into()),
+            ..Default::default()
+        })
+        .unwrap();
+    // Turn 2: answers with a pronoun + relative date ("yesterday")
+    let f2 = store
+        .add_fact(&NewFact {
+            episode_id: ep.id,
+            statement: "Caroline: I went to the LGBTQ support group yesterday and loved it there!".into(),
+            confidence: 0.95,
+            valid_from: Some("2023-05-08T13:56:00Z".into()),
+            ..Default::default()
+        })
+        .unwrap();
+    // Turn 3: follow-up turn in same episode
+    let f3 = store
+        .add_fact(&NewFact {
+            episode_id: ep.id,
+            statement: "Melanie: That sounds awesome, glad you enjoyed the group!".into(),
+            confidence: 0.95,
+            valid_from: Some("2023-05-08T13:56:00Z".into()),
+            ..Default::default()
+        })
+        .unwrap();
+    // Turn 4: superseded fact after Turn 3 must NOT leak into neighbor expansion
+    let _f4_old = store
+        .add_fact(&NewFact {
+            episode_id: ep.id,
+            statement: "Caroline: Actually I canceled everything (superseded).".into(),
+            confidence: 0.95,
+            status: "superseded".into(),
+            valid_from: Some("2023-05-08T13:56:00Z".into()),
+            ..Default::default()
+        })
+        .unwrap();
+
+    // 1. Searching by resolved calendar date ("May 7 2023") must find Turn 2 which only said "yesterday"!
+    let hits = store
+        .search_records_hybrid("May 7 2023", None, Some("project"), Some("dialogue"), None, 10)
+        .unwrap();
+    let hit_f2 = hits
+        .iter()
+        .find(|h| h["record_type"] == "fact" && h["id"].as_i64() == Some(f2.id))
+        .expect("Turn 2 must be retrieved via resolved calendar date FTS5 match");
+    assert!(
+        hit_f2["resolved_date_note"]
+            .as_str()
+            .unwrap_or("")
+            .contains("2023-05-07"),
+        "expected resolved_date_note with 2023-05-07, got: {hit_f2:?}"
+    );
+    // Stored statement itself remains 100% verbatim
+    assert_eq!(
+        hit_f2["excerpt"].as_str().unwrap(),
+        "Caroline: I went to the LGBTQ support group yesterday and loved it there!"
+    );
+
+    // 2. episode_neighbor_facts on Turn 2 returns (Turn 1, Turn 3); on Turn 3 returns (Turn 2, None) since Turn 4 is superseded!
+    let (p2, n2) = store
+        .episode_neighbor_facts(ep.id, f2.id, Some("project"), Some("dialogue"), None)
+        .unwrap();
+    assert_eq!(p2.unwrap().id, f1.id);
+    assert_eq!(n2.unwrap().id, f3.id);
+
+    let (p3, n3) = store
+        .episode_neighbor_facts(ep.id, f3.id, Some("project"), Some("dialogue"), None)
+        .unwrap();
+    assert_eq!(p3.unwrap().id, f2.id);
+    assert!(n3.is_none(), "superseded neighbor must be excluded when as_of is None");
+
+    // 3. compile_context with expand_neighbors=true expands Turn 2 with Turn 1 (Yellowstone) + Turn 3 + resolved date note!
+    let compiled = compile_context(
+        &cfg,
+        &CompileRequest {
+            query: "LGBTQ support group".into(),
+            token_budget: 1024,
+            layer: Some("project".into()),
+            corpus: Some("dialogue".into()),
+            include_core_blocks: false,
+            include_vault: false,
+            include_foresight: false,
+            include_scenes: false,
+            include_trajectories: false,
+            expand_neighbors: true,
+            ..CompileRequest::default()
+        },
+    )
+    .unwrap();
+    assert!(compiled.compiled_text.contains("Yellowstone"));
+    assert!(compiled.compiled_text.contains("2023-05-07"));
+    assert!(compiled.compiled_text.contains("glad you enjoyed"));
+    assert!(!compiled.compiled_text.contains("canceled everything"));
+
+    // 4. MCP search with expand_neighbors=true attaches context_before & context_after
+    let mcp_res = mcp::call(
+        &cfg,
+        "search",
+        &json!({
+            "query": "LGBTQ support group",
+            "layer": "project",
+            "corpus": "dialogue",
+            "limit": 5,
+            "expand_neighbors": true
+        }),
+    )
+    .unwrap();
+    let m_hit = mcp_res["memory_records"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .find(|h| h["id"].as_i64() == Some(f2.id))
+        .expect("Turn 2 in MCP search");
+    assert!(m_hit["context_before"].as_str().unwrap().contains("Yellowstone"));
+    assert!(m_hit["context_after"].as_str().unwrap().contains("glad you enjoyed"));
 }

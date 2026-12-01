@@ -10,7 +10,7 @@
 
 ![A luminous holographic neural lattice brain indexing episodic memories and facts into a crystalline obsidian knowledge vault](docs/assets/thaladex-hero.jpg)
 
-**Thaladex is a portable, single-binary, `#![forbid(unsafe_code)]` Rust memory engine for AI agents (`v0.3.0`).** It combines Markdown/code vault indexing with SQLite-backed episodic and bi-temporal factual memory, hybrid lexical/vector retrieval with Stage-2 reranking, multi-hop graph expansion, a token-budget context compiler, a tamper-evident audit ledger, and an embedded zero-CDN web explorer.
+**Thaladex is a portable, single-binary, `#![forbid(unsafe_code)]` Rust memory engine for AI agents (`v0.3.2`).** It combines Markdown/code vault indexing with SQLite-backed episodic and bi-temporal factual memory, hybrid lexical/vector retrieval with Stage-2 reranking, multi-hop graph expansion, a token-budget context compiler, a tamper-evident audit ledger, and an embedded zero-CDN web explorer.
 
 Thaladex is **NPU-first and zero-GPU-VRAM by design**: its reference memory path runs embeddings on an Intel NPU and cross-encoder reranking on the integrated GPU, so 100% of your discrete GPU VRAM stays free for the LLM. It remains hardware-agnostic: point it at any OpenAI-compatible `/v1/embeddings` and `/v1/rerank` endpoint (Diffuser, Ollama, llama.cpp, vLLM, OpenVINO, or cloud providers), and it degrades gracefully to built-in SQLite FTS5 BM25 lexical search when those backends are offline or unconfigured.
 
@@ -27,7 +27,7 @@ Thaladex targets recurring failure modes in local agent memory setups:
 ## What's new in v0.3
 
 - **NPU-First, Zero-GPU-VRAM Memory Path**: Intel NPU `bge-small-en-v1.5` embeddings + OpenVINO `bge-reranker-v2-m3` FP16 on the Arc 140T iGPU (`96.9 ms` p50 per 20 documents, `+7.45 pts` LoCoMo R@10 over Stage-1) with **0 bytes of discrete GPU VRAM**.
-- **Submodular MMR Token-Budget Context Compiler (`src/compiler.rs`)**: `POST /v1/context/compile` and MCP `memory_compile_context` pack core blocks, foresight, scenes, trajectories, facts, episodes, and vault chunks into one citation-tagged Markdown, XML, or JSON pack strictly inside `token_budget`, reporting `marginal_gain` for each selected item and `why_dropped` (`redundant`, `budget_exceeded`, `superseded`, `empty`) for each rejected one.
+- **Submodular MMR Token-Budget Context Compiler (`src/compiler.rs`)**: `POST /v1/context/compile` and MCP `memory_compile_context` pack core blocks, foresight, scenes, trajectories, facts, episodes, and vault chunks into one Markdown, XML, JSON, or lean `compact` pack strictly inside `token_budget`, with optional `max_per_episode` diversity caps, selective `expand_neighbors` sibling-turn expansion, `marginal_gain` per selected item, and `why_dropped` (`redundant`, `budget_exceeded`, `superseded`, `empty`) for each rejected item.
 - **Tamper-Evident SHA-256 Hash-Chained Audit Ledger (`src/ledger.rs`)**: every `folio_audit` row now carries `prev_hash` and `entry_hash`; `GET /v1/ledger/verify`, MCP `memory_verify_ledger`, and CLI `thaladex-memory <config> verify-ledger` detect edited, deleted, or reordered rows and report the first broken sequence number.
 - **Hierarchical Memory Scenes, Foresight States & Procedural Agent Trajectories (`src/scenes.rs`)**: deterministic entity + time clustering of episodes and facts into `mem_scenes`; prioritized, due-dated `foresight_states` (open, resolved, expired) that surface proactively; and `agent_trajectories` that record step sequences, outcomes, and lessons with running success rates.
 - **Pure-Rust Disk-Backed Quantized `.tseg` ANN (`src/ann_disk.rs`)**: SHA-256-verified segments with exact `f32` vectors kept on disk; **`1,000,000 x 384d` in `2.34 ms` warm p50 with `120 MiB` index RAM and `0.9967` Recall@10** on NVMe (shipped as a tested library engine in v0.3; the live HTTP path still uses the in-RAM ANN).
@@ -144,6 +144,13 @@ mkdir -p ./vault ./state
 
 The sample configuration binds to `127.0.0.1:15830` (`Config::default()` binds to `127.0.0.1:5890`). Non-loopback bind addresses are rejected at startup.
 
+Optional v0.3.1/v0.3.2 retrieval and sidecar config fields:
+- `rerank_endpoint` / `rerank_model`: OpenAI-compatible `/v1/rerank` sidecar (default model `bge-reranker`).
+- `rerank_candidates`: Stage-1 candidate pool forwarded to Stage-2 reranking (`1..=60`, default `24` for memory search).
+- `rerank_blend_weight`: blend weight for normalized Stage-2 rerank score vs normalized Stage-1 RRF score (`0.0..=1.0`, default `0.65`).
+- `mcp_profile`: `"full"` (all 18 MCP tools, default) or `"lean"` (compact core toolset).
+- `GET /health`: returns non-blocking service status (`status: "ok"`, `service`, `version`, `degraded`) and per-sidecar state (`embeddings`, `rerank`, `llm`: `"unconfigured"`, `"configured"`, `"healthy"`, or `"degraded"`).
+
 ### 3. Ingest an Episode, Record a Bi-Temporal Fact, and Consolidate
 
 ```sh
@@ -222,6 +229,8 @@ curl -sS -X POST http://127.0.0.1:15830/v1/context/compile \
 curl -sS http://127.0.0.1:15830/v1/ledger/verify
 ./target/release/thaladex-memory examples/sample-settings.toml.example verify-ledger
 ```
+
+`POST /v1/context/compile` (and MCP `memory_compile_context`) supports `pack_format` (`"markdown"`, `"xml"`, `"json"`, or `"compact"` for lean `[n] text` lines), `max_per_episode` (optional soft cap per source episode so one long session cannot crowd out others; `0` disables), and `expand_neighbors` (boolean, default `true`, expands top matched facts with immediate +-1 sibling turns).
 
 The compile response returns `compiled_text`, `selected` items (with `citation`, `score`, `marginal_gain`, `tokens`), `dropped` items with `why_dropped`, plus `tokens_used`, `budget_utilization`, and `diversity_score`. The ledger report returns `ok`, `total_entries`, `chained_entries`, `head_hash`, and `first_broken_seq` when tampering is detected.
 

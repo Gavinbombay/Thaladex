@@ -175,7 +175,7 @@ fn search_with_vector(
             (rows, populated)
         }
         Err(_) => {
-            eprintln!("FTS search failed; using available vectors");
+            crate::log::warn("search", format_args!("FTS search failed; using available vectors"));
             (vec![], false)
         }
     };

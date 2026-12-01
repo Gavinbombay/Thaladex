@@ -75,8 +75,22 @@ impl Mock {
                     gate.entered.send(()).unwrap();
                     gate.release.recv_timeout(Duration::from_secs(10)).unwrap();
                 }
-                let body = body.to_string();
-                write!(stream,"HTTP/1.1 {status} Response\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",body.len()).unwrap();
+                let req_json: Value = serde_json::from_slice(&bytes).unwrap();
+                let resp_val = if status == 200
+                    && let Some(arr) = req_json.get("input").and_then(Value::as_array)
+                    && arr.len() > 1
+                    && let Some(single) = body.get("data").and_then(Value::as_array).filter(|d| d.len() == 1)
+                {
+                    let emb = single[0]["embedding"].clone();
+                    let items: Vec<Value> = (0..arr.len())
+                        .map(|idx| json!({"index": idx, "embedding": emb.clone()}))
+                        .collect();
+                    json!({"data": items})
+                } else {
+                    body.clone()
+                };
+                let body_str = resp_val.to_string();
+                write!(stream,"HTTP/1.1 {status} Response\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body_str}",body_str.len()).unwrap();
             }
         });
         Self {
@@ -91,6 +105,14 @@ impl Mock {
     }
     fn count(&self) -> usize {
         self.calls.lock().unwrap().len()
+    }
+    fn input_count(&self) -> usize {
+        self.calls
+            .lock()
+            .unwrap()
+            .iter()
+            .map(|c| c["input"].as_array().map_or(1, Vec::len))
+            .sum()
     }
 }
 impl Drop for Mock {
@@ -139,6 +161,8 @@ fn setup() -> (tempfile::TempDir, Config) {
         bind: "127.0.0.1:15830".parse::<SocketAddr>().unwrap(),
         rerank_endpoint: None,
         rerank_model: None,
+        rerank_candidates: None,
+        rerank_blend_weight: None,
         llm_endpoint: None,
         llm_model: None,
         llm_api_key_env: None,
@@ -1233,17 +1257,18 @@ fn dimension_and_model_changes_reembed_every_chunk() {
     let b = Mock::vector(vec![1., 2., 3., 4.]);
     config.endpoints = vec![b.endpoint.clone()];
     let changed = index::build(&config).unwrap();
-    assert_eq!(b.count(), changed.chunks.len() + 1);
+    assert_eq!(b.input_count(), changed.chunks.len() + 1);
+    assert!(b.count() < changed.chunks.len() + 1, "expected batched HTTP requests");
     assert!(
         changed
             .chunks
             .iter()
             .all(|c| c.vector.as_ref().unwrap().len() == 4)
     );
-    let before = b.count();
+    let before = b.input_count();
     config.model = "swap-again".into();
     let swapped = index::build(&config).unwrap();
-    assert_eq!(b.count() - before, swapped.chunks.len() + 1);
+    assert_eq!(b.input_count() - before, swapped.chunks.len() + 1);
 }
 #[test]
 fn serialized_database_limit_failure_preserves_previous_generation() {
@@ -1704,10 +1729,9 @@ fn http_idle_keepalive_releases_connection_slot() {
     }
     let mut body = vec![0; length.unwrap()];
     reader.read_exact(&mut body).unwrap();
-    assert_eq!(
-        serde_json::from_slice::<Value>(&body).unwrap(),
-        json!({"status":"ok"})
-    );
+    let health_payload = serde_json::from_slice::<Value>(&body).unwrap();
+    assert_eq!(health_payload["status"], json!("ok"));
+    assert_eq!(health_payload["service"], json!("thaladex-memory"));
     assert_eq!(reader.read(&mut [0]).unwrap(), 0);
     let client = reqwest::blocking::Client::builder()
         .timeout(Duration::from_secs(4))
@@ -2286,4 +2310,64 @@ fn missing_or_empty_fts_uses_vectors_without_breaking_search() {
             repo.join("file.rs").to_str().unwrap()
         );
     }
+}
+
+
+#[test]
+fn http_health_reports_service_and_sidecar_states() {
+    let (temp, mut config) = setup();
+    let (_server, base) = start_http(&temp, &mut config);
+    let client = reqwest::blocking::Client::new();
+    let body: Value = client
+        .get(format!("{base}/health"))
+        .send()
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .unwrap();
+    assert_eq!(body["status"], json!("ok"));
+    assert_eq!(body["service"], json!("thaladex-memory"));
+    assert_eq!(body["version"], json!(env!("CARGO_PKG_VERSION")));
+    assert_eq!(body["degraded"], json!(false));
+    assert_eq!(body["sidecars"]["embeddings"], json!("unconfigured"));
+    assert_eq!(body["sidecars"]["rerank"], json!("unconfigured"));
+    assert_eq!(body["sidecars"]["llm"], json!("unconfigured"));
+
+    // Configure an unreachable loopback embedding endpoint and verify degraded state
+    let (temp_deg, mut cfg_deg) = setup();
+    let dead_listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let dead_addr = dead_listener.local_addr().unwrap();
+    drop(dead_listener);
+    cfg_deg.endpoints = vec![format!("http://{dead_addr}/v1/embeddings")];
+    cfg_deg.timeout_ms = 250;
+    let (_server_deg, base_deg) = start_http(&temp_deg, &mut cfg_deg);
+    let deg_body: Value = client
+        .get(format!("{base_deg}/health"))
+        .send()
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .unwrap();
+    assert_eq!(deg_body["status"], json!("ok"));
+    assert_eq!(deg_body["degraded"], json!(true));
+    assert_eq!(deg_body["sidecars"]["embeddings"], json!("degraded"));
+
+    // Configure a healthy mock embedding endpoint and verify healthy state
+    let (temp_ok, mut cfg_ok) = setup();
+    let mock = Mock::vector(vec![1.0, 0.0, 0.0]);
+    cfg_ok.endpoints = vec![mock.endpoint.clone()];
+    let (_server_ok, base_ok) = start_http(&temp_ok, &mut cfg_ok);
+    let ok_body: Value = client
+        .get(format!("{base_ok}/health"))
+        .send()
+        .unwrap()
+        .error_for_status()
+        .unwrap()
+        .json()
+        .unwrap();
+    assert_eq!(ok_body["status"], json!("ok"));
+    assert_eq!(ok_body["degraded"], json!(false));
+    assert_eq!(ok_body["sidecars"]["embeddings"], json!("healthy"));
 }

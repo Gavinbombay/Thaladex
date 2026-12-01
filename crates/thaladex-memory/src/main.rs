@@ -65,8 +65,8 @@ fn main() -> Result<()> {
                 .unwrap_or(3600);
             std::thread::sleep(Duration::from_secs(interval));
             match Config::load(&worker_path).and_then(|c| index::build(&c)) {
-                Ok(index) => eprintln!("index refreshed: {} pages", index.pages.len()),
-                Err(_) => eprintln!("index refresh failed; previous index retained"),
+                Ok(index) => thaladex_memory::log::info("daemon", format_args!("index refreshed: {} pages", index.pages.len())),
+                Err(_) => thaladex_memory::log::warn("daemon", format_args!("index refresh failed; previous index retained")),
             }
         }
     });

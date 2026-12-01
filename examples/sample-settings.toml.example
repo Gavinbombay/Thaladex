@@ -25,3 +25,12 @@ max_http_connections = 128
 http_request_timeout_secs = 30
 max_chunk_tokens = 200
 chunk_overlap_tokens = 20
+
+# Optional Stage-2 cross-encoder reranker (fail-open when unconfigured or offline):
+# rerank_endpoint = "http://127.0.0.1:5820/v1/rerank"
+# rerank_model = "bge-reranker-v2-m3"
+# rerank_candidates = 24          # 1..=60 (default 24 for memory search)
+# rerank_blend_weight = 0.65      # 0.0..=1.0 weight of Stage-2 rerank vs Stage-1 RRF
+
+# Optional MCP tool surface profile ("full" = all 18 tools, "lean" = core tools):
+# mcp_profile = "full"

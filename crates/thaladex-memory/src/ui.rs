@@ -545,6 +545,7 @@ pub const VIEWER_HTML: &str = r##"<!doctype html>
             <option value="markdown">markdown</option>
             <option value="xml">xml</option>
             <option value="json">json</option>
+            <option value="compact">compact</option>
           </select>
         </div>
         <div>

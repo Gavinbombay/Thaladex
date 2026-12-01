@@ -2930,9 +2930,9 @@ impl DiskSegmentStore {
             ) {
                 Ok(seg) => seg,
                 Err(err) => {
-                    eprintln!(
-                        "ann_disk: skipping unreadable or corrupt segment {}: {err}",
-                        path.display()
+                    crate::log::warn(
+                        "ann_disk",
+                        format_args!("skipping unreadable or corrupt segment {}: {err}", path.display()),
                     );
                     continue;
                 }

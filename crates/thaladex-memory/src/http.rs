@@ -52,7 +52,7 @@ async fn run(config: Shared, permit: WorkPermit, name: &'static str, args: Value
             error(StatusCode::SERVICE_UNAVAILABLE)
         }
         outcome => {
-            eprintln!("HTTP operation failed: {outcome:?}");
+            crate::log::error("http", format_args!("HTTP operation failed: {outcome:?}"));
             error(StatusCode::BAD_REQUEST)
         }
     }
@@ -169,8 +169,8 @@ async fn bounded(request: Request, next: axum::middleware::Next) -> Response {
         Err(_) => error(StatusCode::PAYLOAD_TOO_LARGE),
     }
 }
-async fn health() -> Json<Value> {
-    Json(json!({"status":"ok"}))
+async fn health(State(config): State<Shared>) -> Json<Value> {
+    Json(crate::embedding::sidecar_health_report(&config))
 }
 async fn search(
     State(config): State<Shared>,
@@ -199,7 +199,7 @@ async fn search(
             error(StatusCode::SERVICE_UNAVAILABLE)
         }
         outcome => {
-            eprintln!("HTTP search failed: {outcome:?}");
+            crate::log::error("http", format_args!("HTTP search failed: {outcome:?}"));
             error(StatusCode::BAD_REQUEST)
         }
     }
@@ -1020,7 +1020,7 @@ async fn context_compile(
             error(StatusCode::SERVICE_UNAVAILABLE)
         }
         Ok(Err(err)) => {
-            eprintln!("HTTP context compile failed: {err:#}");
+            crate::log::error("http", format_args!("HTTP context compile failed: {err:#}"));
             error(StatusCode::BAD_REQUEST)
         }
         Err(_) => error(StatusCode::INTERNAL_SERVER_ERROR),
@@ -1101,7 +1101,7 @@ async fn rebuild(
         })).into_response(),
         Ok(Err(err)) if err.is::<index::BuildBusy>() => error(StatusCode::SERVICE_UNAVAILABLE),
         outcome => {
-            eprintln!("HTTP reindex failed: {outcome:?}");
+            crate::log::error("http", format_args!("HTTP reindex failed: {outcome:?}"));
             error(StatusCode::INTERNAL_SERVER_ERROR)
         }
     }
