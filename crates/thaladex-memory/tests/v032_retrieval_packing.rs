@@ -305,6 +305,8 @@ fn max_per_episode_soft_cap_lets_a_second_session_in_without_dropping_budget() {
             &PackOptions {
                 max_per_episode: cap,
                 episode_keys: episode_keys.clone(),
+                episode_decay: Some(1.0),
+                ..PackOptions::default()
             },
         )
         .selected
@@ -402,6 +404,7 @@ fn compile_context_max_per_episode_spreads_selection_across_sessions() {
             &CompileRequest {
                 token_budget: budget,
                 max_per_episode: cap,
+                episode_decay: Some(1.0),
                 ..base.clone()
             },
         )

@@ -37,6 +37,30 @@ const MAX_TRAJECTORY_STEPS_RENDERED: usize = 12;
 /// expanded with their +-1 sibling turns, keeping packs lean on long dialogues.
 pub const MAX_NEIGHBOR_EXPANSIONS: usize = 4;
 
+/// Default reader profile when `reader_profile` is omitted from `/v1/context/compile`.
+pub const DEFAULT_READER_PROFILE: &str = "standard";
+
+/// Maximum accepted character length for `reader_model`.
+pub const MAX_READER_MODEL_CHARS: usize = 256;
+
+/// Default smooth multiplicative decay per already-selected item from the same
+/// source episode (`0.88^count`), balancing multi-session spread with single-session
+/// coherence without hard lock-out.
+pub const DEFAULT_EPISODE_DECAY: f64 = 0.88;
+
+/// Default relative relevance floor for the `"standard"` (30B+ Instruct) profile.
+/// Disabled (`0.0`) so multi-hop secondary turns are never pruned away.
+pub const DEFAULT_MIN_SCORE_RATIO: f64 = 0.0;
+
+/// Default relative relevance floor for the `"thinking"` (reasoning model) profile.
+pub const THINKING_MIN_SCORE_RATIO: f64 = 0.28;
+
+/// Default relative relevance floor for the `"small"` (<= 14B model) profile.
+pub const SMALL_MIN_SCORE_RATIO: f64 = 0.25;
+
+/// Safety minimum number of MMR items kept before `min_score_ratio` stops packing early.
+pub const DEFAULT_MIN_ITEMS: usize = 5;
+
 fn default_token_budget() -> usize {
     DEFAULT_TOKEN_BUDGET
 }
@@ -53,16 +77,125 @@ fn default_max_candidates() -> usize {
     DEFAULT_MAX_CANDIDATES
 }
 
+fn default_min_items() -> Option<usize> {
+    Some(DEFAULT_MIN_ITEMS)
+}
+
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum PackFormat {
-    #[default]
     Markdown,
     Json,
     Xml,
-    /// Lean framing for small-context readers: one `[n] text` entry per selected
-    /// item, no header, citations, or per-item metadata.
+    /// Lean framing for readers: one `[n] text` entry per selected item,
+    /// without headers, citations, or per-item metadata.
+    #[default]
     Compact,
+}
+
+/// Resolved reader-model profile supplying default packing thresholds when a
+/// request omits explicit overrides.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+pub enum ReaderProfile {
+    /// 30B+ Instruct readers: no relevance floor pruning (`min_score_ratio = 0.0`).
+    Standard,
+    /// Reasoning / thinking readers: trims low-relevance tail (`min_score_ratio = 0.28`).
+    Thinking,
+    /// Small readers (<= 14B): trims distracting tail (`min_score_ratio = 0.25`).
+    Small,
+}
+
+/// Profile-derived defaults before request-level explicit overrides are applied.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ProfileDefaults {
+    pub profile: ReaderProfile,
+    pub min_score_ratio: f64,
+    pub episode_decay: f64,
+    pub pack_format: PackFormat,
+}
+
+/// Effective packing options after resolving `reader_profile` / `reader_model`
+/// and applying any explicit per-request overrides.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ResolvedCompileOptions {
+    pub profile: ReaderProfile,
+    pub min_score_ratio: f64,
+    pub episode_decay: f64,
+    pub min_items: usize,
+    pub pack_format: PackFormat,
+}
+
+fn classify_reader_model(model: &str) -> ReaderProfile {
+    let lower = model.trim().to_ascii_lowercase();
+    if lower.is_empty() {
+        return ReaderProfile::Standard;
+    }
+    let tokens: Vec<&str> = lower
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .filter(|t| !t.is_empty())
+        .collect();
+
+    let is_thinking = lower.contains("think")
+        || lower.contains("qwq")
+        || tokens.iter().any(|t| matches!(*t, "r1" | "o1" | "o3"));
+    if is_thinking {
+        return ReaderProfile::Thinking;
+    }
+
+    let is_small = tokens
+        .iter()
+        .any(|t| matches!(*t, "3b" | "4b" | "7b" | "8b" | "9b" | "12b" | "14b"));
+    if is_small {
+        return ReaderProfile::Small;
+    }
+
+    ReaderProfile::Standard
+}
+
+/// Resolve `reader_profile` (`"small" | "standard" | "thinking" | "auto"`, default
+/// `"standard"`) and optional `reader_model` into concrete packing defaults.
+pub fn resolve_reader_profile(
+    reader_profile: Option<&str>,
+    reader_model: Option<&str>,
+) -> Result<ProfileDefaults> {
+    if let Some(model) = reader_model
+        && model.chars().count() > MAX_READER_MODEL_CHARS
+    {
+        anyhow::bail!(
+            "reader_model exceeds maximum length of {MAX_READER_MODEL_CHARS} characters"
+        );
+    }
+
+    let raw = reader_profile
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(DEFAULT_READER_PROFILE);
+
+    let profile = match raw.to_ascii_lowercase().as_str() {
+        "standard" => ReaderProfile::Standard,
+        "thinking" => ReaderProfile::Thinking,
+        "small" => ReaderProfile::Small,
+        "auto" => reader_model
+            .map(classify_reader_model)
+            .unwrap_or(ReaderProfile::Standard),
+        other => anyhow::bail!(
+            "invalid reader_profile {other}: expected one of small, standard, thinking, auto"
+        ),
+    };
+
+    let min_score_ratio = match profile {
+        ReaderProfile::Standard => DEFAULT_MIN_SCORE_RATIO,
+        ReaderProfile::Thinking => THINKING_MIN_SCORE_RATIO,
+        ReaderProfile::Small => SMALL_MIN_SCORE_RATIO,
+    };
+
+    Ok(ProfileDefaults {
+        profile,
+        min_score_ratio,
+        episode_decay: DEFAULT_EPISODE_DECAY,
+        pack_format: PackFormat::Compact,
+    })
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -95,15 +228,56 @@ pub struct CompileRequest {
     /// episode so dialogue pronouns and multi-turn exchanges retain context.
     #[serde(default = "default_true")]
     pub expand_neighbors: bool,
-    /// Optional soft cap on selected memory items per source episode. Items beyond
-    /// the cap are deferred (not dropped) until no under-cap candidate fits, so a
-    /// single long session cannot crowd out a second session. `0` disables the cap.
+    /// Optional reader-model profile (`"small" | "standard" | "thinking" | "auto"`,
+    /// default `"standard"`). Supplies defaults for `min_score_ratio`, `episode_decay`,
+    /// and `pack_format` whenever those fields are omitted.
+    #[serde(default)]
+    pub reader_profile: Option<String>,
+    /// Optional reader model name inspected when `reader_profile` is `"auto"`.
+    #[serde(default)]
+    pub reader_model: Option<String>,
+    /// Optional explicit soft cap on selected memory items per source episode.
+    /// `None` or `0` disables hard deferral and relies on smooth `episode_decay`.
     #[serde(default)]
     pub max_per_episode: Option<usize>,
+    /// Smooth multiplicative diminishing-return factor applied per already-selected
+    /// item from the same episode (`decay^count`, profile default `0.88`, `1.0` disables decay).
+    #[serde(default)]
+    pub episode_decay: Option<f64>,
+    /// Optional relative relevance floor in `(0.0, 1.0]`. Once `min_items` non-pinned
+    /// candidates are selected, remaining candidates with
+    /// `score < top_score * min_score_ratio` are dropped with `below_relevance_floor`.
+    /// When omitted (`None`), uses the resolved `reader_profile` default (`0.0` for
+    /// `"standard"`, `0.28` for `"thinking"`, `0.25` for `"small"`). Explicit `0.0`
+    /// disables the floor on any profile.
+    #[serde(default)]
+    pub min_score_ratio: Option<f64>,
+    /// Safety floor on selected MMR items before `min_score_ratio` stops packing early
+    /// (default `5`).
+    #[serde(default = "default_min_items")]
+    pub min_items: Option<usize>,
     #[serde(default = "default_max_candidates")]
     pub max_candidates: usize,
     #[serde(default)]
     pub pack_format: PackFormat,
+}
+
+impl CompileRequest {
+    /// Resolve effective packing options from `reader_profile` / `reader_model`,
+    /// letting explicit request fields always override profile defaults.
+    pub fn resolve_options(&self) -> Result<ResolvedCompileOptions> {
+        let defaults = resolve_reader_profile(
+            self.reader_profile.as_deref(),
+            self.reader_model.as_deref(),
+        )?;
+        Ok(ResolvedCompileOptions {
+            profile: defaults.profile,
+            min_score_ratio: self.min_score_ratio.unwrap_or(defaults.min_score_ratio),
+            episode_decay: self.episode_decay.unwrap_or(defaults.episode_decay),
+            min_items: self.min_items.unwrap_or(DEFAULT_MIN_ITEMS),
+            pack_format: self.pack_format,
+        })
+    }
 }
 
 impl Default for CompileRequest {
@@ -122,9 +296,14 @@ impl Default for CompileRequest {
             include_scenes: true,
             include_trajectories: true,
             expand_neighbors: true,
+            reader_profile: None,
+            reader_model: None,
             max_per_episode: None,
+            episode_decay: None,
+            min_score_ratio: None,
+            min_items: Some(DEFAULT_MIN_ITEMS),
             max_candidates: DEFAULT_MAX_CANDIDATES,
-            pack_format: PackFormat::Markdown,
+            pack_format: PackFormat::Compact,
         }
     }
 }
@@ -278,11 +457,27 @@ struct PreparedCandidate {
 /// Optional packing controls for [`compile_candidates_with_options`].
 #[derive(Debug, Clone, Default)]
 pub struct PackOptions {
-    /// Soft cap on selected items sharing one episode key (`None` or `0` = no cap).
+    /// Optional explicit soft cap on selected items sharing one episode key
+    /// (`None` or `0` = no hard deferral cap).
     pub max_per_episode: Option<usize>,
-    /// Candidate id to episode key mapping used by the soft per-episode cap.
-    /// Candidates without an entry are never capped.
+    /// Smooth multiplicative per-episode decay (`decay^count`, defaults to
+    /// `DEFAULT_EPISODE_DECAY = 0.88`; set `Some(1.0)` to disable decay).
+    pub episode_decay: Option<f64>,
+    /// Optional relative relevance floor in `(0.0, 1.0]`: once at least `min_items`
+    /// non-pinned items are selected, candidates with `score < top_score * min_score_ratio`
+    /// are dropped with `why_dropped == "below_relevance_floor"`.
+    pub min_score_ratio: Option<f64>,
+    /// Safety minimum number of MMR items selected before `min_score_ratio` prunes
+    /// remaining candidates (defaults to `DEFAULT_MIN_ITEMS = 5`).
+    pub min_items: Option<usize>,
+    /// Candidate id to episode key mapping used by episode decay and optional cap.
+    /// Candidates without an entry are unaffected.
     pub episode_keys: HashMap<String, String>,
+}
+
+/// Gentle sublinear length normalization `(1 + tokens / 256)^0.25`.
+fn length_penalty(tokens: usize) -> f64 {
+    (1.0 + (tokens as f64) / 256.0).powf(0.25)
 }
 
 fn normalize_for_exact_dedup(text: &str) -> String {
@@ -437,6 +632,16 @@ pub fn compile_candidates_with_options(
     opts: &PackOptions,
 ) -> CompileResponse {
     let episode_cap = opts.max_per_episode.filter(|c| *c > 0);
+    let episode_decay = opts
+        .episode_decay
+        .filter(|d| d.is_finite() && *d > 0.0)
+        .map(|d| d.clamp(0.01, 1.0))
+        .unwrap_or(DEFAULT_EPISODE_DECAY);
+    let min_score_ratio = opts
+        .min_score_ratio
+        .filter(|r| r.is_finite() && *r > 0.0)
+        .map(|r| r.clamp(0.0, 1.0));
+    let min_items = opts.min_items.unwrap_or(DEFAULT_MIN_ITEMS);
     let budget = token_budget.clamp(MIN_TOKEN_BUDGET, MAX_TOKEN_BUDGET);
     let lambda = if diversity_lambda.is_finite() {
         diversity_lambda.clamp(0.0, 1.0)
@@ -609,8 +814,8 @@ pub fn compile_candidates_with_options(
             });
             continue;
         }
-        let length_penalty = (1.0 + (blk.tokens as f64) / 64.0).sqrt();
-        let marginal_gain = (lambda * blk.score - (1.0 - lambda) * max_sim) / length_penalty;
+        let penalty = length_penalty(blk.tokens);
+        let marginal_gain = (lambda * blk.score - (1.0 - lambda) * max_sim) / penalty;
         tokens_used += blk.tokens;
         core_tokens_used += blk.tokens;
         selected_ids.insert(blk.id.clone());
@@ -629,12 +834,18 @@ pub fn compile_candidates_with_options(
     }
 
     // Stage 4: Greedy Submodular MMR selection over remaining candidates.
+    let top_mmr_score = mmr_pool.iter().map(|c| c.score).fold(0.0_f64, f64::max);
+    let relevance_floor = min_score_ratio
+        .filter(|_| top_mmr_score > 0.0)
+        .map(|ratio| top_mmr_score * ratio);
     let mut episode_counts: HashMap<String, usize> = HashMap::new();
+    let mut mmr_selected_count = 0usize;
     let mut remaining_pool = mmr_pool;
     while !remaining_pool.is_empty() {
         let remaining_budget = budget.saturating_sub(tokens_used);
+        let enforce_floor = relevance_floor.filter(|_| mmr_selected_count >= min_items);
 
-        // First prune duplicates / near-duplicates relative to the currently selected set.
+        // First prune duplicates / near-duplicates and low-relevance tail items.
         let mut next_pool = Vec::with_capacity(remaining_pool.len());
         for cand in remaining_pool {
             let dup_exact = selected_ids.contains(&cand.id)
@@ -656,8 +867,19 @@ pub fn compile_candidates_with_options(
                     tokens: cand.tokens,
                     why_dropped: "redundant".to_string(),
                 });
+            } else if let Some(floor) = enforce_floor
+                && cand.score < floor
+            {
+                dropped.push(DroppedItem {
+                    id: cand.id,
+                    kind: cand.kind,
+                    citation: cand.citation,
+                    score: cand.score,
+                    tokens: cand.tokens,
+                    why_dropped: "below_relevance_floor".to_string(),
+                });
             } else {
-                next_pool.push((cand, max_sim, mmr_raw));
+                next_pool.push((cand, max_sim));
             }
         }
 
@@ -666,9 +888,9 @@ pub fn compile_candidates_with_options(
         }
 
         // Find the candidate fitting in `remaining_budget` that maximizes MMR marginal utility
-        // divided by a mild length penalty. With a soft per-episode cap, candidates whose
-        // episode already reached the cap are only considered when no under-cap
-        // candidate fits (deferred, never dropped by the cap itself).
+        // with smooth multiplicative per-episode decay (`episode_decay^count`) and gentle
+        // sublinear length normalization. An explicit `max_per_episode` cap is only applied
+        // when requested by the caller.
         let over_cap = |cand: &PreparedCandidate| -> bool {
             match (episode_cap, cand.episode_key.as_ref()) {
                 (Some(cap), Some(key)) => episode_counts.get(key).copied().unwrap_or(0) >= cap,
@@ -682,12 +904,23 @@ pub fn compile_candidates_with_options(
             if allow_over_cap && (best_idx.is_some() || episode_cap.is_none()) {
                 break;
             }
-            for (idx, (cand, _max_sim, mmr_raw)) in next_pool.iter().enumerate() {
+            for (idx, (cand, max_sim)) in next_pool.iter().enumerate() {
                 if cand.tokens > remaining_budget || (!allow_over_cap && over_cap(cand)) {
                     continue;
                 }
-                let length_penalty = (1.0 + (cand.tokens as f64) / 64.0).sqrt();
-                let gain = mmr_raw / length_penalty;
+                let ep_count = cand
+                    .episode_key
+                    .as_ref()
+                    .and_then(|key| episode_counts.get(key))
+                    .copied()
+                    .unwrap_or(0);
+                let ep_factor = if ep_count == 0 {
+                    1.0
+                } else {
+                    episode_decay.powi(ep_count.min(64) as i32)
+                };
+                let mmr_eff = lambda * (cand.score * ep_factor) - (1.0 - lambda) * (*max_sim);
+                let gain = mmr_eff / length_penalty(cand.tokens);
                 let is_better = match best_idx {
                     None => true,
                     Some(cur) => {
@@ -713,7 +946,7 @@ pub fn compile_candidates_with_options(
 
         let Some(chosen_idx) = best_idx else {
             // No remaining non-redundant item fits inside the remaining token budget.
-            for (cand, _, _) in next_pool {
+            for (cand, _) in next_pool {
                 dropped.push(DroppedItem {
                     id: cand.id,
                     kind: cand.kind,
@@ -726,10 +959,11 @@ pub fn compile_candidates_with_options(
             break;
         };
 
-        let (pick, _, _) = next_pool.swap_remove(chosen_idx);
+        let (pick, _) = next_pool.swap_remove(chosen_idx);
         if let Some(key) = pick.episode_key.as_ref() {
             *episode_counts.entry(key.clone()).or_insert(0) += 1;
         }
+        mmr_selected_count += 1;
         tokens_used += pick.tokens;
         selected_ids.insert(pick.id.clone());
         selected_citations.insert(pick.citation.clone());
@@ -745,7 +979,7 @@ pub fn compile_candidates_with_options(
             text: pick.text,
         });
 
-        remaining_pool = next_pool.into_iter().map(|(c, _, _)| c).collect();
+        remaining_pool = next_pool.into_iter().map(|(c, _)| c).collect();
     }
 
     let why_empty = if !selected.is_empty() {
@@ -973,6 +1207,7 @@ pub(crate) fn compile_context_with_build(
 ) -> Result<CompileResponse> {
     config.validate()?;
     search::validate_query(&req.query)?;
+    let resolved = req.resolve_options()?;
 
     let layer = req.layer.as_deref().filter(|s| !s.is_empty());
     let corpus = req.corpus.as_deref().filter(|s| !s.is_empty());
@@ -1031,6 +1266,34 @@ pub(crate) fn compile_context_with_build(
         as_of,
         max_candidates,
     )?;
+
+    // Skip episode metadata stubs whenever at least one active non-empty child
+    // fact from that same episode is already present in Stage-1 hits so wrappers
+    // neither waste rerank slots nor consume per-episode packing budget.
+    let episodes_with_facts: HashSet<i64> = mem_hits
+        .iter()
+        .filter(|h| {
+            let is_fact = h.get("record_type").and_then(Value::as_str) == Some("fact");
+            let superseded = h.get("status").and_then(Value::as_str) == Some("superseded")
+                && as_of.is_none();
+            let non_empty = h
+                .get("excerpt")
+                .and_then(Value::as_str)
+                .is_some_and(|s| !s.trim().is_empty());
+            is_fact && !superseded && non_empty
+        })
+        .filter_map(|h| h.get("episode_id").and_then(Value::as_i64))
+        .collect();
+    if !episodes_with_facts.is_empty() {
+        mem_hits.retain(|h| {
+            if h.get("record_type").and_then(Value::as_str) == Some("episode")
+                && let Some(eid) = h.get("id").and_then(Value::as_i64)
+            {
+                return !episodes_with_facts.contains(&eid);
+            }
+            true
+        });
+    }
 
     let rerank_enabled = config
         .rerank_endpoint
@@ -1273,9 +1536,12 @@ pub(crate) fn compile_context_with_build(
         candidates,
         req.token_budget,
         req.diversity_lambda,
-        req.pack_format,
+        resolved.pack_format,
         &PackOptions {
             max_per_episode: req.max_per_episode,
+            episode_decay: Some(resolved.episode_decay),
+            min_score_ratio: Some(resolved.min_score_ratio),
+            min_items: Some(resolved.min_items),
             episode_keys,
         },
     );
@@ -1300,4 +1566,135 @@ pub(crate) fn compile_context_with_build(
     );
 
     Ok(response)
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn resolve_reader_profile_covers_explicit_profiles_and_default() {
+        let default_p = resolve_reader_profile(None, None).unwrap();
+        assert_eq!(default_p.profile, ReaderProfile::Standard);
+        assert_eq!(default_p.min_score_ratio, 0.0);
+        assert_eq!(default_p.episode_decay, 0.88);
+        assert_eq!(default_p.pack_format, PackFormat::Compact);
+
+        let blank_p = resolve_reader_profile(Some("   "), None).unwrap();
+        assert_eq!(blank_p, default_p);
+
+        let std_p = resolve_reader_profile(Some("STANDARD"), None).unwrap();
+        assert_eq!(std_p.profile, ReaderProfile::Standard);
+        assert_eq!(std_p.min_score_ratio, 0.0);
+        assert_eq!(std_p.episode_decay, 0.88);
+        assert_eq!(std_p.pack_format, PackFormat::Compact);
+
+        let think_p = resolve_reader_profile(Some("thinking"), None).unwrap();
+        assert_eq!(think_p.profile, ReaderProfile::Thinking);
+        assert_eq!(think_p.min_score_ratio, 0.28);
+        assert_eq!(think_p.episode_decay, 0.88);
+        assert_eq!(think_p.pack_format, PackFormat::Compact);
+
+        let small_p = resolve_reader_profile(Some("Small"), None).unwrap();
+        assert_eq!(small_p.profile, ReaderProfile::Small);
+        assert_eq!(small_p.min_score_ratio, 0.25);
+        assert_eq!(small_p.episode_decay, 0.88);
+        assert_eq!(small_p.pack_format, PackFormat::Compact);
+
+        assert!(resolve_reader_profile(Some("turbo"), None).is_err());
+        let huge_model = "a".repeat(MAX_READER_MODEL_CHARS + 1);
+        assert!(resolve_reader_profile(Some("auto"), Some(&huge_model)).is_err());
+    }
+
+    #[test]
+    fn resolve_reader_profile_auto_classifies_models_without_false_positives() {
+        for model in [
+            "Qwen3-30B-A3B-Thinking-2507",
+            "DeepSeek-R1",
+            "deepseek-r1-distill-qwen-7b",
+            "Qwen/QwQ-32B",
+            "openai/o1-mini",
+            "o3-mini-high",
+        ] {
+            let p = resolve_reader_profile(Some("auto"), Some(model)).unwrap();
+            assert_eq!(
+                p.profile,
+                ReaderProfile::Thinking,
+                "expected thinking for {model}"
+            );
+            assert_eq!(p.min_score_ratio, THINKING_MIN_SCORE_RATIO);
+        }
+
+        for model in [
+            "Llama-3.2-3B-Instruct",
+            "Qwen3-4B-Instruct",
+            "Qwen2.5-7B-Instruct",
+            "Meta-Llama-3.1-8B-Instruct",
+            "gemma-2-9b-it",
+            "Mistral-Nemo-12B",
+            "qwen3:14b-instruct-q4_K_M",
+        ] {
+            let p = resolve_reader_profile(Some("auto"), Some(model)).unwrap();
+            assert_eq!(
+                p.profile,
+                ReaderProfile::Small,
+                "expected small for {model}"
+            );
+            assert_eq!(p.min_score_ratio, SMALL_MIN_SCORE_RATIO);
+        }
+
+        for model in [
+            "Qwen3-30B-A3B-Instruct-2507",
+            "Qwen2.5-32B-Instruct",
+            "Mistral-Small-24B-Instruct",
+            "Gemma-3-27B-IT",
+            "Llama-3.3-70B-Instruct",
+            "gpt-4o",
+            "claude-sonnet-4",
+            "",
+        ] {
+            let p = resolve_reader_profile(Some("auto"), Some(model)).unwrap();
+            assert_eq!(
+                p.profile,
+                ReaderProfile::Standard,
+                "expected standard for {model}"
+            );
+            assert_eq!(p.min_score_ratio, DEFAULT_MIN_SCORE_RATIO);
+        }
+
+        let no_model = resolve_reader_profile(Some("auto"), None).unwrap();
+        assert_eq!(no_model.profile, ReaderProfile::Standard);
+    }
+
+    #[test]
+    fn explicit_request_fields_override_profile_defaults() {
+        let req: CompileRequest = serde_json::from_value(json!({
+            "query": "override check",
+            "reader_profile": "thinking",
+            "min_score_ratio": 0.0,
+            "episode_decay": 1.0,
+            "min_items": 3,
+            "pack_format": "markdown"
+        }))
+        .unwrap();
+        let resolved = req.resolve_options().unwrap();
+        assert_eq!(resolved.profile, ReaderProfile::Thinking);
+        assert_eq!(resolved.min_score_ratio, 0.0);
+        assert_eq!(resolved.episode_decay, 1.0);
+        assert_eq!(resolved.min_items, 3);
+        assert_eq!(resolved.pack_format, PackFormat::Markdown);
+
+        let std_override: CompileRequest = serde_json::from_value(json!({
+            "query": "override standard",
+            "reader_profile": "standard",
+            "min_score_ratio": 0.33,
+            "pack_format": "xml"
+        }))
+        .unwrap();
+        let resolved_std = std_override.resolve_options().unwrap();
+        assert_eq!(resolved_std.profile, ReaderProfile::Standard);
+        assert_eq!(resolved_std.min_score_ratio, 0.33);
+        assert_eq!(resolved_std.episode_decay, DEFAULT_EPISODE_DECAY);
+        assert_eq!(resolved_std.pack_format, PackFormat::Xml);
+    }
 }

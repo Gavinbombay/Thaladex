@@ -1,6 +1,6 @@
 [package]
 name = "thaladex-memory"
-version = "0.3.2"
+version = "0.3.3"
 edition = "2024"
 license = "Apache-2.0"
 description = "Local-first, auditable memory engine for AI agents with SQLite WAL, hybrid lexical/vector retrieval, Stage-2 reranking, and token-budget context compilation."

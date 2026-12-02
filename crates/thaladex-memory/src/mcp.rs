@@ -14,8 +14,8 @@ use serde_json::{Value, json};
 use std::io::Write;
 
 pub fn tools() -> Value {
-    json!([
-        {
+    Value::Array(vec![
+        json!({
             "name": "search",
             "description": "Hybrid Vault, code, and cognitive memory search with source citations, Stage-2 reranking, temporal query hinting, and explicit conflict markers",
             "inputSchema": {
@@ -32,12 +32,12 @@ pub fn tools() -> Value {
                 "required": ["query"],
                 "additionalProperties": false
             }
-        },
-        {"name":"read_page","description":"Read a Markdown page","inputSchema":{"type":"object","properties":{"path":{"type":"string"}},"required":["path"],"additionalProperties":false}},
-        {"name":"backlinks","description":"Find pages linking to a page via wiki or Markdown links","inputSchema":{"type":"object","properties":{"path":{"type":"string"}},"required":["path"],"additionalProperties":false}},
-        {"name":"recent_changes","description":"List pages by modification time","inputSchema":{"type":"object","properties":{"limit":{"type":"integer","minimum":1,"maximum":100}},"additionalProperties":false}},
-        {"name":"append_log","description":"Append timestamped text under Notes/History; never overwrite existing bytes","inputSchema":{"type":"object","properties":{"path":{"type":"string"},"text":{"type":"string"}},"required":["path","text"],"additionalProperties":false}},
-        {
+        }),
+        json!({"name":"read_page","description":"Read a Markdown page","inputSchema":{"type":"object","properties":{"path":{"type":"string"}},"required":["path"],"additionalProperties":false}}),
+        json!({"name":"backlinks","description":"Find pages linking to a page via wiki or Markdown links","inputSchema":{"type":"object","properties":{"path":{"type":"string"}},"required":["path"],"additionalProperties":false}}),
+        json!({"name":"recent_changes","description":"List pages by modification time","inputSchema":{"type":"object","properties":{"limit":{"type":"integer","minimum":1,"maximum":100}},"additionalProperties":false}}),
+        json!({"name":"append_log","description":"Append timestamped text under Notes/History; never overwrite existing bytes","inputSchema":{"type":"object","properties":{"path":{"type":"string"},"text":{"type":"string"}},"required":["path","text"],"additionalProperties":false}}),
+        json!({
             "name": "memory_add_episode",
             "description": "Record an episodic memory in a cognitive layer with pre-write secret redaction and optional LLM OpenIE fact extraction",
             "inputSchema": {
@@ -53,8 +53,8 @@ pub fn tools() -> Value {
                 "required": ["title", "content"],
                 "additionalProperties": false
             }
-        },
-        {
+        }),
+        json!({
             "name": "memory_add_fact",
             "description": "Record a bi-temporal atomic fact linked to an episode with entity extraction and optional auto-supersession",
             "inputSchema": {
@@ -76,8 +76,8 @@ pub fn tools() -> Value {
                 "required": ["episode_id", "statement"],
                 "additionalProperties": false
             }
-        },
-        {
+        }),
+        json!({
             "name": "memory_consolidate",
             "description": "Detect and optionally supersede contradicting active facts sharing the same entity and predicate",
             "inputSchema": {
@@ -89,8 +89,8 @@ pub fn tools() -> Value {
                 },
                 "additionalProperties": false
             }
-        },
-        {
+        }),
+        json!({
             "name": "memory_sleep",
             "description": "Run sleep-time consolidation: deterministic supersession, vector and entity synonymy backfill, near-duplicate cleanup, and opt-in LLM semantic reflection",
             "inputSchema": {
@@ -102,8 +102,8 @@ pub fn tools() -> Value {
                 },
                 "additionalProperties": false
             }
-        },
-        {
+        }),
+        json!({
             "name": "memory_block_get",
             "description": "Read pinned Core Memory Blocks by optional namespace and block_key",
             "inputSchema": {
@@ -114,8 +114,8 @@ pub fn tools() -> Value {
                 },
                 "additionalProperties": false
             }
-        },
-        {
+        }),
+        json!({
             "name": "memory_block_set",
             "description": "Upsert a pinned Core Memory Block with pre-write redaction, max_chars bounds, and optimistic concurrency",
             "inputSchema": {
@@ -130,8 +130,8 @@ pub fn tools() -> Value {
                 "required": ["block_key", "content"],
                 "additionalProperties": false
             }
-        },
-        {
+        }),
+        json!({
             "name": "memory_ingest_batch",
             "description": "Transactionally ingest up to 500 episodes and facts with pre-write secret redaction on every item",
             "inputSchema": {
@@ -142,8 +142,8 @@ pub fn tools() -> Value {
                 },
                 "additionalProperties": false
             }
-        },
-        {
+        }),
+        json!({
             "name": "memory_layers",
             "description": "List cognitive memory layers with episode and fact counts",
             "inputSchema": {
@@ -151,8 +151,8 @@ pub fn tools() -> Value {
                 "properties": {},
                 "additionalProperties": false
             }
-        },
-        {
+        }),
+        json!({
             "name": "memory_compile_context",
             "description": "Start here before answering: compiles a single token-budgeted context pack from Core Blocks, active Foresight reminders, Memory Scenes, Procedural Trajectories, hybrid Facts/Episodes, and Vault docs with citations and why_dropped diagnostics.",
             "inputSchema": {
@@ -171,14 +171,19 @@ pub fn tools() -> Value {
                     "include_trajectories": {"type": "boolean", "default": true},
                     "max_candidates": {"type": "integer", "minimum": 1, "maximum": compiler::MAX_CANDIDATES_CAP, "default": compiler::DEFAULT_MAX_CANDIDATES},
                     "expand_neighbors": {"type": "boolean", "default": true},
+                    "reader_profile": {"type": "string", "enum": ["small", "standard", "thinking", "auto"], "default": compiler::DEFAULT_READER_PROFILE},
+                    "reader_model": {"type": "string", "maxLength": compiler::MAX_READER_MODEL_CHARS},
                     "max_per_episode": {"type": "integer", "minimum": 0},
-                    "pack_format": {"type": "string", "enum": ["compact", "json", "markdown", "xml"], "default": "markdown"}
+                    "episode_decay": {"type": "number", "minimum": 0.01, "maximum": 1.0, "default": compiler::DEFAULT_EPISODE_DECAY},
+                    "min_score_ratio": {"type": "number", "minimum": 0.0, "maximum": 1.0, "default": compiler::DEFAULT_MIN_SCORE_RATIO},
+                    "min_items": {"type": "integer", "minimum": 0, "default": compiler::DEFAULT_MIN_ITEMS},
+                    "pack_format": {"type": "string", "enum": ["compact", "json", "markdown", "xml"], "default": "compact"}
                 },
                 "required": ["query"],
                 "additionalProperties": false
             }
-        },
-        {
+        }),
+        json!({
             "name": "memory_scenes",
             "description": "List, match, or deterministically rebuild hierarchical thematic memory scenes",
             "inputSchema": {
@@ -192,8 +197,8 @@ pub fn tools() -> Value {
                 },
                 "additionalProperties": false
             }
-        },
-        {
+        }),
+        json!({
             "name": "memory_verify_ledger",
             "description": "Verify the tamper-evident SHA-256 hash chain over folio_audit entries",
             "inputSchema": {
@@ -201,8 +206,8 @@ pub fn tools() -> Value {
                 "properties": {},
                 "additionalProperties": false
             }
-        },
-        {
+        }),
+        json!({
             "name": "memory_foresight",
             "description": "Manage proactive foresight states: add, list, resolve, or match upcoming and entity-triggered items",
             "inputSchema": {
@@ -228,8 +233,8 @@ pub fn tools() -> Value {
                 "required": ["action"],
                 "additionalProperties": false
             }
-        },
-        {
+        }),
+        json!({
             "name": "memory_trajectories",
             "description": "Record procedural agent trajectories with Bayesian confidence updates or match relevant past workflows",
             "inputSchema": {
@@ -248,7 +253,7 @@ pub fn tools() -> Value {
                 "required": ["action"],
                 "additionalProperties": false
             }
-        }
+        }),
     ])
 }
 
