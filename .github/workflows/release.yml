@@ -62,7 +62,7 @@ jobs:
           mkdir -p "$STAGE"
           cp "target/${{ matrix.target }}/release/${BIN_NAME}" "$STAGE/"
           cp LICENSE NOTICE README.md "$STAGE/"
-          tar -cJf "dist/${BIN_NAME}-${{ matrix.target }}.tar.xz" -C "$STAGE" .
+          tar -cJf "dist/${BIN_NAME}-${{ matrix.target }}.tar.xz" -C "$STAGE" "${BIN_NAME}" LICENSE NOTICE README.md
           (cd dist && sha256sum "${BIN_NAME}-${{ matrix.target }}.tar.xz" > "${BIN_NAME}-${{ matrix.target }}.tar.xz.sha256")
           rm -rf "$STAGE"
 
