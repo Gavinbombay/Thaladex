@@ -1,0 +1,39 @@
+name: Bug Report
+description: Report a defect in Thaladex retrieval, storage, MCP, or HTTP endpoints
+title: "[bug]: "
+labels: ["bug"]
+body:
+  - type: textarea
+    id: summary
+    attributes:
+      label: Summary
+      description: Clear description of what went wrong and what you expected.
+    validations:
+      required: true
+  - type: input
+    id: version
+    attributes:
+      label: Thaladex Version / Commit SHA
+      placeholder: "v0.3.3"
+    validations:
+      required: true
+  - type: input
+    id: environment
+    attributes:
+      label: OS, Architecture, and Backend
+      placeholder: "Ubuntu 24.04 x86_64, SQLite WAL, FTS5-only or OpenVINO NPU"
+    validations:
+      required: true
+  - type: textarea
+    id: repro
+    attributes:
+      label: Reproduction Steps
+      description: Minimal sanitized config, CLI invocation, or JSON-RPC / HTTP request. Never include secrets or tokens.
+    validations:
+      required: true
+  - type: textarea
+    id: logs
+    attributes:
+      label: Relevant Logs or Diagnostics
+      description: Include any why_empty, why_dropped, or verify-ledger output.
+      render: text

@@ -1,0 +1,42 @@
+name: Benchmark Receipt
+description: Share reproducible Thaladex latency, recall, or scale benchmark results
+title: "[bench]: "
+labels: ["benchmarks"]
+body:
+  - type: input
+    id: version
+    attributes:
+      label: Thaladex Version / Commit SHA
+      placeholder: "v0.3.3"
+    validations:
+      required: true
+  - type: input
+    id: hardware
+    attributes:
+      label: Hardware Profile
+      description: CPU, NPU/iGPU/GPU, RAM, and storage type.
+      placeholder: "Intel Core Ultra 7, 32 GB RAM, NVMe SSD"
+    validations:
+      required: true
+  - type: input
+    id: dataset
+    attributes:
+      label: Dataset / Harness
+      placeholder: "LoCoMo / LongMemEval / 1M .tseg synthetic"
+    validations:
+      required: true
+  - type: textarea
+    id: command
+    attributes:
+      label: Exact Command Executed
+      render: shell
+    validations:
+      required: true
+  - type: textarea
+    id: results
+    attributes:
+      label: Benchmark Output (Recall, Latency p50/p95, RSS, VRAM)
+      description: Paste sanitized summary metrics or JSON receipt.
+      render: text
+    validations:
+      required: true
