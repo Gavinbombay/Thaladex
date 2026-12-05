@@ -13,7 +13,8 @@ Thaladex provides security fixes for the latest release on `main`.
 
 Please do not open a public GitHub issue for suspected security vulnerabilities.
 
-Report vulnerabilities privately to: `security@thaladex.app`
+Report vulnerabilities privately via GitHub Private Vulnerability Reporting:
+https://github.com/Gavinbombay/Thaladex/security/advisories/new
 
 Include:
 - Vulnerability class (for example, SSRF, XSS, path traversal, secret leak, or DoS).

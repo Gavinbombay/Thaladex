@@ -4,7 +4,6 @@ on:
   push:
     tags:
       - "v*"
-  workflow_dispatch:
 
 permissions:
   contents: read
@@ -16,6 +15,7 @@ env:
 jobs:
   build:
     name: Build (${{ matrix.target }})
+    if: startsWith(github.ref, 'refs/tags/v')
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
@@ -23,11 +23,19 @@ jobs:
         include:
           - target: x86_64-unknown-linux-gnu
             os: ubuntu-latest
-            cross: false
           - target: aarch64-unknown-linux-gnu
             os: ubuntu-24.04-arm
-            cross: false
     steps:
+      - name: Validate release tag format
+        shell: bash
+        run: |
+          set -euo pipefail
+          TAG="${GITHUB_REF_NAME}"
+          if ! printf '%s' "$TAG" | grep -Eq '^v[0-9]+\.[0-9]+\.[0-9]+([-.][A-Za-z0-9.]+)?$'; then
+            echo "Invalid release tag: $TAG" >&2
+            exit 1
+          fi
+
       - name: Checkout repository
         uses: actions/checkout@v4
         with:
@@ -69,6 +77,7 @@ jobs:
   release:
     name: Publish GitHub Release
     needs: build
+    if: startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
     permissions:
       contents: write
@@ -83,9 +92,13 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
+          TAG="${GITHUB_REF_NAME}"
+          if ! printf '%s' "$TAG" | grep -Eq '^v[0-9]+\.[0-9]+\.[0-9]+([-.][A-Za-z0-9.]+)?$'; then
+            echo "Invalid release tag: $TAG" >&2
+            exit 1
+          fi
           cd dist-all
           cat *.sha256 | sort -k2 > SHA256SUMS.txt
-          TAG="${GITHUB_REF_NAME}"
           cat <<'INST' > thaladex-memory-installer.sh
           #!/usr/bin/env sh
           set -eu
@@ -119,30 +132,45 @@ jobs:
           chmod +x thaladex-memory-installer.sh
 
       - name: Create GitHub Release
-        uses: softprops/action-gh-release@v2
-        with:
-          generate_release_notes: true
-          files: |
-            dist-all/*.tar.xz
-            dist-all/*.sha256
-            dist-all/SHA256SUMS.txt
-            dist-all/thaladex-memory-installer.sh
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          TAG="${GITHUB_REF_NAME}"
+          if ! printf '%s' "$TAG" | grep -Eq '^v[0-9]+\.[0-9]+\.[0-9]+([-.][A-Za-z0-9.]+)?$'; then
+            echo "Invalid release tag: $TAG" >&2
+            exit 1
+          fi
+          gh release create "$TAG"             --repo "${GITHUB_REPOSITORY}"             --generate-notes             dist-all/*.tar.xz             dist-all/*.sha256             dist-all/SHA256SUMS.txt             dist-all/thaladex-memory-installer.sh
 
   publish-homebrew:
     name: Update Homebrew Tap
     needs: release
+    if: startsWith(github.ref, 'refs/tags/v')
     runs-on: ubuntu-latest
-    if: startsWith(github.ref, 'refs/tags/v') && env.HAS_TAP_TOKEN == 'true'
-    env:
-      HAS_TAP_TOKEN: ${{ secrets.HOMEBREW_TAP_TOKEN != '' }}
     steps:
+      - name: Check Homebrew tap token
+        id: check
+        env:
+          HOMEBREW_TAP_TOKEN: ${{ secrets.HOMEBREW_TAP_TOKEN }}
+        shell: bash
+        run: |
+          if [ -z "${HOMEBREW_TAP_TOKEN:-}" ]; then
+            echo "skip=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "skip=false" >> "$GITHUB_OUTPUT"
+          fi
+
       - name: Download release artifacts
+        if: steps.check.outputs.skip != 'true'
         uses: actions/download-artifact@v4
         with:
           path: dist-all
           merge-multiple: true
 
       - name: Checkout Homebrew tap
+        if: steps.check.outputs.skip != 'true'
         uses: actions/checkout@v4
         with:
           repository: Gavinbombay/homebrew-tap
@@ -150,10 +178,16 @@ jobs:
           path: tap
 
       - name: Render and push Formula/thaladex-memory.rb
+        if: steps.check.outputs.skip != 'true'
         shell: bash
         run: |
           set -euo pipefail
-          VERSION="${GITHUB_REF_NAME#v}"
+          TAG="${GITHUB_REF_NAME}"
+          if ! printf '%s' "$TAG" | grep -Eq '^v[0-9]+\.[0-9]+\.[0-9]+([-.][A-Za-z0-9.]+)?$'; then
+            echo "Invalid release tag: $TAG" >&2
+            exit 1
+          fi
+          VERSION="${TAG#v}"
           SHA_X86="$(awk '{print $1}' dist-all/thaladex-memory-x86_64-unknown-linux-gnu.tar.xz.sha256)"
           SHA_ARM="$(awk '{print $1}' dist-all/thaladex-memory-aarch64-unknown-linux-gnu.tar.xz.sha256)"
           mkdir -p tap/Formula
