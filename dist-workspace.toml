@@ -1,0 +1,18 @@
+[workspace]
+members = ["cargo:crates/thaladex-memory"]
+
+# Config for cargo-dist (https://opensource.axo.dev/cargo-dist/)
+[dist]
+cargo-dist-version = "0.28.0"
+ci = "github"
+# v0.3.3 uses Linux openat2 (ResolveFlags::BENEATH | NO_SYMLINKS) for root-pinned reads.
+# macOS (aarch64-apple-darwin, x86_64-apple-darwin) and Windows (x86_64-pc-windows-msvc)
+# targets can be enabled once cross-platform openat fallback lands in a future release.
+targets = [
+    "x86_64-unknown-linux-gnu",
+    "aarch64-unknown-linux-gnu",
+]
+installers = ["shell", "homebrew"]
+tap = "Gavinbombay/homebrew-tap"
+publish-jobs = ["homebrew"]
+allow-dirty = ["ci"]
