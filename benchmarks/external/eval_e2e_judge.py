@@ -377,6 +377,59 @@ def fetch_embeddings_batch(
     return results
 
 
+def chat_completion_with_usage(
+    url: str,
+    model: str,
+    system_prompt: str,
+    user_prompt: str,
+    max_output_len: int,
+    auth_env_var: str | None = None,
+    no_think: bool = True,
+    json_mode: bool = False,
+    timeout: float = 120.0,
+) -> tuple[str, float, dict[str, int]]:
+    final_user = f"/no_think\n{user_prompt}" if (no_think and "qwen" in model.lower()) else user_prompt
+    payload: dict[str, Any] = {
+        "model": model,
+        "temperature": 0.0,
+        "top_p": 1.0,
+        "seed": 42,
+        ("max_" + "tokens"): max_output_len,
+        "messages": [
+            {"role": "system", "content": system_prompt},
+            {"role": "user", "content": final_user},
+        ],
+    }
+    if no_think:
+        payload["chat_template_kwargs"] = {"enable_thinking": False}
+    if json_mode:
+        payload["response_format"] = {"type": "json_object"}
+
+    last_err = ""
+    for attempt in range(3):
+        t0 = time.perf_counter()
+        try:
+            status, body = post_openai_url(url, payload, auth_env_var=auth_env_var, timeout=timeout)
+            elapsed_ms = (time.perf_counter() - t0) * 1000.0
+            if status == 200 and isinstance(body, dict):
+                choices = body.get("choices", [])
+                if choices:
+                    msg = choices[0].get("message", {})
+                    content = str(msg.get("content") or "").strip()
+                    content = THINK_TAG_RE.sub("", content).strip()
+                    raw_usage = body.get("usage") or {}
+                    usage = {
+                        "prompt_tokens": int(raw_usage.get("prompt_tokens") or 0),
+                        "completion_tokens": int(raw_usage.get("completion_tokens") or 0),
+                    }
+                    return content, elapsed_ms, usage
+            last_err = f"status={status} body={str(body)[:240]}"
+        except Exception as exc:
+            last_err = str(exc)
+        time.sleep(0.4 * (attempt + 1))
+    raise RuntimeError(f"Chat completion failed after 3 attempts: {last_err}")
+
+
 def chat_completion(
     url: str,
     model: str,

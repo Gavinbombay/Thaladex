@@ -50,7 +50,7 @@ pub fn rerank_documents(
     top_n: usize,
 ) -> Option<Vec<RerankCandidate>> {
     let ep = endpoint.filter(|s| !s.trim().is_empty())?;
-    if documents.is_empty() || top_n == 0 || config.validate_rerank_endpoint(ep).is_err() {
+    if query.trim().is_empty() || documents.is_empty() || top_n == 0 || config.validate_rerank_endpoint(ep).is_err() {
         return None;
     }
     let result = rerank_documents_inner(config, ep, model, query, documents, top_n);

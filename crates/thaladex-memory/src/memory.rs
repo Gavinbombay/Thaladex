@@ -332,9 +332,26 @@ pub fn validate_timestamp(val: &str, field: &str) -> Result<String> {
 /// extracting alphanumeric/underscore/hyphen/dot terms, wrapping each in double
 /// quotes, and joining with `OR`. Punctuation, operators, and unmatched quotes
 /// can never cause FTS5 syntax errors or injection.
+fn is_fts5_stop_word(lower: &str) -> bool {
+    matches!(
+        lower,
+        "a" | "an" | "and" | "are" | "as" | "at" | "be" | "been" | "but" | "by"
+            | "can" | "could" | "did" | "do" | "does" | "for" | "from" | "had" | "has"
+            | "have" | "he" | "her" | "here" | "him" | "his" | "how" | "i" | "if"
+            | "in" | "into" | "is" | "it" | "its" | "just" | "me" | "more" | "my"
+            | "of" | "on" | "one" | "or" | "our" | "out" | "she" | "so" | "some"
+            | "than" | "that" | "the" | "their" | "them" | "then" | "there" | "these"
+            | "they" | "this" | "those" | "to" | "too" | "up" | "us" | "was" | "we"
+            | "were" | "what" | "when" | "where" | "which" | "who" | "why" | "will"
+            | "with" | "would" | "you" | "your"
+    )
+}
+
 pub fn sanitize_fts5_query(query: &str) -> Option<String> {
-    let mut terms = Vec::new();
+    let mut content_terms = Vec::new();
+    let mut fallback_terms = Vec::new();
     let mut seen = HashSet::new();
+    let mut total_unique = 0usize;
     for raw in query.split(|c: char| !(c.is_alphanumeric() || matches!(c, '_' | '-' | '.'))) {
         let trimmed = raw.trim_matches(|c: char| matches!(c, '-' | '.' | '_'));
         if trimmed.is_empty() || !trimmed.chars().any(|c| c.is_alphanumeric()) {
@@ -342,17 +359,29 @@ pub fn sanitize_fts5_query(query: &str) -> Option<String> {
         }
         let bounded: String = trimmed.chars().take(MAX_FTS_TERM_CHARS).collect();
         let lower = bounded.to_ascii_lowercase();
-        if seen.insert(lower) {
-            terms.push(format!("\"{bounded}\""));
-            if terms.len() >= 64 {
-                break;
+        if seen.insert(lower.clone()) {
+            total_unique += 1;
+            let quoted = format!("\"{bounded}\"");
+            if fallback_terms.len() < 64 {
+                fallback_terms.push(quoted.clone());
+            }
+            if !is_fts5_stop_word(&lower) && content_terms.len() < 64 {
+                content_terms.push(quoted);
             }
         }
     }
-    if terms.is_empty() {
+    // Only filter stop words on long multi-sentence queries (>32 unique terms)
+    // so short/medium QA queries retain exact lexical signal while long prompts
+    // do not saturate the 64-term FTS5 cap with stop words.
+    let chosen = if total_unique > 32 && !content_terms.is_empty() {
+        content_terms
+    } else {
+        fallback_terms
+    };
+    if chosen.is_empty() {
         None
     } else {
-        Some(terms.join(" OR "))
+        Some(chosen.join(" OR "))
     }
 }
 
@@ -4210,7 +4239,7 @@ impl MemoryStore {
                     }
                     // If selective metadata filters eliminated almost all ANN candidates,
                     // fall back to exact filtered SQLite streaming scan so zero valid hits are missed.
-                    if ann_len > 0 && (!has_filters || matched_filtered >= capped_limit.min(10)) {
+                    if ann_len > 0 && (!has_filters || matched_filtered >= capped_limit) {
                         used_ann = true;
                     }
             }

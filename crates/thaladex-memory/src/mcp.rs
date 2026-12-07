@@ -294,6 +294,34 @@ pub fn tools_for_config(config: &Config) -> Value {
     }
 }
 
+
+/// Parse a JSON integer field tolerating exact integer-valued floats (e.g. `1000.0` -> `1000`),
+/// while rejecting fractional floats (`10.5`), non-finite values, or negative numbers.
+pub fn parse_json_u64_tolerant(val: &Value) -> Option<u64> {
+    if let Some(u) = val.as_u64() {
+        return Some(u);
+    }
+    let f = val.as_f64()?;
+    if f.is_finite() && f >= 0.0 && f.fract() == 0.0 && f <= (u64::MAX as f64) {
+        Some(f as u64)
+    } else {
+        None
+    }
+}
+
+/// Parse a signed JSON integer field tolerating exact integer-valued floats (e.g. `3600.0` -> `3600`).
+pub fn parse_json_i64_tolerant(val: &Value) -> Option<i64> {
+    if let Some(i) = val.as_i64() {
+        return Some(i);
+    }
+    let f = val.as_f64()?;
+    if f.is_finite() && f.fract() == 0.0 && f >= (i64::MIN as f64) && f <= (i64::MAX as f64) {
+        Some(f as i64)
+    } else {
+        None
+    }
+}
+
 fn string<'a>(args: &'a Value, key: &str) -> Result<&'a str> {
     args.get(key)
         .and_then(Value::as_str)
@@ -533,7 +561,7 @@ pub(crate) fn call_with_build(
     config.validate()?;
     let limit = args
         .get("limit")
-        .and_then(Value::as_u64)
+        .and_then(parse_json_u64_tolerant)
         .unwrap_or(20)
         .clamp(1, 100) as usize;
     match name {
@@ -713,7 +741,7 @@ pub(crate) fn call_with_build(
                 "rebuild" => {
                     let window = args
                         .get("temporal_window_secs")
-                        .and_then(Value::as_i64)
+                        .and_then(parse_json_i64_tolerant)
                         .unwrap_or(scenes::DEFAULT_TEMPORAL_WINDOW_SECS);
                     let report = scenes::rebuild_scenes(store.connection(), corpus, window)?;
                     let _ = store.record_audit(
@@ -776,7 +804,7 @@ pub(crate) fn call_with_build(
                 "resolve" => {
                     let id = args
                         .get("id")
-                        .and_then(Value::as_i64)
+                        .and_then(parse_json_i64_tolerant)
                         .context("missing integer id")?;
                     let note = args
                         .get("note")
@@ -804,7 +832,7 @@ pub(crate) fn call_with_build(
                         .filter(|s| !s.is_empty());
                     let horizon_secs = args
                         .get("horizon_secs")
-                        .and_then(Value::as_i64)
+                        .and_then(parse_json_i64_tolerant)
                         .unwrap_or(scenes::DEFAULT_FORESIGHT_HORIZON_SECS);
                     if args.get("auto_expire").and_then(Value::as_bool).unwrap_or(false) {
                         bail!("auto_expire is not allowed on read-only match; use action=expire with an explicit corpus");
