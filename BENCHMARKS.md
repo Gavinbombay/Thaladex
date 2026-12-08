@@ -18,6 +18,57 @@ This document publishes Thaladex's reproducible retrieval-quality, scale, end-to
 - **v0.3 Workspace Rust Tests**: **`178 passed, 0 failed, 3 ignored`**, `0` clippy warnings (`-D warnings`), `#![forbid(unsafe_code)]` (the ignored tests are heavy opt-in release stress benchmarks such as the 1M x 384d disk ANN run)
 - **v0.2 baseline**: `124 passed, 0 failed, 2 ignored` (`51` unit + `60` integration + `5` production chaos + `8` feature tests)
 
+## 2. v0.4.0 Verified Benchmarks (Intel NPU 3720, Cadence v2.0, 3-Arm Matrix & Surgical Post-Training)
+
+All v0.4.0 end-to-end scores below were graded by the exact same pinned judge (`Qwen3-30B-A3B-Instruct-2507-Q4_K_M`, FP16-KV) across LoCoMo (`93` QA), LongMemEval (`60` QA), and CL-bench-Life (`27` canonical tasks, `376` rubrics).
+
+![Thaladex v0.4.0 + Cadence NPU 3720 Breakthrough](docs/assets/v04-cadence-v2-breakthrough.png)
+
+### 2.0.1 Intel NPU 3720 Per-Doc `B=1` Bucketing (`CACHE_DIR`, `EXECUTION_DEVICES=["NPU"]`)
+
+| Bucket (`B=1`) | NPU 3720 (20 docs) | Per-Doc Latency | CPU FP16 (20 docs) | NPU Speedup | Rank Parity |
+|---|---:|---:|---:|---:|---:|
+| `S=128` | `122.37 ms` | `6.12 ms/doc` | `~295 ms` | `2.41x` | `1.0000` Spearman |
+| `S=256` | `274.23 ms` | `13.71 ms/doc` | `~620 ms` | `2.26x` | `1.0000` Spearman |
+| `S=384` | `417.04 ms` | `20.85 ms/doc` | `~1,020 ms` | `2.45x` | `1.0000` Spearman |
+| `S=512` | `592.20 ms` | `29.61 ms/doc` | `1,471.48 ms` | **`2.48x`** | `1.0000` Spearman |
+
+- **4-Bucket Persistent Cache Reload:** `0.477 s` warm reload on NPU 3720.
+- **Prompt Token Savings:** `97.06%` WordPiece (`~89.6%` LLM tokens) on LoCoMo, `57.56%` on LongMemEval Oracle, `90.65%` combined, and `75.73%` on CL-bench-Life 27.
+
+### 2.0.2 Cadence v2.0 8-Way Live NPU Tournament (`Gemma 4 12B Q8_0`, 4-Bucket `128,256,384,512` NPU)
+
+| Rank | Reranker Candidate | LoCoMo (93) | Cat5 (20) | LME (60) | 2-Bench Avg | CL-bench 27 (376) | Strict Solved | Behavioral | 3-Bench Composite |
+|---|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| **#1** | **`Cadence v2.0` (`v2i_blend65_v8v2a`, `0.65*v8 + 0.35*v2a`)** | `60.22%` | `90.0%` | **`55.00%`** | `57.61%` | **`71.28%`** | **`14/27`** | `59.71%` | **`62.17%`** |
+| #2 | `v2h_blend50_v8v2a` (`0.50*v8 + 0.50*v2a`) | `61.29%` | **`95.0%`** | `51.67%` | `56.48%` | `71.01%` | `13/27` | `59.71%` | `61.32%` |
+| #3 | `Cadence v1.0` (`v8` on v0.4.0 + 4-bucket `S=512`) | `59.14%` | `90.0%` | `53.33%` | `56.24%` | **`71.28%`** | `12/27` | **`63.31%`** | `61.25%` |
+| #4 | `v2a_fresh_3ep` (Dialogue-QA `#1` Specialist) | **`62.37%`** | `90.0%` | **`55.00%`** | **`58.68%`** | `64.63%` | `11/27` | `46.04%` | `60.67%` |
+| #5 | `v2f_clean_crossdoc_warmv8` | `59.14%` | `90.0%` | `53.33%` | `56.24%` | `64.89%` | `13/27` | `50.36%` | `59.12%` |
+| #6 | `v2e_pure_s512_warmv8` | `58.06%` | **`95.0%`** | `51.67%` | `54.87%` | `65.69%` | `12/27` | `49.64%` | `58.47%` |
+| #7 | `v2g_surgical_anchor_v8` | `58.06%` | `85.0%` | `51.67%` | `54.87%` | `63.30%` | `12/27` | `43.17%` | `57.68%` |
+| #8 | `v2b_warmv8_3ep` | `59.14%` | `90.0%` | `50.00%` | `54.57%` | `61.17%` | `10/27` | `42.45%` | `56.77%` |
+
+### 2.0.3 Complete 3-Arm Evaluation Matrix (Echo Local, Colab A100 >20 GB MoE, Frontier)
+
+![Thaladex v0.4.0 Complete 3-Arm Matrix](docs/assets/v04-3arm-matrix-overview.png)
+
+- **Echo Local (`153` QA):** `Gemma 4 12B Q8_0` `51.48% -> 57.61%` (`+6.13 pp`, `+13.3` LME), `Q4_K_M` `48.49% -> 52.96%` (`+4.47 pp`, beating `Q8_0` without reranking), `IQ2_M` `36.99% -> 41.05%` (`+4.06 pp`); `Qwen3.5-9B Q4_K_M` `44.81% -> 49.81%` (`+5.00 pp`); `Qwen3-30B-A3B-Instruct Q4_K_M` `51.83% -> 54.03%` (`+2.20 pp`).
+- **Colab A100 >20 GB (`153` QA + CL-bench 27):** `Gemma 4 26B-A4B Q8_0` `52.85% -> 59.52%` (`+6.67 pp`, `#1` open-weight overall), `Qwen4-35B-A3B Q4_K_M` `53.63% -> 57.20%` (`+3.57 pp`, `#1` open-weight LoCoMo at `67.74%`), `Qwen4-35B-A3B IQ2_XXS` `57.55%`, `Qwen3-30B-A3B-Instruct Q8_0` `52.66% -> 57.02%` (`+4.36 pp`, `72.07%` CL-bench 27).
+- **Frontier (`30`-QA Stratified Canary, `100%` Cat5 across all):** `Claude Sonnet` `80.00%` (`+6.66 pp` LME to `73.33%`), `Gemini Flash` `76.67% -> 73.33%` (`+6.67 pp` LME), `Codex Astra` `63.33% -> 66.67%` (`+3.34 pp`; full `27/27` CL-bench 27 `66.76%`), `Claude Haiku 4.5` `60.00%` (`+6.66 pp` LoCoMo), `Codex Luna` `53.33% -> 56.67%` (`+3.34 pp`).
+
+### 2.0.4 Surgical Frontier-Distilled LoRA SFT + KL-Anchored GRPO/RLVR Post-Training (`Cadence v2.0` Locked Contexts)
+
+![Surgical Frontier-Distilled LoRA + KL-RLVR Post-Training Results](docs/assets/v04-astra-posttrain-results.png)
+
+| Arm & Mode | LoCoMo (93) | Cat5 (20) | LME (60) | 2-Bench Avg | CL-bench 27 (376) | Behavioral | 3-Bench Composite | Completion Tokens (153 QA) | Median Latency |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
+| `Before`: `Qwen/Qwen3-14B` (Concise) | `55.91%` | `75.0%` | `43.33%` | `49.62%` | `56.38%` (`8/27`) | `36.69%` | `51.87%` | `1,583` | `647 ms` |
+| `Before`: `Qwen/Qwen3-14B` (Thinking) | **`59.14%`** | `80.0%` | **`56.67%`** | **`57.90%`** | `56.12%` (`9/27`) | `40.29%` | **`57.31%`** | `55,276` | `9,729 ms` |
+| `After-A`: `ASTRA-14B-Thinking-v1` (Pretrained) | `53.76%` | **`85.0%`** | **`56.67%`** | `55.22%` | `41.22%` (`7/27`) | `35.97%` | `50.55%` | `81,735` | `12,252 ms` |
+| `After-B`: Surgical LoRA + KL-RLVR (Thinking) | `52.69%` | **`85.0%`** | `53.33%` | `53.01%` | `44.68%` (`8/27`) | `31.65%` | `50.23%` | `79,416` | `12,426 ms` |
+| **`After-B`: Surgical LoRA + KL-RLVR (Concise)** | **`59.14%`** | **`85.0%`** | `41.67%` | `50.40%` | **`61.44%` (`9/27`, #1)** | **`43.17%` (#1)** | `54.08%` | **`2,400` (`34.1x` less)** | **`721 ms` (`17.0x` faster)** |
+
 ## 2. v0.3 Verified Benchmarks
 
 ### 2.1 Pure-Rust Disk-Backed Quantized `.tseg` ANN Scale (`1M x 384d`, `#![forbid(unsafe_code)]`, NVMe)
