@@ -8,7 +8,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet};
 
-pub const MAX_QUERY_CHARS: usize = 2048;
+pub const MAX_QUERY_CHARS: usize = 8192;
 
 pub fn validate_query(query: &str) -> anyhow::Result<()> {
     anyhow::ensure!(

@@ -341,6 +341,14 @@ pub struct CompileResponse {
     pub budget_utilization: f64,
     pub diversity_score: f64,
     pub why_empty: Option<String>,
+    #[serde(default)]
+    pub sessions_used: usize,
+    #[serde(default)]
+    pub sessions_total: usize,
+    #[serde(default)]
+    pub corpus_tokens_est: usize,
+    #[serde(default)]
+    pub tokens_saved_pct: f64,
 }
 
 /// Deterministic, calibrated token estimator for pure-Rust budget enforcement.
@@ -1012,6 +1020,10 @@ pub fn compile_candidates_with_options(
         budget_utilization,
         diversity_score,
         why_empty,
+        sessions_used: 0,
+        sessions_total: 0,
+        corpus_tokens_est: 0,
+        tokens_saved_pct: 0.0,
     }
 }
 
@@ -1531,7 +1543,8 @@ pub(crate) fn compile_context_with_build(
         }
     }
 
-    let response = compile_candidates_with_options(
+    let ep_keys_for_stats = episode_keys.clone();
+    let mut response = compile_candidates_with_options(
         &req.query,
         candidates,
         req.token_budget,
@@ -1545,6 +1558,31 @@ pub(crate) fn compile_context_with_build(
             episode_keys,
         },
     );
+
+    let (sessions_total, est_tok) = store
+        .corpus_footprint(layer, corpus)
+        .unwrap_or((0, 0));
+    let used_eps: HashSet<&str> = response
+        .selected
+        .iter()
+        .filter_map(|item| ep_keys_for_stats.get(&item.id).map(String::as_str))
+        .collect();
+    let sessions_used = if sessions_total > 0 {
+        used_eps.len().min(sessions_total)
+    } else {
+        used_eps.len()
+    };
+    let saved_pct = if est_tok > 0 {
+        (((est_tok.saturating_sub(response.tokens_used)) as f64 / est_tok as f64) * 10000.0)
+            .round()
+            / 100.0
+    } else {
+        0.0
+    };
+    response.sessions_used = sessions_used;
+    response.sessions_total = sessions_total;
+    response.corpus_tokens_est = est_tok;
+    response.tokens_saved_pct = saved_pct;
 
     let audit_query = if redaction::check_secrets(&req.query).is_err() {
         "[REDACTED QUERY]"

@@ -22,7 +22,7 @@ This document publishes Thaladex's reproducible retrieval-quality, scale, end-to
 
 All v0.4.0 end-to-end scores below were graded by the exact same pinned judge (`Qwen3-30B-A3B-Instruct-2507-Q4_K_M`, FP16-KV) across LoCoMo (`93` QA), LongMemEval (`60` QA), and CL-bench-Life (`27` canonical tasks, `376` rubrics).
 
-![Thaladex v0.4.0 + Cadence NPU 3720 Breakthrough](docs/assets/v04-cadence-v2-breakthrough.png)
+![Thaladex v0.4.0 + Cadence NPU 3720 Breakthrough](docs/assets/github-v04-cadence-ablation.png)
 
 ### 2.0.1 Intel NPU 3720 Per-Doc `B=1` Bucketing (`CACHE_DIR`, `EXECUTION_DEVICES=["NPU"]`)
 
@@ -49,17 +49,17 @@ All v0.4.0 end-to-end scores below were graded by the exact same pinned judge (`
 | #7 | `v2g_surgical_anchor_v8` | `58.06%` | `85.0%` | `51.67%` | `54.87%` | `63.30%` | `12/27` | `43.17%` | `57.68%` |
 | #8 | `v2b_warmv8_3ep` | `59.14%` | `90.0%` | `50.00%` | `54.57%` | `61.17%` | `10/27` | `42.45%` | `56.77%` |
 
-### 2.0.3 Complete 3-Arm Evaluation Matrix (Echo Local, Colab A100 >20 GB MoE, Frontier)
+### 2.0.3 Complete 3-Arm Evaluation Matrix (Local Dual-GPU (20 GB VRAM), Cloud 40 GB GPU >20 GB MoE, Frontier)
 
-![Thaladex v0.4.0 Complete 3-Arm Matrix](docs/assets/v04-3arm-matrix-overview.png)
+![Thaladex v0.4.0 Complete 3-Arm Matrix](docs/assets/github-v04-3arm-matrix.png)
 
-- **Echo Local (`153` QA):** `Gemma 4 12B Q8_0` `51.48% -> 57.61%` (`+6.13 pp`, `+13.3` LME), `Q4_K_M` `48.49% -> 52.96%` (`+4.47 pp`, beating `Q8_0` without reranking), `IQ2_M` `36.99% -> 41.05%` (`+4.06 pp`); `Qwen3.5-9B Q4_K_M` `44.81% -> 49.81%` (`+5.00 pp`); `Qwen3-30B-A3B-Instruct Q4_K_M` `51.83% -> 54.03%` (`+2.20 pp`).
-- **Colab A100 >20 GB (`153` QA + CL-bench 27):** `Gemma 4 26B-A4B Q8_0` `52.85% -> 59.52%` (`+6.67 pp`, `#1` open-weight overall), `Qwen4-35B-A3B Q4_K_M` `53.63% -> 57.20%` (`+3.57 pp`, `#1` open-weight LoCoMo at `67.74%`), `Qwen4-35B-A3B IQ2_XXS` `57.55%`, `Qwen3-30B-A3B-Instruct Q8_0` `52.66% -> 57.02%` (`+4.36 pp`, `72.07%` CL-bench 27).
+- **Local Dual-GPU (20 GB VRAM) (`153` QA):** `Gemma 4 12B Q8_0` `51.48% -> 57.61%` (`+6.13 pp`, `+13.3` LME), `Q4_K_M` `48.49% -> 52.96%` (`+4.47 pp`, beating `Q8_0` without reranking), `IQ2_M` `36.99% -> 41.05%` (`+4.06 pp`); `Qwen3.5-9B Q4_K_M` `44.81% -> 49.81%` (`+5.00 pp`); `Qwen3-30B-A3B-Instruct Q4_K_M` `51.83% -> 54.03%` (`+2.20 pp`).
+- **Cloud 40 GB GPU >20 GB (`153` QA + CL-bench 27):** `Gemma 4 26B-A4B Q8_0` `52.85% -> 59.52%` (`+6.67 pp`, `#1` open-weight overall), `Qwen4-35B-A3B Q4_K_M` `53.63% -> 57.20%` (`+3.57 pp`, `#1` open-weight LoCoMo at `67.74%`), `Qwen4-35B-A3B IQ2_XXS` `57.55%`, `Qwen3-30B-A3B-Instruct Q8_0` `52.66% -> 57.02%` (`+4.36 pp`, `72.07%` CL-bench 27).
 - **Frontier (`30`-QA Stratified Canary, `100%` Cat5 across all):** `Claude Sonnet` `80.00%` (`+6.66 pp` LME to `73.33%`), `Gemini Flash` `76.67% -> 73.33%` (`+6.67 pp` LME), `Codex Astra` `63.33% -> 66.67%` (`+3.34 pp`; full `27/27` CL-bench 27 `66.76%`), `Claude Haiku 4.5` `60.00%` (`+6.66 pp` LoCoMo), `Codex Luna` `53.33% -> 56.67%` (`+3.34 pp`).
 
 ### 2.0.4 Surgical Frontier-Distilled LoRA SFT + KL-Anchored GRPO/RLVR Post-Training (`Cadence v2.0` Locked Contexts)
 
-![Surgical Frontier-Distilled LoRA + KL-RLVR Post-Training Results](docs/assets/v04-astra-posttrain-results.png)
+![Surgical Frontier-Distilled LoRA + KL-RLVR Post-Training Results](docs/assets/github-v04-tokens-and-posttrain.png)
 
 | Arm & Mode | LoCoMo (93) | Cat5 (20) | LME (60) | 2-Bench Avg | CL-bench 27 (376) | Behavioral | 3-Bench Composite | Completion Tokens (153 QA) | Median Latency |
 |---|---:|---:|---:|---:|---:|---:|---:|---:|---:|
@@ -68,6 +68,25 @@ All v0.4.0 end-to-end scores below were graded by the exact same pinned judge (`
 | `After-A`: `ASTRA-14B-Thinking-v1` (Pretrained) | `53.76%` | **`85.0%`** | **`56.67%`** | `55.22%` | `41.22%` (`7/27`) | `35.97%` | `50.55%` | `81,735` | `12,252 ms` |
 | `After-B`: Surgical LoRA + KL-RLVR (Thinking) | `52.69%` | **`85.0%`** | `53.33%` | `53.01%` | `44.68%` (`8/27`) | `31.65%` | `50.23%` | `79,416` | `12,426 ms` |
 | **`After-B`: Surgical LoRA + KL-RLVR (Concise)** | **`59.14%`** | **`85.0%`** | `41.67%` | `50.40%` | **`61.44%` (`9/27`, #1)** | **`43.17%` (#1)** | `54.08%` | **`2,400` (`34.1x` less)** | **`721 ms` (`17.0x` faster)** |
+
+
+![Thaladex v0.3.3 + Cadence v1.0 vs v0.4.0 + Cadence v2.0 Upgrade](docs/assets/github-v04-vs-v03-upgrade.png)
+
+### 2.0.5 Native v0.4.0 `rerank_off` vs `Cadence v2.0` `rerank_on` (`Gemma 4 12B Q8_0`, Pinned Judge)
+
+| Configuration (Same v0.4.0 Binary & Judge) | LoCoMo (93) | Cat5 (20) | LME (60) | 2-Bench Avg | CL-bench 27 (376) | Strict Solved | 3-Bench Comp | Prompt Tokens (153 QA) |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| Thaladex v0.4.0 (`rerank_off`, RRF-only) | 61.29% | 90.0% | 41.67% | 51.48% | 67.55% (254/376) | 11/27 (40.7%) | 56.84% | 375,361 |
+| **Thaladex v0.4.0 + Cadence v2.0 (`rerank_on`, NPU)** | 60.22% | 90.0% | **55.00%** (+13.33 pp) | **57.61%** (+6.13 pp) | **71.28%** (268/376, +3.73 pp) | **14/27 (51.9%)** | **62.17%** (+5.33 pp) | **371,717** |
+
+### 2.0.6 No-Thaladex Raw Full-Context Frontier Baseline vs Thaladex v0.4.0 + Cadence v2.0 (`Claude Sonnet`, 30-QA Canary)
+
+| Arm (`Claude Sonnet`, Same 30 Stratified QA & Pinned Judge) | LoCoMo (15) | Cat5 | LME Oracle (15) | 2-Bench Avg | Pure Context Tokens | API Input Tokens | API Cost (USD) | p50 Latency |
+|---|---:|---:|---:|---:|---:|---:|---:|---:|
+| No-Thaladex Raw Full-Context | 93.33% | 100.0% | 100.00% | 96.67% | 356,680 | 1,038,740 | $2.5220 | 750.0 ms |
+| **Thaladex v0.4.0 + Cadence v2.0** | 86.67% | 100.0% | 60.00% | 73.33% | **60,244 (-83.1%)** | **640,458** | **$0.5742 (4.39x less)** | **688.5 ms** |
+
+*Note: On small oracle subsets that fit inside a 200K cloud context window, raw full-context stuffing maximizes Frontier recall at 4.39x higher API cost ($2.52 vs $0.57). Thaladex v0.4.0 + Cadence v2.0 cuts pure context tokens by 83.1% and API cost by 77.2%, and enables local 12B models to beat cloud Frontier on dense 50K-char CL-bench-Life 27 logs (71.28% vs 66.76%).*
 
 ## 2. v0.3 Verified Benchmarks
 

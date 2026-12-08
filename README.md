@@ -12,7 +12,7 @@
 
 **Thaladex is a portable, single-binary, `#![forbid(unsafe_code)]` Rust memory engine for AI agents (`v0.4.0`).** It combines Markdown/code vault indexing with SQLite-backed episodic and bi-temporal factual memory, hybrid lexical/vector retrieval with Stage-2 reranking, multi-hop graph expansion, a token-budget context compiler, a tamper-evident audit ledger, and an embedded zero-CDN web explorer.
 
-Thaladex is **NPU-first and zero-GPU-VRAM by design**: its reference memory path runs embeddings on an Intel NPU and cross-encoder reranking on the integrated GPU, so 100% of your discrete GPU VRAM stays free for the LLM. It remains hardware-agnostic: point it at any OpenAI-compatible `/v1/embeddings` and `/v1/rerank` endpoint (Diffuser, Ollama, llama.cpp, vLLM, OpenVINO, or cloud providers), and it degrades gracefully to built-in SQLite FTS5 BM25 lexical search when those backends are offline or unconfigured.
+Thaladex is **NPU-first and zero-GPU-VRAM by design**: its reference memory path runs both embeddings and Cadence v2.0 cross-encoder reranking on an Intel NPU 3720, so 100% of your discrete GPU VRAM stays free for the LLM. It remains hardware-agnostic: point it at any OpenAI-compatible `/v1/embeddings` and `/v1/rerank` endpoint (Diffuser, Ollama, llama.cpp, vLLM, OpenVINO, or cloud providers), and it degrades gracefully to built-in SQLite FTS5 BM25 lexical search when those backends are offline or unconfigured.
 
 [For AI agents](#for-ai-agents) · [What's new in v0.3](#whats-new-in-v03) · [Capabilities & limitations](#capabilities-and-current-limitations) · [Architecture](#architecture) · [Benchmarks](BENCHMARKS.md) · [Quickstart](#quickstart) · [Design](DESIGN.md) · [Security notes](docs/SECURITY.md) · [Security audit](AUDIT.md)
 
@@ -26,7 +26,7 @@ Thaladex targets recurring failure modes in local agent memory setups:
 
 ## What's new in v0.4.0
 
-![Thaladex v0.4.0 + Cadence NPU 3720 Breakthrough](docs/assets/v04-cadence-v2-breakthrough.png)
+![Thaladex v0.4.0 + Cadence NPU 3720 Breakthrough](docs/assets/github-v04-vs-v03-upgrade.png)
 
 - **Long-Query Gated FTS5 Stop-Word Filter & Filtered-ANN Cap Fix (`src/memory.rs`)**: Strictly gates FTS5 stop-word filtering to long queries (`>32` unique terms) while preserving short-query precision, and fixes filtered-ANN early stopping (`matched_filtered >= capped_limit`). On `gemma-4-12b-it Q8_0`, **CL-bench-Life 27 jumped `66.76% -> 71.28%` (`+4.52 pp`)** and **Behavioral Records jumped `48.92% -> 63.31%` (`+14.39 pp`)**, matching full-context raw stuffing (`63.31%`) while saving **`75.73%`** of prompt tokens.
 - **Intel NPU 3720 Per-Doc `B=1` Bucketing (`128,256,384,512`) & Cadence v2.0 Champion**: OpenVINO FP16 NPU bucketing delivers `6.12 ms/doc` (`S=128`) to `29.61 ms/doc` (`S=512`, `2.48x` faster than CPU, `0.477 s` 4-bucket cache reload, `EXECUTION_DEVICES=["NPU"]`). Across an 8-candidate live NPU tournament, **`Cadence v2.0` (`0.65 * v8 + 0.35 * v2a`)** won `#1` overall 3-bench composite (**`62.17%`**, `60.22%` LoCoMo, `55.00%` LongMemEval, `71.28%` CL-bench-Life 27, record **`14/27`** strict solved).

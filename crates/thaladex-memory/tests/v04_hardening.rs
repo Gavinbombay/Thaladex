@@ -124,3 +124,65 @@ fn sanitize_fts5_query_filters_stopwords_only_on_long_queries() {
     assert!(!long_q.contains("\"the\""));
     assert!(!long_q.contains("\"my\""));
 }
+
+#[test]
+fn long_query_up_to_8192_chars_is_accepted() {
+    assert_eq!(thaladex_memory::search::MAX_QUERY_CHARS, 8192);
+    assert!(thaladex_memory::search::validate_query(&"a".repeat(4000)).is_ok());
+    assert!(thaladex_memory::search::validate_query(&"a".repeat(8192)).is_ok());
+    assert!(thaladex_memory::search::validate_query(&"a".repeat(8193)).is_err());
+}
+
+#[test]
+fn compile_context_emits_session_and_token_savings_telemetry() {
+    let dir = tempfile::tempdir().unwrap();
+    let vault = dir.path().join("vault");
+    let state = dir.path().join("state");
+    std::fs::create_dir_all(&vault).unwrap();
+    std::fs::create_dir_all(&state).unwrap();
+
+    let cfg = thaladex_memory::config::Config {
+        vault_root: vault,
+        state_root: state.clone(),
+        ..Default::default()
+    };
+
+    let store = thaladex_memory::memory::MemoryStore::open(&state).unwrap();
+    let topics = [
+        ("Session 1", "Alice planned a winter hiking trip to Banff with detailed gear lists, insulated boots, avalanche beacons, stove fuel canisters, and multi-day route checkpoints."),
+        ("Session 2", "Bob rebuilt his espresso grinder burrs, calibrated the PID boiler temperature to 93 degrees Celsius, and logged extraction yields across twelve light roast Ethiopian lots."),
+        ("Session 3", "Carol tuned the SQLite WAL checkpoint interval, benchmarked FTS5 query latency on 100k documents, and documented memory footprint reductions for embedded Rust services."),
+        ("Session 4", "Dave organized quarterly tax receipts, vehicle maintenance logs, home insurance renewals, and municipal utility statements into separate archival folders for audit review."),
+    ];
+    for (title, body) in topics {
+        let ep = store
+            .add_episode(&thaladex_memory::memory::NewEpisode {
+                layer: "semantic".into(),
+                corpus: "bench".into(),
+                title: title.into(),
+                content: body.into(),
+                source: "test".into(),
+            })
+            .unwrap();
+        store
+            .add_fact(&thaladex_memory::memory::NewFact {
+                episode_id: ep.id,
+                statement: body.into(),
+                ..Default::default()
+            })
+            .unwrap();
+    }
+
+    let req = thaladex_memory::compiler::CompileRequest {
+        query: "What did Alice pack for the winter hiking trip to Banff?".to_string(),
+        token_budget: 128,
+        corpus: Some("bench".to_string()),
+        include_vault: false,
+        ..Default::default()
+    };
+    let resp = thaladex_memory::compiler::compile_context(&cfg, &req).unwrap();
+    assert_eq!(resp.sessions_total, 4);
+    assert!(resp.sessions_used >= 1 && resp.sessions_used <= resp.sessions_total);
+    assert!(resp.corpus_tokens_est > resp.tokens_used);
+    assert!(resp.tokens_saved_pct > 0.0 && resp.tokens_saved_pct <= 100.0);
+}

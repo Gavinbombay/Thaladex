@@ -1,6 +1,6 @@
 # How Thaladex Works
 
-Thaladex Memory v0.3.3 is a single Rust binary, `thaladex-memory`, with `forbid(unsafe_code)` on the whole crate. It is a local memory engine for an AI agent: a Markdown and code vault, plus episodic and bi-temporal facts, in SQLite. Search fuses lexical and vector hits, can expand a graph, and can ask an optional reranker for a second opinion. A context compiler then packs a cited subset that fits a token budget. Every accepted write and every refusal can be checked later on a hash-chained audit ledger.
+Thaladex Memory v0.4.0 is a single Rust binary, `thaladex-memory`, with `forbid(unsafe_code)` on the whole crate. It is a local memory engine for an AI agent: a Markdown and code vault, plus episodic and bi-temporal facts, in SQLite. Search fuses lexical and vector hits, can expand a graph, and can ask an optional reranker for a second opinion. A context compiler then packs a cited subset that fits a token budget. Every accepted write and every refusal can be checked later on a hash-chained audit ledger.
 
 If the embedding service, reranker, or optional chat sidecar is down, Thaladex keeps serving with SQLite full-text search and the deterministic extractors. Accelerators are helpful. They are not required.
 
@@ -189,3 +189,11 @@ Use port `15830` if you started `demo` or the sample settings. `thaladex-memory 
 Then write one episode, one fact, and one compile against a disposable `state_root`. Confirm the fact citation, a non-empty `compiled_text`, and `why_dropped` on anything the budget left out. A query that cannot match should return a `why_empty` code. Stop the embedding process and confirm `/health` flips that sidecar to `degraded` while lexical search still answers.
 
 Published timings and quality numbers, including the disk segment measurements and the end-to-end judge runs, live in `BENCHMARKS.md` with the scripts under `benchmarks/`. Those figures belong to the protocols in that file. The security review is summarized in `AUDIT.md` and the reporting path is `docs/SECURITY.md`. The audit is a structured review with the published Cloudflare checklist, not a third-party penetration test.
+
+## v0.4.0 Retrieval, Telemetry & Query Hardening
+
+- **Long-query gated FTS5 stop-words:** Short queries preserve all terms; multi-sentence queries with `> 32` unique terms filter English stop-words (preserving `not`) to prevent BM25 flooding on long activity logs.
+- **Filtered-ANN exact fallback cap fix:** Ensures filtered multi-corpus queries fall back to exact cosine scoring whenever ANN candidates fall short of the full requested limit.
+- **Expanded query limit (`MAX_QUERY_CHARS = 8192`):** Accepts multi-paragraph agent prompts cleanly while bounding FTS5 terms.
+- **Built-in token and session savings telemetry:** Every `/v1/context/compile` and MCP `memory_compile_context` response reports `sessions_used`, `sessions_total`, `corpus_tokens_est`, and `tokens_saved_pct`.
+- **MCP & rerank hardening:** Tolerant float-form integer parsing (`limit: 5.0`), whitespace-only reranker fail-open guard, and Intel NPU 3720 4-bucket (`128,256,384,512`) Cadence v2.0 reranking.

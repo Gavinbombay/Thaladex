@@ -5079,6 +5079,90 @@ impl MemoryStore {
     }
 
     /// List pinned Letta/MemGPT-style Core Memory Blocks filtered by optional namespace / block_key.
+    /// Return `(sessions_total, corpus_tokens_est)` for the given optional `layer`/`corpus` scope.
+    /// `sessions_total` counts stored episodes; `corpus_tokens_est` estimates raw tokens across
+    /// active facts plus episodes without child facts (`ceil(chars / 4)`).
+    pub fn corpus_footprint(
+        &self,
+        layer: Option<&str>,
+        corpus: Option<&str>,
+    ) -> Result<(usize, usize)> {
+        let mut ep_conds: Vec<&str> = Vec::new();
+        let mut ep_params: Vec<&str> = Vec::new();
+        if let Some(l) = layer {
+            ep_conds.push("layer = ?");
+            ep_params.push(l);
+        }
+        if let Some(c) = corpus {
+            ep_conds.push("corpus = ?");
+            ep_params.push(c);
+        }
+        let ep_where = if ep_conds.is_empty() {
+            String::new()
+        } else {
+            format!(" WHERE {}", ep_conds.join(" AND "))
+        };
+        let ep_sql = format!("SELECT COUNT(*) FROM episodes{ep_where}");
+        let sessions_total_i64: i64 = self
+            .conn
+            .query_row(&ep_sql, rusqlite::params_from_iter(ep_params.iter()), |r| {
+                r.get(0)
+            })
+            .unwrap_or(0);
+
+        let mut fact_conds: Vec<&str> = vec!["status != 'superseded'"];
+        let mut fact_params: Vec<&str> = Vec::new();
+        if let Some(l) = layer {
+            fact_conds.push("layer = ?");
+            fact_params.push(l);
+        }
+        if let Some(c) = corpus {
+            fact_conds.push("corpus = ?");
+            fact_params.push(c);
+        }
+        let fact_sql = format!(
+            "SELECT COALESCE(SUM(LENGTH(statement)), 0) FROM facts WHERE {}",
+            fact_conds.join(" AND ")
+        );
+        let fact_chars: i64 = self
+            .conn
+            .query_row(
+                &fact_sql,
+                rusqlite::params_from_iter(fact_params.iter()),
+                |r| r.get(0),
+            )
+            .unwrap_or(0);
+
+        let mut orphan_conds: Vec<&str> = vec![
+            "NOT EXISTS (SELECT 1 FROM facts f WHERE f.episode_id = e.id AND f.status != 'superseded')",
+        ];
+        let mut orphan_params: Vec<&str> = Vec::new();
+        if let Some(l) = layer {
+            orphan_conds.push("e.layer = ?");
+            orphan_params.push(l);
+        }
+        if let Some(c) = corpus {
+            orphan_conds.push("e.corpus = ?");
+            orphan_params.push(c);
+        }
+        let orphan_sql = format!(
+            "SELECT COALESCE(SUM(LENGTH(e.content)), 0) FROM episodes e WHERE {}",
+            orphan_conds.join(" AND ")
+        );
+        let orphan_chars: i64 = self
+            .conn
+            .query_row(
+                &orphan_sql,
+                rusqlite::params_from_iter(orphan_params.iter()),
+                |r| r.get(0),
+            )
+            .unwrap_or(0);
+
+        let total_chars = fact_chars.max(0).saturating_add(orphan_chars.max(0)) as usize;
+        let est_tok = total_chars.div_ceil(4);
+        Ok((sessions_total_i64.max(0) as usize, est_tok))
+    }
+
     pub fn list_memory_blocks(
         &self,
         namespace: Option<&str>,
