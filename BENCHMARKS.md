@@ -22,20 +22,33 @@ This document publishes Thaladex's reproducible retrieval-quality, scale, end-to
 
 All v0.4.0 end-to-end scores below were graded by the exact same pinned judge (`Qwen3-30B-A3B-Instruct-2507-Q4_K_M`, FP16-KV) across LoCoMo (`93` QA, including `20` Cat 5 unanswerable hallucination traps), LongMemEval (`60` QA), and CL-bench-Life (`27` canonical long-log tasks, `376` rubrics).
 
-### 2.0.1 3-Model Same-Hardware Competitor Shootout (`Qwen3 8B`, `Qwen3 30B Instruct`, `Qwen3 30B Thinking`)
+### 2.0.1 Controlled `Qwen4-35B-A3B` (4-bit) WITH vs WITHOUT Thaladex (`96 GB` Blackwell GPU, 153 QA)
 
-![Thaladex v0.4.0 3-Model Competitor Shootout](docs/assets/github-v04-3model-shootout.png)
+![Thaladex v0.4.0 Qwen4-35B WITH vs WITHOUT](docs/assets/github-v04-qwen4-with-vs-without.png)
 
-| Memory Engine | RAM / Write Cost | Qwen3 8B (2-Bench Avg) | Qwen3 30B Instruct (2-Bench Avg) | Qwen3 30B Thinking (2-Bench Avg) | Thinking Cat 5 (No Hallucination) |
-|---|---|---:|---:|---:|---:|
-| 8K Sliding Window | `54 MiB` / `0` LLMs | `16.1%` | `19.7%` | `12.9%` | `85%` |
-| ChromaDB (Local) | `160 MiB` / `0` LLMs | `39.2%` | `55.8%` | `37.2%` | `85%` |
-| Qdrant (Local) | `152 MiB` / `0` LLMs | `39.2%` | `56.0%` | `38.2%` | `90%` |
-| Mem0 (Local) | `187 MiB` / `518` write LLMs (`101m`) | `43.0%` | `61.3%` | `11.6%` | `55%` |
-| Thaladex v0.3.3 (`568M` iGPU reranker) | `21 MiB` / `0` LLMs | `50.4%` | **`64.9%`** | `43.5%` | `90%` |
-| **Thaladex v0.4.0 (`33M` NPU, `0 MB` GPU VRAM)** | **`22 MiB` / `0` LLMs** | **`50.5%` (#1)** | `56.2%` (beats Qdrant & ChromaDB) | **`46.7%` (#1, `+3.2 pp`)** | **`95%` (#1)** |
+All four arms ran to completion on a `96 GB` Blackwell GPU using identical `Qwen4-35B-A3B UD-Q4_K_M` weights, identical LoCoMo (`93` QA) + LongMemEval (`60` QA) questions, and the exact same pinned `Qwen3-30B-A3B-Instruct` judge:
 
-*Notes: On `Qwen3 30B Instruct`, the tiny 33M NPU reranker runs `4.5x` faster than v0.3 NPU (`55.6% -> 56.2%`) using `0 MB` GPU VRAM, while the optional 568M iGPU reranker remains available for `64.9%` peak accuracy. On `Qwen3 30B Thinking`, Mem0 collapses to `11.6%` while Thaladex v0.4.0 reaches `#1` (`46.7%`, `95%` Cat 5).*
+| Arm (`Qwen4-35B-A3B UD-Q4_K_M`, 96 GB GPU) | Peak VRAM (Measured) | LoCoMo (93) | Cat 5 | LongMemEval (60) | 2-Bench Avg | LME Cold TTFT | Prompt Tokens (153 QA) |
+|---|---:|---:|---:|---:|---:|---:|---:|
+| Without Thaladex: Raw `32K` Window | `23.4 GB` | `75.3%` | `95.0%` | `6.7%` | `41.0%` | `3.4 s` | `4.35M` |
+| Without Thaladex: Raw `128K` Window | `25.9 GB` | `74.2%` | `95.0%` | `21.7%` | `47.9%` | `15.3 s` | `10.20M` |
+| Thaladex `v0.4.0` Base (No rerank, `4K`) | `22.7 GB` | `68.8%` | `95.0%` | `51.7%` | `60.2%` | `0.36 s` | `0.37M` |
+| **Thaladex `v0.4.0` + `33M` NPU (`4K`)** | **`22.7 GB` (`-3.2 GB`)** | `71.0%` | **`95.0%`** | **`55.0%`** | **`63.0%` (`+15.1 pp` vs 128K)** | **`0.36 s` (`42x` faster)** | **`0.37M` (`-96.4%`)** |
+
+#### Fixed `12 GB` GPU VRAM Physics Proof (`Qwen3-8B`, Local RTX 3060 `12 GB`)
+
+| Arm (`Qwen3-8B`, Same 153 QA & Pinned Judge) | Peak VRAM | 12 GB Status | LoCoMo (93) | LME (60) | 2-Bench Avg | LME Cold TTFT |
+|---|---:|---|---:|---:|---:|---:|
+| `Q8_0` (8-bit) + Raw `32K` FP16 KV | `13.1 GB` (`4.6 GB` KV) | **OOM Crash on 12 GB** | - | - | - | - |
+| `Q4_K_M` (4-bit) + Raw `128K` Q8_0 KV | `16.8 GB` | **OOM on 12 GB** | `37.6%` | `20.0%` | `28.8%` | `158.7 s` (`117x` slower) |
+| `Q4_K_M` (4-bit, forced) + Raw `32K` | `9.3 GB` | Fits 12 GB | `45.2%` | `15.0%` | `30.1%` | `23.5 s` (`17.4x` slower) |
+| `Q4_K_M` (4-bit) + Thaladex `v0.4.0` (`4K`) | `5.3 GB` | Fits 12 GB | `51.6%` | `36.7%` | `44.1%` | `1.47 s` |
+| **`Q8_0` (8-bit) + Thaladex `v0.4.0` (`4K`)** | **`8.5 GB`** | **Fits 12 GB (`3.5 GB` spare)** | **`59.1%`** | **`36.7%`** | **`47.9%` (`+17.8 pp` vs 32K)** | **`1.35 s`** |
+
+#### Matched Reranker Parity (`v0.4.0`, `Qwen3-30B-A3B-Instruct`, Same Config & Pinned Judge)
+
+- **Matched `v0.4.0` pair:** `v0.4.0 + 568M bge-reranker-v2-m3` iGPU = **`56.48%`** (`61.29%` LoCoMo / `51.67%` LME) vs `v0.4.0 + 33M Cadence v2.0` NPU = **`56.23%`** (`59.14%` LoCoMo / `53.33%` LME). Net delta is only `-0.25 pp` while NPU runs `182 ms` faster on LME p50 with `0 MB` GPU VRAM.
+- **3-Model Local Shootout (`v0.4.0` `33M` NPU, `22 MiB` RAM, `0` write LLMs):** `#1` on `Qwen3-8B` (**`50.5%`** vs Mem0 `43.0%`, Qdrant `39.2%`, ChromaDB `39.2%`) and `#1` on `Qwen3-30B-Thinking` (**`46.7%`**, `95%` Cat 5, `+3.2 pp` over `v0.3.3` `43.5%`, vs Qdrant `38.2%`, ChromaDB `37.2%`, Mem0 `11.6%`).
 
 ### 2.0.2 What Changed: v0.3 vs v0.4 Upgrade & Native `rerank_off` vs `rerank_on` (`Gemma 4 12B Q8_0`)
 
