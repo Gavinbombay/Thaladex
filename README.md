@@ -39,7 +39,7 @@ Add to Claude Code, Cursor, Codex, or OpenCode MCP config:
 
 Thaladex is **NPU-first and zero-GPU-VRAM by design**: its reference memory path runs both embeddings and [Cadence v2.0](https://github.com/Gavinbombay/Cadence) cross-encoder reranking on an Intel NPU 3720, so 100% of your discrete GPU VRAM stays free for the LLM. Don't have an NPU? It remains hardware-agnostic: point it at any OpenAI-compatible `/v1/embeddings` and `/v1/rerank` endpoint on your iGPU or CPU (Diffuser, Ollama, llama.cpp, vLLM, OpenVINO, or cloud providers), and it degrades gracefully to built-in SQLite FTS5 BM25 lexical search when those backends are offline or unconfigured.
 
-[For AI agents](#for-ai-agents) · [What's new in v0.4](#whats-new-in-v040) · [What's new in v0.3](#whats-new-in-v03) · [Capabilities & limitations](#capabilities-and-current-limitations) · [Architecture](#architecture) · [Benchmarks](BENCHMARKS.md) · [Quickstart](#quickstart) · [Design](DESIGN.md) · [Security notes](docs/SECURITY.md) · [Security audit](AUDIT.md)
+[For AI agents](#for-ai-agents) · [What's new in v0.4.0](#whats-new-in-v040) · [Capabilities & limitations](#capabilities-and-current-limitations) · [Architecture](#architecture) · [Benchmarks](BENCHMARKS.md) · [Quickstart](#quickstart) · [Design](DESIGN.md) · [Security notes](docs/SECURITY.md) · [Security audit](AUDIT.md)
 
 ## Why Thaladex exists
 
@@ -55,24 +55,17 @@ Thaladex targets recurring failure modes in local agent memory setups:
 
 - **`Qwen4-35B-A3B` (4-bit) WITH vs WITHOUT Thaladex (`96 GB` Blackwell GPU, 153 QA):** On the exact same model and pinned judge, **`Thaladex v0.4.0 + NPU` (`4K` context, `22.7 GB` VRAM) scores `63.0%`** (`71.0%` LoCoMo, `95.0%` Cat 5, `55.0%` LongMemEval) in **`0.36 s`** cold TTFT, beating **Raw `128K` (`47.9%`, `25.9 GB`, `15.3 s` TTFT) by `+15.1 pp` at `42x` faster TTFT, `96.4%` fewer prompt tokens, and `3.2 GB` less VRAM**, and beating **Raw `32K` (`41.0%`, `23.4 GB`, `3.4 s` TTFT) by `+22.0 pp`**.
 - **Fixed `12 GB` GPU VRAM Proof (`Qwen3-8B`, RTX 3060 `12 GB`):** `Q8_0` (8-bit) + Raw `32K` FP16 KV crashes with `cudaMalloc failed: out of memory`. With Thaladex `4K` (`0 MB` GPU memory path), **`Q8_0` fits in `8.5 GB`** (`47.9%` avg, `1.35 s` TTFT), beating forced 4-bit Raw `32K` (`30.1%`, `23.5 s` TTFT) by **`+17.8 pp`** (`17.4x` faster) and Raw `128K` (`28.8%`, `158.7 s` TTFT) by **`+19.1 pp`** (`117x` faster).
-- **Intel NPU 4-Bucket Reranking (`128,256,384,512`, `0 MB` GPU VRAM):** OpenVINO FP16 NPU bucketing cuts LoCoMo compile latency **`4.8x`** (`1207 ms -> 251 ms`), runs `2.48x` faster than CPU FP16 with `1.0000` rank parity, and warms from cache in `0.477 s`. Matched apples-to-apples on `v0.4.0` (`Qwen3 30B Instruct`), our `33M` NPU reranker (`56.23%`) lands within **`0.25 pp`** of the `568M` iGPU reranker (`56.48%`) while running `182 ms` faster on LongMemEval p50.
+- **Intel NPU 4-Bucket Reranking (`128,256,384,512`, `0 MB` GPU VRAM):** OpenVINO FP16 NPU bucketing cuts LoCoMo compile latency **`4.8x`** (`1207 ms -> 251 ms`), runs `2.48x` faster than CPU FP16 with `1.0000` rank parity, and warms from cache in `0.477 s`. Matched apples-to-apples on `v0.4.0` (`Qwen3 30B Instruct`), Cadence v2.0 (`33M` NPU, `56.23%`) lands within **`0.25 pp`** of the `568M` iGPU reranker (`56.48%`) while running `182 ms` faster on LongMemEval p50.
 - **Long-Query Retrieval, Built-In Savings Telemetry & MCP Hardening:** Raises `MAX_QUERY_CHARS` from `2048 -> 8192`, gates FTS5 stop-word filtering to long queries (`>32` unique terms, lifting `Gemma 4 12B` behavioral logs `48.9% -> 59.7%` and `CL-bench-Life 27` to `71.3%`), emits `sessions_used`, `sessions_total`, `corpus_tokens_est`, and `tokens_saved_pct` on every `CompileResponse` (`4.39x` lower `Claude Sonnet` API bill: `$2.52 -> $0.57`), and ships with **`185` passing workspace tests** and `0` clippy warnings (`-D warnings`).
-
-## What's new in v0.3
-
-- **NPU-First, Zero-GPU-VRAM Memory Path**: Intel NPU `bge-small-en-v1.5` embeddings + OpenVINO `bge-reranker-v2-m3` FP16 on the Arc 140T iGPU (`96.9 ms` p50 per 20 documents, `+7.45 pts` LoCoMo R@10 over Stage-1) with **0 bytes of discrete GPU VRAM**.
-- **Submodular MMR Token-Budget Context Compiler (`src/compiler.rs`)**: `POST /v1/context/compile` and MCP `memory_compile_context` pack core blocks, foresight, scenes, trajectories, facts, episodes, and vault chunks into one Markdown, XML, JSON, or lean `compact` pack strictly inside `token_budget`, with optional `max_per_episode` diversity caps, selective `expand_neighbors` sibling-turn expansion, `marginal_gain` per selected item, and `why_dropped` (`redundant`, `budget_exceeded`, `superseded`, `empty`) for each rejected item.
-- **Tamper-Evident SHA-256 Hash-Chained Audit Ledger (`src/ledger.rs`)**: every `folio_audit` row now carries `prev_hash` and `entry_hash`; `GET /v1/ledger/verify`, MCP `memory_verify_ledger`, and CLI `thaladex-memory <config> verify-ledger` detect edited, deleted, or reordered rows and report the first broken sequence number.
-- **Hierarchical Memory Scenes, Foresight States & Procedural Agent Trajectories (`src/scenes.rs`)**: deterministic entity + time clustering of episodes and facts into `mem_scenes`; prioritized, due-dated `foresight_states` (open, resolved, expired) that surface proactively; and `agent_trajectories` that record step sequences, outcomes, and lessons with running success rates.
-- **Pure-Rust Disk-Backed Quantized `.tseg` ANN (`src/ann_disk.rs`)**: SHA-256-verified segments with exact `f32` vectors kept on disk; **`1,000,000 x 384d` in `2.34 ms` warm p50 with `120 MiB` index RAM and `0.9967` Recall@10** on NVMe (shipped as a tested library engine in v0.3; the live HTTP path still uses the in-RAM ANN).
-- **18 MCP tools, GitHub Actions CI, and reproducible E2E LLM-as-Judge benchmarks** (`benchmarks/external/eval_e2e_judge.py`, `benchmarks/external/bench_npu_reranker.py`).
 
 ## What is Implemented
 
 - **Unified Hybrid Memory & Vault Retrieval**: Full-corpus SQLite FTS5 BM25 + vector cosine Reciprocal Rank Fusion (`k=60`) across both the Markdown/code vault and the episodic/factual `MemoryStore` (no 200-record scan cap).
 - **True Multi-Hop Personalized PageRank (PPR)**: Power-iteration graph expansion across 1-hop, 2-hop, 3-hop, and deeper Vault links (`[[...]]`, Markdown links, and frontmatter `supersedes`/`superseded_by`/`conflicts_with`) with BFS `hop_distance` and `graph_path` tracking, plus entity-graph multi-hop expansion across linked episodes and facts.
 - **Unified Stage-2 Cross-Encoder Reranking (Vault + Memory)**: Optional `POST /v1/rerank` stage over-fetching Stage-1 candidates across both Vault `results` (`reranked: true/false`) and `memory_records` (`memory_reranked: true/false`) with strict SSRF validation and automatic fail-open fallback. A loopback OpenVINO `/v1/rerank` server ships in `benchmarks/external/bench_npu_reranker.py --serve-ov-model`.
-- **Context Compiler, Hash-Chained Ledger, Scenes, Foresight & Trajectories**: see [What's new in v0.3](#whats-new-in-v03) and [DESIGN.md](DESIGN.md).
+- **Submodular MMR Token-Budget Context Compiler (`src/compiler.rs`)**: `POST /v1/context/compile` and MCP `memory_compile_context` pack core blocks, foresight, scenes, trajectories, facts, episodes, and vault chunks into Markdown, XML, JSON, or lean `compact` packs strictly inside `token_budget`, emitting `marginal_gain`, `why_dropped`, and v0.4.0 savings telemetry (`sessions_used`, `sessions_total`, `corpus_tokens_est`, `tokens_saved_pct`).
+- **Tamper-Evident SHA-256 Hash-Chained Audit Ledger (`src/ledger.rs`)**: `prev_hash` + `entry_hash` on every `folio_audit` row, verified via `GET /v1/ledger/verify`, MCP `memory_verify_ledger`, or CLI `verify-ledger`.
+- **Hierarchical Memory Scenes, Foresight States & Procedural Agent Trajectories (`src/scenes.rs`)**: deterministic entity + time clustering into `mem_scenes`, prioritized due-dated `foresight_states`, and `agent_trajectories` with running success rates (see [DESIGN.md](DESIGN.md)).
 - **Pure-Rust Quantized ANN Engines**: in-RAM two-stage Binary CSA bitplane + symmetric `i8` index with exact `f32` SQLite rescoring (`src/ann.rs`, `98.19 ms` p50 over HTTP at `250,000` x 384d, `1.0000` Recall@10) plus the disk-backed `.tseg` engine (`src/ann_disk.rs`) for million-scale corpora under bounded RAM.
 - **HippoRAG-2 Entity Synonymy, Opt-In LLM Sidecar & Sleep Consolidation**: Builds dense/offline entity synonym links (`entity_synonym_edges`), supports opt-in OpenAI-compatible `/v1/chat/completions` extraction (`extract: true`) and semantic reflection during `POST /v1/memory/sleep` (always failing open to deterministic zero-LLM mode).
 - **Pinned Core Memory Blocks & Transactional Batch Ingest**: Letta-style versioned working memory blocks (`GET`/`PUT /v1/memory/blocks`, optimistic concurrency `expected_version` with HTTP `409`, pre-write redaction) plus atomic `POST /v1/memory/ingest/batch` (up to 500 items per transaction).
@@ -85,35 +78,38 @@ Thaladex targets recurring failure modes in local agent memory setups:
 
 ## Benchmarks at a Glance
 
-All numbers are reproducible with the scripts in [`benchmarks/`](benchmarks/); full tables, protocols, and caveats live in [BENCHMARKS.md](BENCHMARKS.md).
+All numbers are reproducible with the scripts in [`benchmarks/`](benchmarks/); full tables, protocols, and historical v0.3.3/v0.2 baselines live in [BENCHMARKS.md](BENCHMARKS.md).
 
-| Benchmark (v0.3) | Result |
+| Benchmark (v0.4.0) | Result |
 | :--- | :--- |
-| E2E LLM-as-Judge, LoCoMo-10 (200 QA x 5 arms) | Thaladex hybrid + rerank **`50.50%`** overall / **`41.25%`** answerable vs `0%` no-memory, `24.37%` lexical, `34.38%` vector |
-| E2E LLM-as-Judge, LongMemEval oracle (150 QA x 5 arms) | Thaladex hybrid + rerank **`40.67%`** judge accuracy, `0.8896` Session R@10, 4x lift on `multi-session` |
-| Zero-VRAM Stage-2 reranker (Arc 140T iGPU) | `bge-reranker-v2-m3` FP16 `96.9 ms` p50 / 20 docs, LoCoMo R@10 `0.6694` -> `0.7439` |
-| Disk-backed `.tseg` ANN (1M x 384d, NVMe) | `2.34 ms` warm p50, `119.96 MiB` index RAM, `0.9967` Recall@10 |
-| Production chaos (`prod_stress.py`) | 4/4 PASS, `1,702.41 req/s`, `49/49` `SIGKILL` durability, `21.44 MiB` peak RSS |
-| Workspace tests | `178 passed, 0 failed, 3 ignored`, `0` clippy warnings |
+| `Qwen4-35B-A3B` (4-bit) WITH vs WITHOUT (`153` QA, `96 GB` GPU) | Thaladex `v0.4.0` + `33M` NPU (`4K`, `22.7 GB` VRAM): **`63.0%`** (`0.36 s` TTFT, `-96.4%` tokens) vs Raw `128K` `47.9%` (`15.3 s`, `25.9 GB`) and Raw `32K` `41.0%` (`+15.1 pp` / `+22.0 pp`) |
+| Fixed `12 GB` GPU VRAM proof (`Qwen3-8B`, RTX 3060) | `Q8_0` + Thaladex `v0.4.0` (`4K`) fits in **`8.5 GB`** (`47.9%`, `1.35 s` TTFT); `Q8_0` + Raw `32K` OOM crashes; forced `Q4` + Raw `32K` scores `30.1%` (`23.5 s`) |
+| `Gemma 4 12B Q8_0` (`rerank_off` -> `Cadence v2.0` NPU) | LongMemEval `41.7%` -> **`55.0%`** (`+13.3 pp`), Behavioral Logs `48.9%` -> **`59.7%`** (`+10.8 pp`), CL-bench 27 **`71.3%`**, `4-bit + NPU (53.0%) > 8-bit solo (51.5%)` |
+| Intel NPU 4-bucket reranking (`Cadence v2.0`, `0 MB` GPU VRAM) | LoCoMo compile `1207 ms` -> **`251 ms`** (`4.8x` faster), `0.477 s` warm cache, `2.48x` faster than CPU FP16, `1.0000` Spearman rank parity |
+| Cloud API savings (`Claude Sonnet`, `30`-QA canary) | **`83.1%`** fewer prompt tokens (`356,680` -> `60,244`), **`4.39x`** lower bill (`$2.52` -> `$0.57`), `100%` Cat 5 refusal |
+| Disk-backed `.tseg` ANN (`1M x 384d`, NVMe) | `2.34 ms` warm p50, `119.96 MiB` index RAM, `0.9967` Recall@10 |
+| Production chaos (`prod_stress.py`) | `4/4` PASS, `1,702.41 req/s`, `49/49` `SIGKILL` durability, `21.44 MiB` peak RSS |
+| Workspace tests | **`185 passed, 0 failed, 3 ignored`**, `0` clippy warnings (`-D warnings`) |
 
-### 3-Model Head-to-Head Shootout (v0.3.3, Zero Write-Time LLM Calls)
+### v0.4.0 Competitor Shootout, Upgrade Lift & Token Savings
 
-![Thaladex 3-Model Accuracy](docs/assets/github-bench-3model-accuracy.png)
+![Thaladex v0.4.0 3-Model Shootout](docs/assets/github-v04-3model-shootout.png)
 
-![Thaladex Efficiency](docs/assets/github-bench-efficiency.png)
+![Thaladex v0.3 vs v0.4 Upgrade](docs/assets/github-v04-v03-vs-v04-upgrade.png)
 
-![Thaladex Tokens](docs/assets/github-bench-tokens.png)
+![Thaladex v0.4.0 Quant Scaling and Cloud Frontier](docs/assets/github-v04-quants-and-frontier.png)
 
-| Model (Same Hardware & Prompts) | Thaladex v0.3.3 | Mem0 2.2.1 | Qdrant Local | ChromaDB Local | 8K Window |
+![Thaladex v0.4.0 Token, Session and Cost Savings](docs/assets/github-v04-tokens-and-sessions.png)
+
+| Model (Same Hardware & Pinned Judge) | Thaladex v0.4.0 (`33M` NPU) | Mem0 2.2.1 | Qdrant Local | ChromaDB Local | 8K Window |
 | :--- | :---: | :---: | :---: | :---: | :---: |
-| **`Qwen3-8B` (2-Bench Avg)** | **50.4% (#1)** | 43.0% | 39.3% | 39.3% | 16.2% |
-| **`Qwen3-30B-A3B-Instruct` (2-Bench Avg)** | **64.9% (#1)** | 61.3% | 56.1% | 55.8% | 19.7% |
-| **`Qwen3-30B-A3B-Thinking` (2-Bench Avg)** | **43.5% (#1)** | 11.6% | 38.2% | 37.2% | 12.9% |
-| **Total Ingest (1,796 turns / 121 sessions)** | **41.7s (0 LLM calls)** | 101.1 min to 5.99 hr (518 LLM calls) | 33.1s (0) | 31.9s (0) | 0s |
-| **Peak Process RAM (RSS)** | **14.9 to 20.6 MiB** | 145.4 to 187.1 MiB | 116.4 to 152.0 MiB | 120.0 to 160.0 MiB | 54.2 MiB |
-| **Measured GPU Power Draw (Ingest + Search)** | **34.8 to 56.2 W** | 205.2 to 210.2 W | 67.2 to 104.4 W | 74.5 to 105.0 W | 76.4 to 158.3 W |
+| **`Qwen3-8B` (2-Bench Avg)** | **50.5% (#1)** | 43.0% | 39.2% | 39.2% | 16.2% |
+| **`Qwen3-30B-A3B-Thinking` (2-Bench Avg)** | **46.7% (#1, 95% Cat 5)** | 11.6% | 38.2% | 37.2% | 12.9% |
+| **Matched `v0.4.0` Parity (`Qwen3-30B-Instruct`)** | **56.23%** (`33M` NPU, `0 MB` GPU) | vs `56.48%` (`568M` iGPU, `-0.25 pp`, `182 ms` faster LME p50) | | | |
+| **Total Ingest (`1,796` turns / `121` sessions)** | **41.7s (`0` LLM calls)** | `101.1 min` to `5.99 hr` (`518` LLM calls) | `33.1s` (`0`) | `31.9s` (`0`) | `0s` |
+| **Peak Process RAM (RSS)** | **14.9 to 22 MiB** | `145.4` to `187.1 MiB` | `116.4` to `152.0 MiB` | `120.0` to `160.0 MiB` | `54.2 MiB` |
 
-The E2E runs pair the zero-VRAM memory path with a local `Qwen3-8B-Q4_K_M` reader and judge on a discrete RTX 3060 12GB. Retrieval recall reaches `0.96` to `1.00` on several categories where answer accuracy stays low, so the 8B reader, not retrieval, is the main ceiling; rerun with any stronger model via `--llm-url`.
+Full v0.4.0 breakdowns (including `Qwen4-35B-A3B`, `Gemma 4 12B/26B`, quant scaling, cloud frontier canaries, and historical v0.3.3 tables) are published in [BENCHMARKS.md](BENCHMARKS.md).
 
 ## Capabilities and Current Limitations
 
@@ -121,8 +117,8 @@ Thaladex is engineered for transparency. Before adopting it, review its current 
 
 | Area | Current Implementation | Known Limitation |
 | :--- | :--- | :--- |
-| **Vector Indexing** | In-RAM two-stage quantized ANN (`src/ann.rs`) on the live search path, plus disk-backed `.tseg` segments (`src/ann_disk.rs`) benchmarked at `1,000,000` x 384d (`2.34 ms` warm p50, `0.9967` R@10) | In-RAM ANN is capped at `1,000,000` vectors per DB and `16` cached DBs. In v0.3 the `.tseg` engine is a tested library component not yet wired into HTTP/MCP search, and its scale numbers come from synthetic clustered vectors. |
-| **Answer Quality** | Reproducible five-arm E2E LLM-as-Judge harness with per-question traces and SHA-256 manifests | Published accuracies use a local 8B Q4 model as both reader and judge on stratified samples (200 and 150 questions); absolute numbers are reader-bound. |
+| **Vector Indexing** | In-RAM two-stage quantized ANN (`src/ann.rs`) plus live disk-backed `.tseg` segments (`src/ann_disk.rs`, `POST /v1/memory/ann/compact`, auto-compacted above `500,000` vectors in `/v1/memory/sleep`) benchmarked at `1,000,000` x 384d (`2.34 ms` warm p50, `0.9967` R@10) | In-RAM ANN is capped at `1,000,000` vectors per DB and `16` cached DBs. The `1M`-vector `.tseg` scale benchmark uses synthetic clustered vectors. |
+| **Answer Quality** | Reproducible E2E LLM-as-Judge harness with per-question traces and SHA-256 manifests (`LoCoMo 93 QA`, `LongMemEval 60 QA`, `CL-bench-Life 27`) | v0.4.0 scores use a pinned local `Qwen3-30B-A3B-Instruct` judge across `8B` to `35B` local readers plus `30`-QA cloud frontier canaries; absolute scores vary by reader model and judge. |
 | **Context Compiler** | Deterministic submodular MMR selection with a calibrated pure-Rust token estimator | Token counts are a conservative estimate, not a model-specific tokenizer; leave headroom for tight provider limits. |
 | **Entity & Triple Extraction** | Deterministic zero-LLM pattern matching, canonicalization, and explicit triple fields | Not an LLM-driven open-IE pipeline unless the opt-in `llm_endpoint` sidecar is configured. |
 | **Temporal Decay** | Adaptive exponential retention heuristic (`exp(-t / S)`) with `procedural` exemption | A practical scoring heuristic for recency and reinforcement, not a clinically validated cognitive model. |
@@ -153,14 +149,14 @@ flowchart LR
     Pipeline -->|"Embeddings (Optional)"| Embed["/v1/embeddings (Intel NPU / Diffuser / Local / Cloud)"]
     Pipeline -->|"Quantized ANN"| ANN["In-RAM ANN + Disk .tseg Segments"]
     Pipeline -->|"Multi-Hop Graph"| PPR["Personalized PageRank + BFS Paths"]
-    Pipeline -->|"Stage-2 Rerank (Optional)"| Rerank["Cross-Encoder /v1/rerank (iGPU, Fail-Open)"]
+    Pipeline -->|"Stage-2 Rerank (Optional)"| Rerank["Cadence v2.0 /v1/rerank (NPU / iGPU / CPU, Fail-Open)"]
     Engine -->|"Token-Budget Packing"| Compiler["Context Compiler (MMR + why_dropped)"]
     Compiler -->|"Candidates"| Pipeline
     Compiler -->|"Proactive Signals"| Scenes["Scenes + Foresight + Trajectories"]
     Engine -->|"Zero-CDN UI"| UI["Embedded Loopback UI (/viewer + /folio)"]
 ```
 
-See [DESIGN.md](DESIGN.md) for the full schema, retrieval pipeline, v0.3 subsystems, and scaling analysis.
+See [DESIGN.md](DESIGN.md) for the full schema, retrieval pipeline, core subsystems, and scaling analysis.
 
 
 ### First-Run Onboarding, Lean MCP & Observatory UI
@@ -195,8 +191,8 @@ mkdir -p ./vault ./state
 
 The sample configuration binds to `127.0.0.1:15830` (`Config::default()` binds to `127.0.0.1:5890`). Non-loopback bind addresses are rejected at startup.
 
-Optional v0.3.1/v0.3.3 retrieval and sidecar config fields:
-- `rerank_endpoint` / `rerank_model`: OpenAI-compatible `/v1/rerank` sidecar (default model `bge-reranker`).
+Optional retrieval and sidecar config fields:
+- `rerank_endpoint` / `rerank_model`: OpenAI-compatible `/v1/rerank` sidecar (recommended: [Cadence v2.0](https://github.com/Gavinbombay/Cadence) `cadence-reranker-v2` on NPU/iGPU/CPU, or `bge-reranker`).
 - `rerank_candidates`: Stage-1 candidate pool forwarded to Stage-2 reranking (`1..=60`, default `24` for memory search).
 - `rerank_blend_weight`: blend weight for normalized Stage-2 rerank score vs normalized Stage-1 RRF score (`0.0..=1.0`, default `0.65`).
 - `mcp_profile`: `"full"` (all 18 MCP tools, default) or `"lean"` (compact core toolset).

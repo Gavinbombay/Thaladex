@@ -2,7 +2,8 @@
 
 This document publishes Thaladex's reproducible retrieval-quality, scale, end-to-end answer-quality, and production-chaos measurements. Every number below was measured against the compiled `target/release/thaladex-memory` binary (`cargo build --release --workspace --locked`) or the release-mode Rust test harness on the reference machine described in Section 1, using zero-dependency Python 3 runners under [`benchmarks/`](benchmarks/).
 
-- **Section 2** holds the **v0.3 verified results** (disk-backed ANN at 1M scale, zero-GPU-VRAM reranker shootout, end-to-end LLM-as-Judge evaluation, and v0.3 production chaos gates).
+- **Section 2.0** holds the **v0.4.0 verified results** (`Qwen4-35B` WITH vs WITHOUT, fixed `12 GB` VRAM proof, v0.3 vs v0.4 upgrade, 4-bucket Intel NPU latency, quant scaling, cloud frontier canary, and token/cost savings).
+- **Section 2** preserves the **v0.3 verified results** (disk-backed ANN at 1M scale, zero-GPU-VRAM reranker shootout, end-to-end LLM-as-Judge evaluation, and v0.3 production chaos gates).
 - **Section 3** keeps the **v0.2 baseline references** (full-suite retrieval-only LoCoMo-10 and LongMemEval, in-RAM ANN scale, and the 4-track feature suite) so regressions and improvements stay comparable.
 - **Appendix A** summarizes the hardware matrix and embedding model notes behind the NPU-first design.
 
@@ -12,7 +13,7 @@ This document publishes Thaladex's reproducible retrieval-quality, scale, end-to
 - **OS**: Linux 7.0.0-43-generic (`x86_64`)
 - **Memory-side accelerators (0 bytes discrete GPU VRAM)**:
   - Stage-1 embeddings: local OpenAI-compatible server on the **Intel NPU** (`http://127.0.0.1:18610/v1/embeddings`, model `bge-small-en-v1.5`, 384 dimensions)
-  - Stage-2 reranking: OpenVINO `bge-reranker-v2-m3` FP16 on the **Intel Arc 140T iGPU**, served over loopback `POST /v1/rerank` by `benchmarks/external/bench_npu_reranker.py --serve-ov-model`
+  - Stage-2 reranking: **[Cadence v2.0](https://github.com/Gavinbombay/Cadence)** (`33M` FP16, 4-bucket `128/256/384/512` on **Intel NPU**, `0 MB` discrete GPU VRAM) for v0.4.0, alongside the v0.3 OpenVINO `bge-reranker-v2-m3` FP16 **Intel Arc 140T iGPU** baseline over loopback `POST /v1/rerank`
 - **Optional LLM sidekick (E2E evaluation only)**: discrete NVIDIA RTX 3060 12GB running `Qwen3-8B-Q4_K_M` through an OpenAI-compatible `/v1/chat/completions` server, used strictly as the Answer and Judge LLM
 - **Runners**: Python 3.14 standard library only (`benchmarks/run_benchmarks.py`, `benchmarks/prod_stress.py`, `benchmarks/external/*.py`)
 - **v0.4.0 Workspace Rust Tests**: **`185 passed, 0 failed, 3 ignored`** (up from `178` in v0.3), `0` clippy warnings (`-D warnings`), `#![forbid(unsafe_code)]` (the ignored tests are heavy opt-in release stress benchmarks such as the 1M x 384d disk ANN run)
