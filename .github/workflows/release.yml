@@ -1,0 +1,224 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+
+permissions:
+  contents: read
+
+env:
+  CARGO_TERM_COLOR: always
+  BIN_NAME: thaladex-memory
+
+jobs:
+  build:
+    name: Build (${{ matrix.target }})
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - target: x86_64-unknown-linux-gnu
+            os: ubuntu-latest
+          - target: aarch64-unknown-linux-gnu
+            os: ubuntu-24.04-arm
+    steps:
+      - name: Validate release tag format
+        shell: bash
+        run: |
+          set -euo pipefail
+          TAG="${GITHUB_REF_NAME}"
+          if ! printf '%s' "$TAG" | grep -Eq '^v[0-9]+\.[0-9]+\.[0-9]+([-.][A-Za-z0-9.]+)?$'; then
+            echo "Invalid release tag: $TAG" >&2
+            exit 1
+          fi
+
+      - name: Checkout repository
+        uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Install Rust toolchain
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: ${{ matrix.target }}
+
+      - name: Cache Cargo artifacts
+        uses: Swatinem/rust-cache@v2
+        with:
+          key: release-${{ matrix.target }}
+
+      - name: Build release binary
+        run: cargo build --release --locked --bin ${{ env.BIN_NAME }} --target ${{ matrix.target }}
+
+      - name: Package archive and SHA-256 checksum
+        shell: bash
+        run: |
+          set -euo pipefail
+          STAGE="dist/${BIN_NAME}-${{ matrix.target }}"
+          mkdir -p "$STAGE"
+          cp "target/${{ matrix.target }}/release/${BIN_NAME}" "$STAGE/"
+          cp LICENSE NOTICE README.md "$STAGE/"
+          tar -cJf "dist/${BIN_NAME}-${{ matrix.target }}.tar.xz" -C "$STAGE" "${BIN_NAME}" LICENSE NOTICE README.md
+          (cd dist && sha256sum "${BIN_NAME}-${{ matrix.target }}.tar.xz" > "${BIN_NAME}-${{ matrix.target }}.tar.xz.sha256")
+          rm -rf "$STAGE"
+
+      - name: Upload build artifacts
+        uses: actions/upload-artifact@v4
+        with:
+          name: dist-${{ matrix.target }}
+          path: |
+            dist/*.tar.xz
+            dist/*.sha256
+
+  release:
+    name: Publish GitHub Release
+    needs: build
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    permissions:
+      contents: write
+    steps:
+      - name: Download all artifacts
+        uses: actions/download-artifact@v4
+        with:
+          path: dist-all
+          merge-multiple: true
+
+      - name: Generate combined SHA256SUMS.txt and shell installer
+        shell: bash
+        run: |
+          set -euo pipefail
+          TAG="${GITHUB_REF_NAME}"
+          if ! printf '%s' "$TAG" | grep -Eq '^v[0-9]+\.[0-9]+\.[0-9]+([-.][A-Za-z0-9.]+)?$'; then
+            echo "Invalid release tag: $TAG" >&2
+            exit 1
+          fi
+          cd dist-all
+          cat *.sha256 | sort -k2 > SHA256SUMS.txt
+          cat <<'INST' > thaladex-memory-installer.sh
+          #!/usr/bin/env sh
+          set -eu
+          REPO="Gavinbombay/Thaladex"
+          BIN="thaladex-memory"
+          INSTALL_DIR="${THALADEX_INSTALL_DIR:-$HOME/.local/bin}"
+          OS="$(uname -s)"
+          ARCH="$(uname -m)"
+          if [ "$OS" != "Linux" ]; then
+            echo "Error: thaladex-memory v0.3.x prebuilt binaries currently support Linux only." >&2
+            exit 1
+          fi
+          case "$ARCH" in
+            x86_64|amd64) TARGET="x86_64-unknown-linux-gnu" ;;
+            aarch64|arm64) TARGET="aarch64-unknown-linux-gnu" ;;
+            *) echo "Unsupported architecture: $ARCH" >&2; exit 1 ;;
+          esac
+          ARCHIVE="${BIN}-${TARGET}.tar.xz"
+          URL="https://github.com/${REPO}/releases/latest/download/${ARCHIVE}"
+          SUM_URL="${URL}.sha256"
+          TMP="$(mktemp -d)"
+          trap 'rm -rf "$TMP"' EXIT
+          curl -fsSL "$URL" -o "$TMP/$ARCHIVE"
+          curl -fsSL "$SUM_URL" -o "$TMP/$ARCHIVE.sha256"
+          (cd "$TMP" && sha256sum -c "$ARCHIVE.sha256")
+          mkdir -p "$INSTALL_DIR"
+          tar -xJf "$TMP/$ARCHIVE" -C "$TMP" "$BIN"
+          install -m 0755 "$TMP/$BIN" "$INSTALL_DIR/$BIN"
+          echo "Installed ${BIN} to ${INSTALL_DIR}/${BIN}"
+          INST
+          chmod +x thaladex-memory-installer.sh
+
+      - name: Create GitHub Release
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          TAG="${GITHUB_REF_NAME}"
+          if ! printf '%s' "$TAG" | grep -Eq '^v[0-9]+\.[0-9]+\.[0-9]+([-.][A-Za-z0-9.]+)?$'; then
+            echo "Invalid release tag: $TAG" >&2
+            exit 1
+          fi
+          gh release create "$TAG"             --repo "${GITHUB_REPOSITORY}"             --generate-notes             dist-all/*.tar.xz             dist-all/*.sha256             dist-all/SHA256SUMS.txt             dist-all/thaladex-memory-installer.sh
+
+  publish-homebrew:
+    name: Update Homebrew Tap
+    needs: release
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    steps:
+      - name: Check Homebrew tap token
+        id: check
+        env:
+          HOMEBREW_TAP_TOKEN: ${{ secrets.HOMEBREW_TAP_TOKEN }}
+        shell: bash
+        run: |
+          if [ -z "${HOMEBREW_TAP_TOKEN:-}" ]; then
+            echo "skip=true" >> "$GITHUB_OUTPUT"
+          else
+            echo "skip=false" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: Download release artifacts
+        if: steps.check.outputs.skip != 'true'
+        uses: actions/download-artifact@v4
+        with:
+          path: dist-all
+          merge-multiple: true
+
+      - name: Checkout Homebrew tap
+        if: steps.check.outputs.skip != 'true'
+        uses: actions/checkout@v4
+        with:
+          repository: Gavinbombay/homebrew-tap
+          token: ${{ secrets.HOMEBREW_TAP_TOKEN }}
+          path: tap
+
+      - name: Render and push Formula/thaladex-memory.rb
+        if: steps.check.outputs.skip != 'true'
+        shell: bash
+        run: |
+          set -euo pipefail
+          TAG="${GITHUB_REF_NAME}"
+          if ! printf '%s' "$TAG" | grep -Eq '^v[0-9]+\.[0-9]+\.[0-9]+([-.][A-Za-z0-9.]+)?$'; then
+            echo "Invalid release tag: $TAG" >&2
+            exit 1
+          fi
+          VERSION="${TAG#v}"
+          SHA_X86="$(awk '{print $1}' dist-all/thaladex-memory-x86_64-unknown-linux-gnu.tar.xz.sha256)"
+          SHA_ARM="$(awk '{print $1}' dist-all/thaladex-memory-aarch64-unknown-linux-gnu.tar.xz.sha256)"
+          mkdir -p tap/Formula
+          cat <<FORMULA > tap/Formula/thaladex-memory.rb
+          class ThaladexMemory < Formula
+            desc "Local-first, auditable memory engine for AI agents"
+            homepage "https://github.com/Gavinbombay/Thaladex"
+            version "${VERSION}"
+            license "Apache-2.0"
+
+            on_linux do
+              if Hardware::CPU.arm?
+                url "https://github.com/Gavinbombay/Thaladex/releases/download/v${VERSION}/thaladex-memory-aarch64-unknown-linux-gnu.tar.xz"
+                sha256 "${SHA_ARM}"
+              else
+                url "https://github.com/Gavinbombay/Thaladex/releases/download/v${VERSION}/thaladex-memory-x86_64-unknown-linux-gnu.tar.xz"
+                sha256 "${SHA_X86}"
+              end
+            end
+
+            def install
+              bin.install "thaladex-memory"
+            end
+
+            test do
+              assert_match "usage: thaladex-memory", shell_output("#{bin}/thaladex-memory --help")
+            end
+          end
+          FORMULA
+          cd tap
+          git config user.name "Gavinbombay"
+          git config user.email "221905318+Gavinbombay@users.noreply.github.com"
+          git add Formula/thaladex-memory.rb
+          git diff --cached --quiet || (git commit -m "chore(formula): bump thaladex-memory to v${VERSION}" && git push)

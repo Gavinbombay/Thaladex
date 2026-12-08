@@ -10,9 +10,34 @@
 
 ![A luminous holographic neural lattice brain indexing episodic memories and facts into a crystalline obsidian knowledge vault](docs/assets/thaladex-hero.jpg)
 
-**Thaladex is a portable, single-binary, `#![forbid(unsafe_code)]` Rust memory engine for AI agents (`v0.4.0`).** It combines Markdown/code vault indexing with SQLite-backed episodic and bi-temporal factual memory, hybrid lexical/vector retrieval with Stage-2 reranking, multi-hop graph expansion, a token-budget context compiler, a tamper-evident audit ledger, and an embedded zero-CDN web explorer.
+**Thaladex is a portable, single-binary, `#![forbid(unsafe_code)]` Rust memory engine for AI agents (`v0.4.0`) that keeps 100% of your discrete GPU VRAM free for the LLM (`0 B` GPU VRAM on the NPU/iGPU path, `2.34 ms` warm p50 at `1M` vectors).** It combines Markdown/code vault indexing with SQLite-backed episodic and bi-temporal factual memory, hybrid lexical/vector retrieval with Stage-2 reranking (including companion [Cadence v2.0](https://github.com/Gavinbombay/Cadence)), multi-hop graph expansion, a token-budget context compiler, a tamper-evident SHA-256 audit ledger, and an embedded zero-CDN web explorer.
 
-Thaladex is **NPU-first and zero-GPU-VRAM by design**: its reference memory path runs both embeddings and Cadence v2.0 cross-encoder reranking on an Intel NPU 3720, so 100% of your discrete GPU VRAM stays free for the LLM. It remains hardware-agnostic: point it at any OpenAI-compatible `/v1/embeddings` and `/v1/rerank` endpoint (Diffuser, Ollama, llama.cpp, vLLM, OpenVINO, or cloud providers), and it degrades gracefully to built-in SQLite FTS5 BM25 lexical search when those backends are offline or unconfigured.
+### 3-Command Quickstart
+
+```sh
+# Install via Homebrew, cargo-binstall, or the release shell installer
+brew install gavinbombay/tap/thaladex-memory
+# or: cargo binstall thaladex-memory
+# or: curl -fsSL https://github.com/Gavinbombay/Thaladex/releases/latest/download/thaladex-memory-installer.sh | sh
+
+# Launch the zero-config seeded demo UI at http://127.0.0.1:15830/viewer
+thaladex-memory demo
+```
+
+Add to Claude Code, Cursor, Codex, or OpenCode MCP config:
+
+```json
+{
+  "mcpServers": {
+    "thaladex": {
+      "command": "thaladex-memory",
+      "args": ["/path/to/thaladex.toml", "serve"]
+    }
+  }
+}
+```
+
+Thaladex is **NPU-first and zero-GPU-VRAM by design**: its reference memory path runs both embeddings and [Cadence v2.0](https://github.com/Gavinbombay/Cadence) cross-encoder reranking on an Intel NPU 3720, so 100% of your discrete GPU VRAM stays free for the LLM. Don't have an NPU? It remains hardware-agnostic: point it at any OpenAI-compatible `/v1/embeddings` and `/v1/rerank` endpoint on your iGPU or CPU (Diffuser, Ollama, llama.cpp, vLLM, OpenVINO, or cloud providers), and it degrades gracefully to built-in SQLite FTS5 BM25 lexical search when those backends are offline or unconfigured.
 
 [For AI agents](#for-ai-agents) · [What's new in v0.4](#whats-new-in-v040) · [What's new in v0.3](#whats-new-in-v03) · [Capabilities & limitations](#capabilities-and-current-limitations) · [Architecture](#architecture) · [Benchmarks](BENCHMARKS.md) · [Quickstart](#quickstart) · [Design](DESIGN.md) · [Security notes](docs/SECURITY.md) · [Security audit](AUDIT.md)
 
