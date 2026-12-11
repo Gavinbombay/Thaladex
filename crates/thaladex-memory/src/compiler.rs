@@ -12,6 +12,7 @@ use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet};
+use std::sync::{Mutex, OnceLock};
 
 pub const DEFAULT_TOKEN_BUDGET: usize = 2048;
 pub const MIN_TOKEN_BUDGET: usize = 64;
@@ -1572,6 +1573,130 @@ pub fn proactive_candidates(
     out
 }
 
+struct CompileCacheEntry {
+    last_used: u64,
+    response: CompileResponse,
+}
+
+#[derive(Default)]
+struct CompileLruCache {
+    clock: u64,
+    entries: HashMap<[u8; 32], CompileCacheEntry>,
+}
+
+impl CompileLruCache {
+    fn get(&mut self, key: &[u8; 32]) -> Option<CompileResponse> {
+        let next_clock = self.clock.saturating_add(1);
+        let entry = self.entries.get_mut(key)?;
+        entry.last_used = next_clock;
+        self.clock = next_clock;
+        Some(entry.response.clone())
+    }
+
+    fn insert(&mut self, key: [u8; 32], response: CompileResponse, max_entries: usize) {
+        if max_entries == 0 {
+            self.entries.clear();
+            return;
+        }
+        let next_clock = self.clock.saturating_add(1);
+        self.clock = next_clock;
+        if let Some(existing) = self.entries.get_mut(&key) {
+            existing.last_used = next_clock;
+            existing.response = response;
+            return;
+        }
+        while self.entries.len() >= max_entries {
+            let oldest_key = self
+                .entries
+                .iter()
+                .min_by_key(|(_, v)| v.last_used)
+                .map(|(k, _)| *k);
+            if let Some(ok) = oldest_key {
+                self.entries.remove(&ok);
+            } else {
+                break;
+            }
+        }
+        self.entries.insert(
+            key,
+            CompileCacheEntry {
+                last_used: next_clock,
+                response,
+            },
+        );
+    }
+}
+
+fn compile_lru_cache() -> &'static Mutex<CompileLruCache> {
+    static CACHE: OnceLock<Mutex<CompileLruCache>> = OnceLock::new();
+    CACHE.get_or_init(|| Mutex::new(CompileLruCache::default()))
+}
+
+/// Clear the process-local compile LRU cache (primarily for deterministic tests).
+pub fn clear_compile_cache() {
+    let mut guard = compile_lru_cache()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    guard.entries.clear();
+}
+
+#[allow(clippy::too_many_arguments)]
+fn build_compile_cache_key(
+    config: &Config,
+    req: &CompileRequest,
+    resolved: &ResolvedCompileOptions,
+    layer: Option<&str>,
+    corpus: Option<&str>,
+    as_of: Option<&str>,
+    max_candidates: usize,
+    store_gen: i64,
+    vault_fp: Option<(i64, i64, u64, u64)>,
+) -> [u8; 32] {
+    let canonical_state = std::fs::canonicalize(&config.state_root)
+        .unwrap_or_else(|_| config.state_root.clone());
+    let rerank_mode = config.effective_rerank_mode(req.rerank_mode);
+    let cond_margin = config.effective_rerank_conditional_margin();
+    let payload = serde_json::json!({
+        "state_root": canonical_state.to_string_lossy(),
+        "store_gen": store_gen,
+        "vault_fp": vault_fp,
+        "model": config.model,
+        "rerank_mode": rerank_mode,
+        "rerank_endpoint": config.rerank_endpoint,
+        "rerank_model": config.rerank_model,
+        "rerank_candidates": config.rerank_candidates,
+        "rerank_blend_weight": config.rerank_blend_weight.map(f64::to_bits),
+        "rerank_conditional_margin": cond_margin.map(f64::to_bits),
+        "query": req.query,
+        "token_budget": req.token_budget,
+        "diversity_lambda": req.diversity_lambda.to_bits(),
+        "as_of": as_of,
+        "layer": layer,
+        "corpus": corpus,
+        "include_core_blocks": req.include_core_blocks,
+        "include_vault": req.include_vault,
+        "include_foresight": req.include_foresight,
+        "include_scenes": req.include_scenes,
+        "include_trajectories": req.include_trajectories,
+        "expand_neighbors": req.expand_neighbors,
+        "max_per_episode": req.max_per_episode,
+        "max_candidates": max_candidates,
+        "max_core_block_tokens": req.max_core_block_tokens,
+        "exclude_hashes": req.exclude_hashes,
+        "exclude_texts": req.exclude_texts,
+        "resolved_pack_format": resolved.pack_format,
+        "resolved_lp_mode": resolved.length_penalty_mode,
+        "resolved_episode_decay": resolved.episode_decay.to_bits(),
+        "resolved_min_score_ratio": resolved.min_score_ratio.to_bits(),
+        "resolved_min_items": resolved.min_items,
+    });
+    let bytes = serde_json::to_vec(&payload).unwrap_or_default();
+    let digest = Sha256::digest(&bytes);
+    let mut out = [0u8; 32];
+    out.copy_from_slice(&digest);
+    out
+}
+
 pub fn compile_context(config: &Config, req: &CompileRequest) -> Result<CompileResponse> {
     compile_context_with_build(config, req, index::build)
 }
@@ -1602,6 +1727,41 @@ pub(crate) fn compile_context_with_build(
 
     let max_candidates = req.max_candidates.clamp(1, MAX_CANDIDATES_CAP);
     let store = MemoryStore::open(&config.state_root)?;
+
+    let cache_cap = config.effective_compile_cache_entries();
+    let cache_lookup = if cache_cap > 0 {
+        let store_gen = store.store_gen()?;
+        let vault_fp = if req.include_vault {
+            index::vault_index_fingerprint(config)
+        } else {
+            Some((0, 0, 0, 0))
+        };
+        if let Some(vfp) = vault_fp {
+            let key = build_compile_cache_key(
+                config,
+                req,
+                &resolved,
+                layer,
+                corpus,
+                as_of,
+                max_candidates,
+                store_gen,
+                if req.include_vault { Some(vfp) } else { None },
+            );
+            let hit = compile_lru_cache()
+                .lock()
+                .unwrap_or_else(std::sync::PoisonError::into_inner)
+                .get(&key);
+            if let Some(cached) = hit {
+                return Ok(cached);
+            }
+            Some((key, store_gen))
+        } else {
+            None
+        }
+    } else {
+        None
+    };
     let embedder = Embedder::new(config)?;
     let mut candidates: Vec<CandidateItem> = Vec::new();
 
@@ -1923,6 +2083,15 @@ pub(crate) fn compile_context_with_build(
             response.token_budget
         ),
     );
+
+    if let Some((cache_key, gen_before)) = cache_lookup
+        && store.store_gen().ok() == Some(gen_before)
+    {
+        compile_lru_cache()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .insert(cache_key, response.clone(), cache_cap);
+    }
 
     Ok(response)
 }

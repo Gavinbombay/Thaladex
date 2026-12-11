@@ -172,6 +172,7 @@ fn setup() -> (tempfile::TempDir, Config) {
         length_penalty_mode: None,
         default_pack_format: None,
         default_episode_decay: None,
+        compile_cache_entries: None,
     };
     (temp, config)
 }

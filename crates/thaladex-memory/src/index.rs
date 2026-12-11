@@ -256,6 +256,20 @@ pub fn load(config: &Config) -> Result<Index> {
 /// Every call still validates `config` and opens `index.sqlite3` via `open_state_file`
 /// (preserving `O_NOFOLLOW`, `nlink == 1`, and size-bound checks), avoiding repeated
 /// 64 MiB temp-file copies and SQLite deserialization when the file is unchanged.
+/// Return `(mtime_sec, mtime_nsec, len, ino)` for the built vault `index.sqlite3`
+/// file when present, `Some((0, 0, 0, 0))` when the vault has no indexable pages
+/// and no index file, or `None` when a non-empty vault has not yet built its index.
+pub fn vault_index_fingerprint(config: &Config) -> Option<(i64, i64, u64, u64)> {
+    let path = config.state_root.join("index.sqlite3");
+    if let Ok(meta) = fs::metadata(&path) {
+        return Some((meta.mtime(), meta.mtime_nsec(), meta.len(), meta.ino()));
+    }
+    if vault_is_empty_without_index(config) {
+        return Some((0, 0, 0, 0));
+    }
+    None
+}
+
 pub fn load_shared(config: &Config) -> Result<Arc<Index>> {
     config.validate()?;
     let file = open_state_file(&config.state_root, "index.sqlite3", false)?;

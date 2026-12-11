@@ -35,7 +35,7 @@ pub const MAX_CONTENT_CHARS: usize = 32_768;
 pub const MAX_LABEL_CHARS: usize = 128;
 pub const MAX_TIMESTAMP_CHARS: usize = 64;
 const MAX_FTS_TERM_CHARS: usize = 128;
-const MEMORY_SCHEMA_VERSION: i64 = 7;
+const MEMORY_SCHEMA_VERSION: i64 = 8;
 pub const DISK_ANN_AUTO_COMPACT_THRESHOLD: i64 = 500_000;
 const DISK_ANN_CACHE_RAM_BYTES: usize = crate::ann_disk::DEFAULT_MAX_RAM_BYTES;
 const MAX_CACHED_DISK_STORES: usize = 8;
@@ -1379,6 +1379,7 @@ impl MemoryStore {
                          val INTEGER NOT NULL DEFAULT 0
                      );
                      INSERT OR IGNORE INTO memory_meta(key, val) VALUES ('vec_gen', 0);
+                 INSERT OR IGNORE INTO memory_meta(key, val) VALUES ('store_gen', 0);
                      CREATE TABLE IF NOT EXISTS memory_vector_delta (
                          seq INTEGER PRIMARY KEY AUTOINCREMENT,
                          vec_gen INTEGER NOT NULL,
@@ -1516,6 +1517,72 @@ impl MemoryStore {
                              END;",
                         )?;
                     }
+                    if current_ver < 8 {
+                        tx.execute_batch(
+                            "INSERT OR IGNORE INTO memory_meta(key, val) VALUES ('store_gen', 0);
+                             DROP TRIGGER IF EXISTS trg_sgen_facts_ins;
+                             DROP TRIGGER IF EXISTS trg_sgen_facts_upd;
+                             DROP TRIGGER IF EXISTS trg_sgen_facts_del;
+                             DROP TRIGGER IF EXISTS trg_sgen_episodes_ins;
+                             DROP TRIGGER IF EXISTS trg_sgen_episodes_upd;
+                             DROP TRIGGER IF EXISTS trg_sgen_episodes_del;
+                             DROP TRIGGER IF EXISTS trg_sgen_blocks_ins;
+                             DROP TRIGGER IF EXISTS trg_sgen_blocks_upd;
+                             DROP TRIGGER IF EXISTS trg_sgen_blocks_del;
+                             DROP TRIGGER IF EXISTS trg_sgen_mv_ins;
+                             DROP TRIGGER IF EXISTS trg_sgen_mv_upd;
+                             DROP TRIGGER IF EXISTS trg_sgen_mv_del;
+                             CREATE TRIGGER trg_sgen_facts_ins AFTER INSERT ON facts
+                             BEGIN
+                                 UPDATE memory_meta SET val = val + 1 WHERE key = 'store_gen';
+                             END;
+                             CREATE TRIGGER trg_sgen_facts_upd
+                             AFTER UPDATE OF episode_id, layer, corpus, statement, confidence, status, valid_from, valid_until, supersedes_fact_id ON facts
+                             BEGIN
+                                 UPDATE memory_meta SET val = val + 1 WHERE key = 'store_gen';
+                             END;
+                             CREATE TRIGGER trg_sgen_facts_del AFTER DELETE ON facts
+                             BEGIN
+                                 UPDATE memory_meta SET val = val + 1 WHERE key = 'store_gen';
+                             END;
+                             CREATE TRIGGER trg_sgen_episodes_ins AFTER INSERT ON episodes
+                             BEGIN
+                                 UPDATE memory_meta SET val = val + 1 WHERE key = 'store_gen';
+                             END;
+                             CREATE TRIGGER trg_sgen_episodes_upd AFTER UPDATE ON episodes
+                             BEGIN
+                                 UPDATE memory_meta SET val = val + 1 WHERE key = 'store_gen';
+                             END;
+                             CREATE TRIGGER trg_sgen_episodes_del AFTER DELETE ON episodes
+                             BEGIN
+                                 UPDATE memory_meta SET val = val + 1 WHERE key = 'store_gen';
+                             END;
+                             CREATE TRIGGER trg_sgen_blocks_ins AFTER INSERT ON memory_blocks
+                             BEGIN
+                                 UPDATE memory_meta SET val = val + 1 WHERE key = 'store_gen';
+                             END;
+                             CREATE TRIGGER trg_sgen_blocks_upd AFTER UPDATE ON memory_blocks
+                             BEGIN
+                                 UPDATE memory_meta SET val = val + 1 WHERE key = 'store_gen';
+                             END;
+                             CREATE TRIGGER trg_sgen_blocks_del AFTER DELETE ON memory_blocks
+                             BEGIN
+                                 UPDATE memory_meta SET val = val + 1 WHERE key = 'store_gen';
+                             END;
+                             CREATE TRIGGER trg_sgen_mv_ins AFTER INSERT ON memory_vectors
+                             BEGIN
+                                 UPDATE memory_meta SET val = val + 1 WHERE key = 'store_gen';
+                             END;
+                             CREATE TRIGGER trg_sgen_mv_upd AFTER UPDATE ON memory_vectors
+                             BEGIN
+                                 UPDATE memory_meta SET val = val + 1 WHERE key = 'store_gen';
+                             END;
+                             CREATE TRIGGER trg_sgen_mv_del AFTER DELETE ON memory_vectors
+                             BEGIN
+                                 UPDATE memory_meta SET val = val + 1 WHERE key = 'store_gen';
+                             END;",
+                        )?;
+                    }
                     crate::ledger::ensure_ledger_columns(&tx)?;
                     tx.pragma_update(None, "user_version", MEMORY_SCHEMA_VERSION)?;
                 }
@@ -1524,8 +1591,83 @@ impl MemoryStore {
         }
 
         crate::scenes::ensure_scenes_schema(&conn)?;
+        Self::ensure_scene_store_gen_triggers(&conn)?;
 
         Ok(Self { conn, db_path })
+    }
+
+    fn ensure_scene_store_gen_triggers(conn: &Connection) -> Result<()> {
+        let count: i64 = conn.query_row(
+            "SELECT COUNT(*) FROM sqlite_master WHERE type = 'trigger' AND name IN (
+                'trg_sgen_foresight_ins', 'trg_sgen_foresight_upd', 'trg_sgen_foresight_del',
+                'trg_sgen_scenes_ins', 'trg_sgen_scenes_upd', 'trg_sgen_scenes_del',
+                'trg_sgen_trajectories_ins', 'trg_sgen_trajectories_upd', 'trg_sgen_trajectories_del'
+            )",
+            [],
+            |r| r.get(0),
+        )?;
+        if count == 9 {
+            return Ok(());
+        }
+        let tx = rusqlite::Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?;
+        tx.execute_batch(
+            "INSERT OR IGNORE INTO memory_meta(key, val) VALUES ('store_gen', 0);
+             CREATE TRIGGER IF NOT EXISTS trg_sgen_foresight_ins AFTER INSERT ON foresight_states
+             BEGIN
+                 UPDATE memory_meta SET val = val + 1 WHERE key = 'store_gen';
+             END;
+             CREATE TRIGGER IF NOT EXISTS trg_sgen_foresight_upd AFTER UPDATE ON foresight_states
+             BEGIN
+                 UPDATE memory_meta SET val = val + 1 WHERE key = 'store_gen';
+             END;
+             CREATE TRIGGER IF NOT EXISTS trg_sgen_foresight_del AFTER DELETE ON foresight_states
+             BEGIN
+                 UPDATE memory_meta SET val = val + 1 WHERE key = 'store_gen';
+             END;
+             CREATE TRIGGER IF NOT EXISTS trg_sgen_scenes_ins AFTER INSERT ON mem_scenes
+             BEGIN
+                 UPDATE memory_meta SET val = val + 1 WHERE key = 'store_gen';
+             END;
+             CREATE TRIGGER IF NOT EXISTS trg_sgen_scenes_upd AFTER UPDATE ON mem_scenes
+             BEGIN
+                 UPDATE memory_meta SET val = val + 1 WHERE key = 'store_gen';
+             END;
+             CREATE TRIGGER IF NOT EXISTS trg_sgen_scenes_del AFTER DELETE ON mem_scenes
+             BEGIN
+                 UPDATE memory_meta SET val = val + 1 WHERE key = 'store_gen';
+             END;
+             CREATE TRIGGER IF NOT EXISTS trg_sgen_trajectories_ins AFTER INSERT ON agent_trajectories
+             BEGIN
+                 UPDATE memory_meta SET val = val + 1 WHERE key = 'store_gen';
+             END;
+             CREATE TRIGGER IF NOT EXISTS trg_sgen_trajectories_upd AFTER UPDATE ON agent_trajectories
+             BEGIN
+                 UPDATE memory_meta SET val = val + 1 WHERE key = 'store_gen';
+             END;
+             CREATE TRIGGER IF NOT EXISTS trg_sgen_trajectories_del AFTER DELETE ON agent_trajectories
+             BEGIN
+                 UPDATE memory_meta SET val = val + 1 WHERE key = 'store_gen';
+             END;",
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Monotonic generation counter bumped atomically by SQLite triggers across
+    /// `facts` (excluding read-only `touch_facts` access counters), `episodes`,
+    /// `memory_blocks`, `foresight_states`, `mem_scenes`, `agent_trajectories`,
+    /// and `memory_vectors`.
+    pub fn store_gen(&self) -> Result<i64> {
+        let sgen: i64 = self
+            .conn
+            .query_row(
+                "SELECT val FROM memory_meta WHERE key = 'store_gen'",
+                [],
+                |r| r.get(0),
+            )
+            .optional()?
+            .unwrap_or(0);
+        Ok(sgen)
     }
 
     fn begin_immediate_tx(&self) -> Result<rusqlite::Transaction<'_>> {

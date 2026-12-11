@@ -567,3 +567,274 @@ fn w2_a4_max_core_block_tokens_bounds_working_state_without_starving_mmr() {
         "max_core_block_tokens=0 must select zero core blocks"
     );
 }
+
+#[test]
+fn w2_a5a_store_gen_compile_lru_cache_hit_speedup_and_non_vector_invalidation() {
+    use std::io::{Read, Write};
+    use std::net::TcpListener;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::thread;
+    use std::time::Instant;
+    use thaladex_memory::memory::UpsertMemoryBlock;
+    use thaladex_memory::scenes::{self, NewForesightState};
+
+    let tmp = TempDir::new().unwrap();
+
+    // Local mock external reranker with 35ms delay & call counter so cache HIT vs MISS
+    // proves both 0 HTTP calls and measurable latency speedup.
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let rerank_calls = Arc::new(AtomicUsize::new(0));
+    let calls_bg = Arc::clone(&rerank_calls);
+    thread::spawn(move || {
+        for stream in listener.incoming().flatten() {
+            let mut stream = stream;
+            let mut buf = [0u8; 8192];
+            let _ = stream.read(&mut buf);
+            calls_bg.fetch_add(1, Ordering::SeqCst);
+            thread::sleep(std::time::Duration::from_millis(35));
+            let body = r#"{"results":[{"index":0,"relevance_score":0.9},{"index":1,"relevance_score":0.8},{"index":2,"relevance_score":0.7},{"index":3,"relevance_score":0.6}]}"#;
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                body.len(),
+                body
+            );
+            let _ = stream.write_all(resp.as_bytes());
+        }
+    });
+
+    let mut cfg = test_config(&tmp);
+    cfg.rerank_endpoint = Some(format!("http://{addr}/v1/rerank"));
+    cfg.rerank_model = Some("mock-slow".to_string());
+    cfg.rerank_mode = Some(RerankMode::External);
+    cfg.compile_cache_entries = Some(4);
+
+    let store = MemoryStore::open(&cfg.state_root).unwrap();
+    let ep = store
+        .add_episode(&NewEpisode {
+            layer: "project".to_string(),
+            corpus: "cache_corp".to_string(),
+            title: "Cache Episode".to_string(),
+            content: "Cache tests".to_string(),
+            source: "test".to_string(),
+        })
+        .unwrap();
+    let f1 = store
+        .add_fact(&NewFact {
+            episode_id: ep.id,
+            statement: "Primary reactor coolant pressure limit is 140 bar.".to_string(),
+            confidence: 0.95,
+            status: "active".to_string(),
+            valid_from: None,
+            valid_until: None,
+            supersedes_fact_id: None,
+            subject: None,
+            predicate: None,
+            object: None,
+            aliases: Vec::new(),
+            auto_supersede: false,
+        })
+        .unwrap();
+    let _f2 = store
+        .add_fact(&NewFact {
+            episode_id: ep.id,
+            statement: "Secondary reactor coolant valve opens at 155 bar.".to_string(),
+            confidence: 0.95,
+            status: "active".to_string(),
+            valid_from: None,
+            valid_until: None,
+            supersedes_fact_id: None,
+            subject: None,
+            predicate: None,
+            object: None,
+            aliases: Vec::new(),
+            auto_supersede: false,
+        })
+        .unwrap();
+
+    let req = CompileRequest {
+        query: "reactor coolant pressure limit".to_string(),
+        layer: Some("project".to_string()),
+        corpus: Some("cache_corp".to_string()),
+        include_vault: false,
+        include_core_blocks: true,
+        include_foresight: true,
+        expand_neighbors: false,
+        ..Default::default()
+    };
+
+    // 1. Cold MISS calls mock reranker once (>= 35ms).
+    let gen0 = store.store_gen().unwrap();
+    let t_miss = Instant::now();
+    let r1 = compile_context(&cfg, &req).unwrap();
+    let miss_us = t_miss.elapsed().as_micros();
+    assert_eq!(rerank_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(
+        store.store_gen().unwrap(),
+        gen0,
+        "read-only touch_facts must not bump store_gen"
+    );
+
+    // 2. Warm HIT returns identical response with 0 reranker calls and dramatic speedup.
+    let t_hit = Instant::now();
+    let r2 = compile_context(&cfg, &req).unwrap();
+    let hit_us = t_hit.elapsed().as_micros();
+    assert_eq!(rerank_calls.load(Ordering::SeqCst), 1, "expected cache HIT with 0 rerank calls");
+    assert_eq!(r1.compiled_text, r2.compiled_text);
+    assert!(
+        hit_us * 5 < miss_us,
+        "expected >=5x compile cache HIT speedup (hit={hit_us}us, miss={miss_us}us)"
+    );
+
+    // 3. Invalidation on non-vector add_fact (NO embedding written!).
+    let f3 = store
+        .add_fact(&NewFact {
+            episode_id: ep.id,
+            statement: "Emergency reactor coolant bypass activates at 165 bar.".to_string(),
+            confidence: 0.95,
+            status: "active".to_string(),
+            valid_from: None,
+            valid_until: None,
+            supersedes_fact_id: None,
+            subject: None,
+            predicate: None,
+            object: None,
+            aliases: Vec::new(),
+            auto_supersede: false,
+        })
+        .unwrap();
+    assert!(store.store_gen().unwrap() > gen0);
+    let r3 = compile_context(&cfg, &req).unwrap();
+    assert_eq!(rerank_calls.load(Ordering::SeqCst), 2, "add_fact must invalidate compile cache");
+    assert!(r3.compiled_text.contains("165 bar"));
+
+    // 4. Invalidation on set_memory_block.
+    let gen_before_blk = store.store_gen().unwrap();
+    store
+        .set_memory_block(&UpsertMemoryBlock {
+            namespace: "cache_corp".to_string(),
+            block_key: "safety".to_string(),
+            content: "Pin safety rule: inspect reactor coolant seal daily.".to_string(),
+            max_chars: Some(1024),
+            expected_version: None,
+        })
+        .unwrap();
+    assert!(store.store_gen().unwrap() > gen_before_blk);
+    let r4 = compile_context(&cfg, &req).unwrap();
+    assert_eq!(
+        rerank_calls.load(Ordering::SeqCst),
+        3,
+        "set_memory_block must invalidate compile cache"
+    );
+    assert!(r4.compiled_text.contains("inspect reactor coolant seal daily"));
+
+    // 5. Invalidation on supersession (fact UPDATE status='superseded').
+    let gen_before_sup = store.store_gen().unwrap();
+    let _f4 = store
+        .add_fact(&NewFact {
+            episode_id: ep.id,
+            statement: "Primary reactor coolant pressure limit updated to 145 bar.".to_string(),
+            confidence: 0.98,
+            status: "active".to_string(),
+            valid_from: None,
+            valid_until: None,
+            supersedes_fact_id: Some(f1.id),
+            subject: None,
+            predicate: None,
+            object: None,
+            aliases: Vec::new(),
+            auto_supersede: false,
+        })
+        .unwrap();
+    assert!(store.store_gen().unwrap() > gen_before_sup);
+    let r5 = compile_context(&cfg, &req).unwrap();
+    assert_eq!(rerank_calls.load(Ordering::SeqCst), 4, "supersession must invalidate compile cache");
+    assert!(r5.compiled_text.contains("145 bar"));
+    assert!(
+        !r5.compiled_text.contains("limit is 140 bar"),
+        "superseded fact must be dropped after invalidation"
+    );
+
+    // 6. Invalidation on foresight write (non-vector table).
+    let gen_before_fs = store.store_gen().unwrap();
+    scenes::add_foresight(
+        store.connection(),
+        &NewForesightState {
+            corpus: "cache_corp".to_string(),
+            title: "Reactor coolant pressure audit".to_string(),
+            description: "Schedule annual pressure audit next quarter.".to_string(),
+            trigger_entities: vec!["reactor".to_string(), "coolant".to_string()],
+            due_at: None,
+            priority: 4,
+            source_episode_id: Some(ep.id),
+        },
+    )
+    .unwrap();
+    assert!(store.store_gen().unwrap() > gen_before_fs);
+    let _r6 = compile_context(&cfg, &req).unwrap();
+    assert_eq!(rerank_calls.load(Ordering::SeqCst), 5, "foresight write must invalidate compile cache");
+
+    // 7. Invalidation on deletion (DELETE FROM facts).
+    let gen_before_del = store.store_gen().unwrap();
+    assert!(store.delete_fact(f3.id).unwrap());
+    assert!(store.store_gen().unwrap() > gen_before_del);
+    let r7 = compile_context(&cfg, &req).unwrap();
+    assert_eq!(rerank_calls.load(Ordering::SeqCst), 6, "delete_fact must invalidate compile cache");
+    assert!(!r7.compiled_text.contains("165 bar"), "deleted fact must vanish after invalidation");
+
+    // 8. Default compile_cache_entries = None (0) disables caching cleanly (v0.4.0 compat).
+    let mut cfg_off = cfg.clone();
+    cfg_off.compile_cache_entries = None;
+    let _ = compile_context(&cfg_off, &req).unwrap();
+    let _ = compile_context(&cfg_off, &req).unwrap();
+    assert_eq!(
+        rerank_calls.load(Ordering::SeqCst),
+        8,
+        "compile_cache_entries=0 must bypass cache on every call"
+    );
+}
+
+#[test]
+fn w2_a5a_vault_fingerprint_invalidates_compile_cache_on_index_rebuild() {
+    let tmp = TempDir::new().unwrap();
+    let mut cfg = test_config(&tmp);
+    cfg.compile_cache_entries = Some(8);
+
+    std::fs::write(
+        cfg.vault_root.join("ops.md"),
+        "# Operations\n\nPrimary failover runbook uses token alpha_v1_marker.\n",
+    )
+    .unwrap();
+    thaladex_memory::index::build(&cfg).unwrap();
+
+    let req = CompileRequest {
+        query: "failover runbook token".to_string(),
+        include_vault: true,
+        include_core_blocks: false,
+        include_foresight: false,
+        include_scenes: false,
+        include_trajectories: false,
+        ..Default::default()
+    };
+
+    let r1 = compile_context(&cfg, &req).unwrap();
+    assert!(r1.compiled_text.contains("alpha_v1_marker"));
+
+    // Modify vault page and rebuild index.sqlite3 (store_gen in memory.sqlite3 stays unchanged,
+    // so vault (mtime, len, ino) fingerprint must invalidate the cache!).
+    std::fs::write(
+        cfg.vault_root.join("ops.md"),
+        "# Operations\n\nPrimary failover runbook upgraded to token beta_v2_marker with extra checks.\n",
+    )
+    .unwrap();
+    thaladex_memory::index::build(&cfg).unwrap();
+
+    let r2 = compile_context(&cfg, &req).unwrap();
+    assert!(
+        r2.compiled_text.contains("beta_v2_marker"),
+        "rebuilding vault index must invalidate compile cache via (mtime, len, ino):\n{}",
+        r2.compiled_text
+    );
+    assert!(!r2.compiled_text.contains("alpha_v1_marker"));
+}

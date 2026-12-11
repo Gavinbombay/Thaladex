@@ -118,6 +118,11 @@ pub struct Config {
     /// explicit per-request `episode_decay`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub default_episode_decay: Option<f64>,
+    /// Optional bounded in-process `store_gen`-keyed compile LRU cache capacity (`0..=4096`).
+    /// Overridden by `THALADEX_COMPILE_CACHE_ENTRIES` env var. Default `0` (disabled for
+    /// 100% v0.4.0 compatibility).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub compile_cache_entries: Option<usize>,
 }
 
 impl Default for Config {
@@ -158,6 +163,7 @@ impl Default for Config {
             length_penalty_mode: None,
             default_pack_format: None,
             default_episode_decay: None,
+            compile_cache_entries: None,
         }
     }
 }
@@ -271,6 +277,17 @@ impl Config {
         self.default_episode_decay
             .filter(|d| d.is_finite() && *d > 0.0)
             .map(|d| d.clamp(0.01, 1.0))
+    }
+
+    /// Effective bounded compile LRU cache capacity: `THALADEX_COMPILE_CACHE_ENTRIES` env var,
+    /// else `config.compile_cache_entries`, else `0` (disabled). Clamped to `<= 4096`.
+    pub fn effective_compile_cache_entries(&self) -> usize {
+        if let Ok(raw) = std::env::var("THALADEX_COMPILE_CACHE_ENTRIES")
+            && let Ok(val) = raw.trim().parse::<usize>()
+        {
+            return val.min(4096);
+        }
+        self.compile_cache_entries.unwrap_or(0).min(4096)
     }
 
     pub(crate) fn absolute_code_roots(&self) -> Result<Vec<PathBuf>> {
@@ -465,6 +482,12 @@ impl Config {
             ensure!(
                 d.is_finite() && (0.01..=1.0).contains(&d),
                 "default_episode_decay must be a finite number between 0.01 and 1.0"
+            );
+        }
+        if let Some(cap) = self.compile_cache_entries {
+            ensure!(
+                cap <= 4096,
+                "compile_cache_entries must be between 0 and 4096"
             );
         }
         if let Some(ref endpoint) = self.llm_endpoint {
