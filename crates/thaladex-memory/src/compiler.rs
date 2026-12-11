@@ -458,6 +458,7 @@ struct PreparedCandidate {
     tokens: usize,
     terms: HashSet<String>,
     score: f64,
+    max_sim: f64,
     pinned: bool,
     episode_key: Option<String>,
 }
@@ -658,7 +659,7 @@ pub fn compile_candidates_with_options(
     };
 
     let mut dropped: Vec<DroppedItem> = Vec::new();
-    let mut active: Vec<CandidateItem> = Vec::with_capacity(candidates.len());
+    let mut active: Vec<(CandidateItem, usize)> = Vec::with_capacity(candidates.len());
 
     // Stage 1: Partition out empty and superseded items cleanly before scoring.
     for cand in candidates {
@@ -686,10 +687,13 @@ pub fn compile_candidates_with_options(
             });
             continue;
         }
-        active.push(CandidateItem {
-            text: trimmed.to_string(),
-            ..cand
-        });
+        active.push((
+            CandidateItem {
+                text: trimmed.to_string(),
+                ..cand
+            },
+            est,
+        ));
     }
 
     // Stage 2: Normalize scores per source group into [0.0, 1.0] so heterogeneous sources
@@ -698,7 +702,7 @@ pub fn compile_candidates_with_options(
     // trajectories) arrive pre-calibrated in [0.0, 1.0] and are only clamped.
     let mut max_memory_raw = 0.0_f64;
     let mut max_vault_raw = 0.0_f64;
-    for cand in &active {
+    for (cand, _) in &active {
         let s = if cand.raw_score.is_finite() && cand.raw_score > 0.0 {
             cand.raw_score
         } else {
@@ -717,8 +721,7 @@ pub fn compile_candidates_with_options(
     let mut pinned_pool: Vec<PreparedCandidate> = Vec::new();
     let mut mmr_pool: Vec<PreparedCandidate> = Vec::new();
 
-    for cand in active {
-        let est = estimate_tokens(&cand.text);
+    for (cand, est) in active {
         let terms = tokenize_terms(&cand.text);
         let norm_text = normalize_for_exact_dedup(&cand.text);
         let episode_key = if cand.pinned {
@@ -756,6 +759,7 @@ pub fn compile_candidates_with_options(
             tokens: est,
             terms,
             score,
+            max_sim: 0.0,
             pinned: cand.pinned,
             episode_key,
         };
@@ -842,6 +846,17 @@ pub fn compile_candidates_with_options(
     }
 
     // Stage 4: Greedy Submodular MMR selection over remaining candidates.
+    // Seed each candidate's incremental `max_sim` against already-selected pinned blocks once,
+    // then update only against the single newly selected item on each iteration (O(K * N)).
+    if !selected_terms.is_empty() {
+        for cand in &mut mmr_pool {
+            cand.max_sim = selected_terms
+                .iter()
+                .map(|st| jaccard_similarity(&cand.terms, st))
+                .fold(0.0_f64, f64::max);
+        }
+    }
+
     let top_mmr_score = mmr_pool.iter().map(|c| c.score).fold(0.0_f64, f64::max);
     let relevance_floor = min_score_ratio
         .filter(|_| top_mmr_score > 0.0)
@@ -849,20 +864,31 @@ pub fn compile_candidates_with_options(
     let mut episode_counts: HashMap<String, usize> = HashMap::new();
     let mut mmr_selected_count = 0usize;
     let mut remaining_pool = mmr_pool;
+    let mut next_pool: Vec<PreparedCandidate> = Vec::with_capacity(remaining_pool.len());
+    let mut synced_selected_len = selected_terms.len();
     while !remaining_pool.is_empty() {
         let remaining_budget = budget.saturating_sub(tokens_used);
         let enforce_floor = relevance_floor.filter(|_| mmr_selected_count >= min_items);
+        let newly_selected = if selected_terms.len() > synced_selected_len {
+            synced_selected_len = selected_terms.len();
+            selected_terms.last()
+        } else {
+            None
+        };
 
         // First prune duplicates / near-duplicates and low-relevance tail items.
-        let mut next_pool = Vec::with_capacity(remaining_pool.len());
-        for cand in remaining_pool {
+        next_pool.clear();
+        for mut cand in remaining_pool.drain(..) {
+            if let Some(last_terms) = newly_selected {
+                let sim = jaccard_similarity(&cand.terms, last_terms);
+                if sim > cand.max_sim {
+                    cand.max_sim = sim;
+                }
+            }
             let dup_exact = selected_ids.contains(&cand.id)
                 || selected_citations.contains(&cand.citation)
                 || selected_norm_texts.contains(&cand.norm_text);
-            let max_sim = selected_terms
-                .iter()
-                .map(|st| jaccard_similarity(&cand.terms, st))
-                .fold(0.0_f64, f64::max);
+            let max_sim = cand.max_sim;
             let mmr_raw = lambda * cand.score - (1.0 - lambda) * max_sim;
             let mmr_redundant = lambda < 1.0 && max_sim >= 0.55 && mmr_raw <= 0.0;
 
@@ -887,7 +913,7 @@ pub fn compile_candidates_with_options(
                     why_dropped: "below_relevance_floor".to_string(),
                 });
             } else {
-                next_pool.push((cand, max_sim));
+                next_pool.push(cand);
             }
         }
 
@@ -912,7 +938,7 @@ pub fn compile_candidates_with_options(
             if allow_over_cap && (best_idx.is_some() || episode_cap.is_none()) {
                 break;
             }
-            for (idx, (cand, max_sim)) in next_pool.iter().enumerate() {
+            for (idx, cand) in next_pool.iter().enumerate() {
                 if cand.tokens > remaining_budget || (!allow_over_cap && over_cap(cand)) {
                     continue;
                 }
@@ -927,12 +953,12 @@ pub fn compile_candidates_with_options(
                 } else {
                     episode_decay.powi(ep_count.min(64) as i32)
                 };
-                let mmr_eff = lambda * (cand.score * ep_factor) - (1.0 - lambda) * (*max_sim);
+                let mmr_eff = lambda * (cand.score * ep_factor) - (1.0 - lambda) * cand.max_sim;
                 let gain = mmr_eff / length_penalty(cand.tokens);
                 let is_better = match best_idx {
                     None => true,
                     Some(cur) => {
-                        let cur_cand = &next_pool[cur].0;
+                        let cur_cand = &next_pool[cur];
                         match gain.total_cmp(&best_gain) {
                             std::cmp::Ordering::Greater => true,
                             std::cmp::Ordering::Less => false,
@@ -954,7 +980,7 @@ pub fn compile_candidates_with_options(
 
         let Some(chosen_idx) = best_idx else {
             // No remaining non-redundant item fits inside the remaining token budget.
-            for (cand, _) in next_pool {
+            for cand in next_pool.drain(..) {
                 dropped.push(DroppedItem {
                     id: cand.id,
                     kind: cand.kind,
@@ -967,7 +993,7 @@ pub fn compile_candidates_with_options(
             break;
         };
 
-        let (pick, _) = next_pool.swap_remove(chosen_idx);
+        let pick = next_pool.swap_remove(chosen_idx);
         if let Some(key) = pick.episode_key.as_ref() {
             *episode_counts.entry(key.clone()).or_insert(0) += 1;
         }
@@ -987,7 +1013,7 @@ pub fn compile_candidates_with_options(
             text: pick.text,
         });
 
-        remaining_pool = next_pool.into_iter().map(|(c, _)| c).collect();
+        std::mem::swap(&mut remaining_pool, &mut next_pool);
     }
 
     let why_empty = if !selected.is_empty() {

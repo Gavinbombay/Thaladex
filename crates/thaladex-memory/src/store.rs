@@ -268,19 +268,13 @@ pub fn lexical(index: &Index, query: &str) -> Result<Vec<(usize, f64)>> {
     let Some(file) = &index.database else {
         return Ok(vec![]);
     };
-    let terms: Vec<_> = query
-        .split(|c: char| !c.is_alphanumeric())
-        .filter(|s| !s.is_empty())
-        .take(64)
-        .map(|s| format!("\"{s}\""))
-        .collect();
-    if terms.is_empty() {
+    let Some(fts_query) = crate::memory::sanitize_fts5_query(query) else {
         return Ok(vec![]);
-    }
+    };
     let db = Connection::open_with_flags(file.path(), OpenFlags::SQLITE_OPEN_READ_ONLY)?;
     let mut stmt=db.prepare("SELECT rowid,bm25(chunks_fts) FROM chunks_fts WHERE chunks_fts MATCH ?1 ORDER BY bm25(chunks_fts),rowid")?;
     Ok(stmt
-        .query_map([terms.join(" OR ")], |r| {
+        .query_map([fts_query], |r| {
             Ok((r.get::<_, i64>(0)?, -r.get::<_, f64>(1)?))
         })?
         .collect::<rusqlite::Result<Vec<_>>>()?

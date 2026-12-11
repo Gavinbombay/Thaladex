@@ -50,6 +50,255 @@ pub fn targets(value: &serde_json::Value) -> Vec<String> {
         _ => vec![],
     }
 }
+fn strip_yaml_comment(raw: &str) -> &str {
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut escaped = false;
+    let bytes = raw.as_bytes();
+    for (i, &b) in bytes.iter().enumerate() {
+        if in_double {
+            if escaped {
+                escaped = false;
+            } else if b == b'\\' {
+                escaped = true;
+            } else if b == b'"' {
+                in_double = false;
+            }
+        } else if in_single {
+            if b == b'\'' {
+                in_single = false;
+            }
+        } else {
+            match b {
+                b'\'' => in_single = true,
+                b'"' => in_double = true,
+                b'#' if i == 0 || bytes[i - 1].is_ascii_whitespace() => return raw[..i].trim_end(),
+                _ => {}
+            }
+        }
+    }
+    raw.trim_end()
+}
+
+fn parse_yaml_scalar(raw: &str) -> anyhow::Result<serde_json::Value> {
+    let s = raw.trim();
+    if s.is_empty() || matches!(s, "null" | "Null" | "NULL" | "~") {
+        return Ok(serde_json::Value::Null);
+    }
+    if let Some(inner) = s.strip_prefix('\'') {
+        let Some(body) = inner.strip_suffix('\'') else {
+            anyhow::bail!("unterminated single-quoted scalar");
+        };
+        return Ok(serde_json::Value::String(body.replace("''", "'")));
+    }
+    if let Some(inner) = s.strip_prefix('"') {
+        let Some(body) = inner.strip_suffix('"') else {
+            anyhow::bail!("unterminated double-quoted scalar");
+        };
+        let mut out = String::with_capacity(body.len());
+        let mut chars = body.chars();
+        while let Some(ch) = chars.next() {
+            if ch == '\\' {
+                match chars.next() {
+                    Some('"') => out.push('"'),
+                    Some('\\') => out.push('\\'),
+                    Some('n') => out.push('\n'),
+                    Some('r') => out.push('\r'),
+                    Some('t') => out.push('\t'),
+                    Some(other) => {
+                        out.push('\\');
+                        out.push(other);
+                    }
+                    None => anyhow::bail!("trailing backslash in double-quoted scalar"),
+                }
+            } else {
+                out.push(ch);
+            }
+        }
+        return Ok(serde_json::Value::String(out));
+    }
+    if s.contains(": ") || s.ends_with(':') || s.starts_with('[') || s.starts_with('{') {
+        anyhow::bail!("invalid unquoted YAML scalar: {s}");
+    }
+    if matches!(s, "true" | "True" | "TRUE") {
+        return Ok(serde_json::Value::Bool(true));
+    }
+    if matches!(s, "false" | "False" | "FALSE") {
+        return Ok(serde_json::Value::Bool(false));
+    }
+    if let Ok(i) = s.parse::<i64>() {
+        return Ok(serde_json::Value::Number(i.into()));
+    }
+    if let Ok(f) = s.parse::<f64>()
+        && f.is_finite()
+        && let Some(num) = serde_json::Number::from_f64(f)
+    {
+        return Ok(serde_json::Value::Number(num));
+    }
+    Ok(serde_json::Value::String(s.to_owned()))
+}
+
+fn parse_yaml_flow_seq(raw: &str) -> anyhow::Result<serde_json::Value> {
+    let trimmed = raw.trim();
+    let Some(inner) = trimmed.strip_prefix('[').and_then(|s| s.strip_suffix(']')) else {
+        anyhow::bail!("unterminated YAML flow sequence");
+    };
+    if inner.trim().is_empty() {
+        return Ok(serde_json::Value::Array(Vec::new()));
+    }
+    let mut items = Vec::new();
+    let mut current = String::new();
+    let mut in_single = false;
+    let mut in_double = false;
+    let mut escaped = false;
+    for ch in inner.chars() {
+        if in_double {
+            current.push(ch);
+            if escaped {
+                escaped = false;
+            } else if ch == '\\' {
+                escaped = true;
+            } else if ch == '"' {
+                in_double = false;
+            }
+        } else if in_single {
+            current.push(ch);
+            if ch == '\'' {
+                in_single = false;
+            }
+        } else {
+            match ch {
+                '\'' => {
+                    in_single = true;
+                    current.push(ch);
+                }
+                '"' => {
+                    in_double = true;
+                    current.push(ch);
+                }
+                '[' | ']' | '{' | '}' => {
+                    anyhow::bail!("nested or unbalanced brackets in frontmatter flow sequence");
+                }
+                ',' => {
+                    items.push(parse_yaml_scalar(&current)?);
+                    current.clear();
+                }
+                _ => current.push(ch),
+            }
+        }
+    }
+    if in_single || in_double {
+        anyhow::bail!("unterminated quote in frontmatter flow sequence");
+    }
+    if !current.trim().is_empty() {
+        items.push(parse_yaml_scalar(&current)?);
+    }
+    Ok(serde_json::Value::Array(items))
+}
+
+fn value_as_opt_string(v: serde_json::Value, field: &str) -> anyhow::Result<Option<String>> {
+    match v {
+        serde_json::Value::Null => Ok(None),
+        serde_json::Value::String(s) => Ok(Some(s)),
+        serde_json::Value::Number(n) => Ok(Some(n.to_string())),
+        serde_json::Value::Bool(b) => Ok(Some(b.to_string())),
+        _ => anyhow::bail!("frontmatter field {field} must be a scalar"),
+    }
+}
+
+fn parse_frontmatter_lines(lines: &[&str]) -> anyhow::Result<Frontmatter> {
+    let mut meta = Frontmatter::default();
+    let mut active_list_key: Option<String> = None;
+    let mut active_list_items: Vec<serde_json::Value> = Vec::new();
+
+    let flush_list = |meta: &mut Frontmatter,
+                      key_slot: &mut Option<String>,
+                      items: &mut Vec<serde_json::Value>| {
+        if let Some(key) = key_slot.take() {
+            let val = if items.is_empty() {
+                serde_json::Value::Null
+            } else {
+                serde_json::Value::Array(std::mem::take(items))
+            };
+            match key.as_str() {
+                "supersedes" => meta.supersedes = val,
+                "superseded_by" => meta.superseded_by = val,
+                "conflicts_with" => meta.conflicts_with = val,
+                "tags" => meta.tags = val,
+                _ => {}
+            }
+        }
+    };
+
+    for &raw_line in lines {
+        let cleaned = strip_yaml_comment(raw_line.trim_end_matches('\r'));
+        let trimmed = cleaned.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if let Some(item_raw) = trimmed.strip_prefix('-')
+            && (item_raw.is_empty() || item_raw.starts_with(' ') || item_raw.starts_with('\t'))
+        {
+            if active_list_key.is_none() {
+                anyhow::bail!("unexpected YAML sequence item without key");
+            }
+            active_list_items.push(parse_yaml_scalar(item_raw)?);
+            continue;
+        }
+
+        flush_list(&mut meta, &mut active_list_key, &mut active_list_items);
+
+        let Some((raw_key, raw_val)) = cleaned.split_once(':') else {
+            anyhow::bail!("expected key: value pair in frontmatter");
+        };
+        let key = raw_key.trim();
+        if key.is_empty() || key.contains(char::is_whitespace) {
+            anyhow::bail!("invalid frontmatter key: {key}");
+        }
+        let val_str = raw_val.trim();
+        if val_str.is_empty() {
+            active_list_key = Some(key.to_owned());
+            continue;
+        }
+        let parsed = if val_str.starts_with('[') {
+            parse_yaml_flow_seq(val_str)?
+        } else {
+            parse_yaml_scalar(val_str)?
+        };
+        match key {
+            "status" => meta.status = value_as_opt_string(parsed, "status")?,
+            "priority" => {
+                meta.priority = if parsed.is_null() {
+                    None
+                } else {
+                    Some(parsed)
+                };
+            }
+            "salience" => {
+                meta.salience = match parsed {
+                    serde_json::Value::Null => None,
+                    serde_json::Value::Number(n) => {
+                        let f = n
+                            .as_f64()
+                            .ok_or_else(|| anyhow::anyhow!("non-finite salience"))?;
+                        anyhow::ensure!(f.is_finite(), "non-finite salience");
+                        Some(f)
+                    }
+                    _ => anyhow::bail!("frontmatter salience must be numeric"),
+                };
+            }
+            "supersedes" => meta.supersedes = parsed,
+            "superseded_by" => meta.superseded_by = parsed,
+            "conflicts_with" => meta.conflicts_with = parsed,
+            "tags" => meta.tags = parsed,
+            "updated" => meta.updated = value_as_opt_string(parsed, "updated")?,
+            _ => {}
+        }
+    }
+    flush_list(&mut meta, &mut active_list_key, &mut active_list_items);
+    Ok(meta)
+}
+
 pub fn frontmatter(text: &str) -> anyhow::Result<(Frontmatter, usize)> {
     let lines: Vec<_> = text.lines().collect();
     if lines.first() != Some(&"---") {
@@ -59,8 +308,11 @@ pub fn frontmatter(text: &str) -> anyhow::Result<(Frontmatter, usize)> {
         return Ok((Frontmatter::default(), 0));
     };
     let end = end + 1;
-    let metadata = serde_yaml::from_str(&lines[1..end].join("\n")).unwrap_or_else(|error| {
-        crate::log::warn("chunk", format_args!("invalid YAML frontmatter; using default metadata: {error}"));
+    let metadata = parse_frontmatter_lines(&lines[1..end]).unwrap_or_else(|error| {
+        crate::log::warn(
+            "chunk",
+            format_args!("invalid YAML frontmatter; using default metadata: {error}"),
+        );
         Frontmatter::default()
     });
     Ok((metadata, end + 1))

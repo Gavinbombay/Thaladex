@@ -19,10 +19,17 @@ use thaladex_memory::{
     memory::{MemoryStore, NewEpisode, NewFact},
 };
 
+type CountingReranker = (
+    String,
+    Arc<Mutex<Vec<Value>>>,
+    Arc<AtomicUsize>,
+    thread::JoinHandle<()>,
+);
+
 fn spawn_counting_reranker(
     expected_requests: usize,
     scorer: fn(usize, &str) -> f64,
-) -> (String, Arc<Mutex<Vec<Value>>>, Arc<AtomicUsize>, thread::JoinHandle<()>) {
+) -> CountingReranker {
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
     let addr = listener.local_addr().unwrap();
     let captured: Arc<Mutex<Vec<Value>>> = Arc::new(Mutex::new(Vec::new()));
@@ -607,4 +614,176 @@ fn a02_index_load_shared_caches_invalidates_on_rebuild_and_skips_empty_vault() {
         "rebuilt index.sqlite3 must invalidate Arc<Index> cache deterministically"
     );
     assert_eq!(c.pages.len(), 2);
+}
+
+#[test]
+fn a04_zero_dep_frontmatter_handles_block_lists_quotes_comments_and_invalid_yaml() {
+    // Block lists, comments, quoted strings, numeric salience/priority
+    let doc = "\
+---
+status: active # inline comment
+priority: 2.5
+salience: 1.75
+supersedes:
+  - old_a.md
+  - 'old_b.md'
+superseded_by: [\"new_a.md\", new_b.md]
+conflicts_with:
+  - conflict_one
+tags: [\"rust, core\", memory]
+updated: \"2026-12-11T00:00:00Z\"
+---
+Body line here.
+";
+    let (meta, skip) = thaladex_memory::chunk::frontmatter(doc).unwrap();
+    assert_eq!(skip, 13);
+    assert_eq!(meta.status.as_deref(), Some("active"));
+    assert_eq!(meta.priority, Some(json!(2.5)));
+    assert_eq!(meta.salience, Some(1.75));
+    assert_eq!(
+        thaladex_memory::chunk::targets(&meta.supersedes),
+        vec!["old_a.md", "old_b.md"]
+    );
+    assert_eq!(
+        thaladex_memory::chunk::targets(&meta.superseded_by),
+        vec!["new_a.md", "new_b.md"]
+    );
+    assert_eq!(
+        thaladex_memory::chunk::targets(&meta.conflicts_with),
+        vec!["conflict_one"]
+    );
+    assert_eq!(
+        thaladex_memory::chunk::targets(&meta.tags),
+        vec!["rust, core", "memory"]
+    );
+    assert_eq!(meta.updated.as_deref(), Some("2026-12-11T00:00:00Z"));
+
+    // Invalid YAML inputs fall back cleanly to Frontmatter::default()
+    for bad in [
+        "---\ndescription: project: planning\n---\nbody",
+        "---\npriority: [\n---\nbody",
+        "---\nsalience: not_a_number\n---\nbody",
+        "---\nstatus: 'unterminated\n---\nbody",
+    ] {
+        let (fallback, skip_lines) = thaladex_memory::chunk::frontmatter(bad).unwrap();
+        assert_eq!(skip_lines, 3);
+        assert!(fallback.status.is_none());
+        assert!(fallback.salience.is_none());
+        assert!(fallback.priority.is_none());
+    }
+}
+
+#[test]
+fn a04_incremental_mmr_matches_expected_selection_with_pinned_and_duplicates() {
+    use thaladex_memory::compiler::{CandidateItem, PackFormat, PackOptions};
+
+    let cands = vec![
+        CandidateItem {
+            id: "block:core:1".into(),
+            kind: "core_block".into(),
+            citation: "block:core:1@v1".into(),
+            text: "Pinned core policy alpha beta gamma delta".into(),
+            raw_score: 1.0,
+            source_group: "core_block",
+            pinned: true,
+            superseded: false,
+        },
+        // Near-duplicate of pinned core block -> must be pruned as redundant via seeded max_sim
+        CandidateItem {
+            id: "fact:dup_pinned".into(),
+            kind: "fact".into(),
+            citation: "episode:1#fact:1".into(),
+            text: "Pinned core policy alpha beta gamma delta".into(),
+            raw_score: 1.0,
+            source_group: "memory",
+            pinned: false,
+            superseded: false,
+        },
+        CandidateItem {
+            id: "fact:best".into(),
+            kind: "fact".into(),
+            citation: "episode:2#fact:2".into(),
+            text: "Distinct architecture detail about cadence reranker buckets".into(),
+            raw_score: 0.95,
+            source_group: "memory",
+            pinned: false,
+            superseded: false,
+        },
+        // Near-duplicate of fact:best -> must be pruned after fact:best is picked
+        CandidateItem {
+            id: "fact:dup_best".into(),
+            kind: "fact".into(),
+            citation: "episode:2#fact:3".into(),
+            text: "Distinct architecture detail about cadence reranker buckets!".into(),
+            raw_score: 0.90,
+            source_group: "memory",
+            pinned: false,
+            superseded: false,
+        },
+        CandidateItem {
+            id: "fact:second".into(),
+            kind: "fact".into(),
+            citation: "episode:3#fact:4".into(),
+            text: "SQLite WAL checkpoint stability and disk segment compaction".into(),
+            raw_score: 0.80,
+            source_group: "memory",
+            pinned: false,
+            superseded: false,
+        },
+    ];
+
+    let resp = compiler::compile_candidates_with_options(
+        "cadence reranker sqlite",
+        cands,
+        512,
+        0.72,
+        PackFormat::Compact,
+        &PackOptions::default(),
+    );
+    let selected_ids: Vec<&str> = resp.selected.iter().map(|s| s.id.as_str()).collect();
+    assert_eq!(selected_ids, vec!["block:core:1", "fact:best", "fact:second"]);
+    assert!(
+        resp.dropped
+            .iter()
+            .any(|d| d.id == "fact:dup_pinned" && d.why_dropped == "redundant")
+    );
+    assert!(
+        resp.dropped
+            .iter()
+            .any(|d| d.id == "fact:dup_best" && d.why_dropped == "redundant")
+    );
+}
+
+#[test]
+fn a04_vault_fts5_aligns_with_long_query_stopword_gate_and_identifiers() {
+    let dir = TempDir::new().unwrap();
+    let vault = dir.path().join("vault");
+    let state = dir.path().join("state");
+    fs::create_dir_all(&vault).unwrap();
+    fs::create_dir_all(&state).unwrap();
+    fs::write(
+        vault.join("release.md"),
+        "# Release\nTarget identifier llama-echo-3060 and rare_needle_v05 are deployed.",
+    )
+    .unwrap();
+
+    let cfg = Config {
+        vault_root: vault,
+        state_root: state,
+        ..Config::default()
+    };
+    let idx = index::build(&cfg).unwrap();
+
+    // Long query (>32 unique terms) front-loaded with >64 stop words followed by the rare target token:
+    // aligned sanitize_fts5_query filters stop words so the rare tail token still matches!
+    let long_query = "the and for with that this from have were what when where which who why will \
+                      would could should about into over after before under between through during \
+                      above below against further then once here there some such only same than too \
+                      very just can did does had has been being are was is it its he she they them \
+                      their we our you your me my us his her one more out up rare_needle_v05";
+    let hits = thaladex_memory::store::lexical(&idx, long_query).unwrap();
+    assert!(
+        !hits.is_empty(),
+        "aligned vault FTS5 must match tail content token on long stopword-heavy query"
+    );
 }
