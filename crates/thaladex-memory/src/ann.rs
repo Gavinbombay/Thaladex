@@ -49,7 +49,7 @@ pub fn quantize_binary(vec: &[f32]) -> Vec<u64> {
 }
 
 #[inline]
-fn quantize_binary_into(vec: &[f32], out: &mut [u64]) {
+pub(crate) fn quantize_binary_into(vec: &[f32], out: &mut [u64]) {
     for (word_idx, chunk) in vec.chunks(64).enumerate() {
         let mut word = 0u64;
         for (bit_idx, &x) in chunk.iter().enumerate() {
@@ -247,35 +247,75 @@ pub fn cosine_int8_query(q_i8: &[i8], q_norm: f32, v_i8: &[i8]) -> f32 {
 
 /// Fast 8-way unrolled integer dot product for Stage B rescoring where
 /// candidate norms are already precomputed in `AnnIndex`.
+/// Encode a vector into a packed `[inv_norm: f32_le, i8_codes...]` record in-place.
+/// Shared by disk-backed `BinarySymI8` segments so symmetric `i8` quantization logic
+/// lives in one place.
+pub(crate) fn quantize_sym_i8_packed_into(vec: &[f32], out: &mut [u8]) {
+    debug_assert_eq!(out.len(), 4 + vec.len());
+    let mut max_abs = 0.0_f32;
+    for &x in vec {
+        let ax = x.abs();
+        if ax > max_abs {
+            max_abs = ax;
+        }
+    }
+    if max_abs == 0.0 || !max_abs.is_finite() {
+        out.fill(0);
+        return;
+    }
+    let inv_scale = 127.0 / max_abs;
+    let mut sq_sum = 0i64;
+    let dst = &mut out[4..];
+    for (slot, &x) in dst.iter_mut().zip(vec.iter()) {
+        let q = (x * inv_scale).round().clamp(-127.0, 127.0) as i8;
+        *slot = q as u8;
+        let qi = i64::from(q);
+        sq_sum += qi * qi;
+    }
+    let inv_norm = if sq_sum > 0 {
+        1.0 / (sq_sum as f64).sqrt() as f32
+    } else {
+        0.0
+    };
+    out[0..4].copy_from_slice(&inv_norm.to_le_bytes());
+}
+
+/// 8-way unrolled integer dot product for `i8` slices with `len <= I32_SAFE_MAX_DIM`.
+#[inline]
+pub(crate) fn dot_i8_i32(a: &[i8], b: &[i8]) -> i32 {
+    debug_assert_eq!(a.len(), b.len());
+    let mut s0 = 0i32;
+    let mut s1 = 0i32;
+    let mut s2 = 0i32;
+    let mut s3 = 0i32;
+    let mut s4 = 0i32;
+    let mut s5 = 0i32;
+    let mut s6 = 0i32;
+    let mut s7 = 0i32;
+
+    let (ac, ar) = a.as_chunks::<8>();
+    let (bc, br) = b.as_chunks::<8>();
+    for (x, y) in ac.iter().zip(bc.iter()) {
+        s0 += i32::from(x[0]) * i32::from(y[0]);
+        s1 += i32::from(x[1]) * i32::from(y[1]);
+        s2 += i32::from(x[2]) * i32::from(y[2]);
+        s3 += i32::from(x[3]) * i32::from(y[3]);
+        s4 += i32::from(x[4]) * i32::from(y[4]);
+        s5 += i32::from(x[5]) * i32::from(y[5]);
+        s6 += i32::from(x[6]) * i32::from(y[6]);
+        s7 += i32::from(x[7]) * i32::from(y[7]);
+    }
+    let mut total = ((s0 + s1) + (s2 + s3)) + ((s4 + s5) + (s6 + s7));
+    for (&x, &y) in ar.iter().zip(br.iter()) {
+        total += i32::from(x) * i32::from(y);
+    }
+    total
+}
+
 #[inline]
 fn dot_i8_fast(a: &[i8], b: &[i8]) -> f32 {
     if a.len() <= I32_SAFE_MAX_DIM {
-        let mut s0 = 0i32;
-        let mut s1 = 0i32;
-        let mut s2 = 0i32;
-        let mut s3 = 0i32;
-        let mut s4 = 0i32;
-        let mut s5 = 0i32;
-        let mut s6 = 0i32;
-        let mut s7 = 0i32;
-
-        let (ac, ar) = a.as_chunks::<8>();
-        let (bc, br) = b.as_chunks::<8>();
-        for (x, y) in ac.iter().zip(bc.iter()) {
-            s0 += i32::from(x[0]) * i32::from(y[0]);
-            s1 += i32::from(x[1]) * i32::from(y[1]);
-            s2 += i32::from(x[2]) * i32::from(y[2]);
-            s3 += i32::from(x[3]) * i32::from(y[3]);
-            s4 += i32::from(x[4]) * i32::from(y[4]);
-            s5 += i32::from(x[5]) * i32::from(y[5]);
-            s6 += i32::from(x[6]) * i32::from(y[6]);
-            s7 += i32::from(x[7]) * i32::from(y[7]);
-        }
-        let mut total = (s0 + s1) + (s2 + s3) + (s4 + s5) + (s6 + s7);
-        for (&x, &y) in ar.iter().zip(br.iter()) {
-            total += i32::from(x) * i32::from(y);
-        }
-        total as f32
+        dot_i8_i32(a, b) as f32
     } else {
         let mut total = 0i64;
         for (&x, &y) in a.iter().zip(b.iter()) {

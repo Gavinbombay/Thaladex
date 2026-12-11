@@ -3891,6 +3891,72 @@ impl MemoryStore {
         Ok(expanded)
     }
 
+    /// Exact f32 SQLite cosine rescoring for a batch of candidate keys under the
+    /// active `(layer, corpus, as_of)` metadata filters. Used by both the DiskANN
+    /// and in-RAM ANN paths to rescore candidates and lexical hits without duplicating SQL.
+    #[allow(clippy::too_many_arguments)]
+    fn rescore_record_keys_exact<F>(
+        &self,
+        keys: impl IntoIterator<Item = RecordKey>,
+        qvec: &[f32],
+        dim: i64,
+        layer: Option<&str>,
+        corpus: Option<&str>,
+        as_of: Option<&str>,
+        on_score: &mut F,
+    ) -> Result<usize>
+    where
+        F: FnMut(RecordKey, f64),
+    {
+        let mut fact_rescore = self.conn.prepare_cached(
+            "SELECT mv.vector
+             FROM memory_vectors mv
+             JOIN facts f ON f.id = mv.record_id
+             WHERE mv.record_type = 'fact'
+               AND mv.record_id = ?1
+               AND mv.dim = ?2
+               AND (?3 IS NULL OR f.layer = ?3)
+               AND (?4 IS NULL OR f.corpus = ?4)
+               AND (?5 IS NULL OR (f.valid_from <= ?5 AND (f.valid_until IS NULL OR f.valid_until > ?5)))",
+        )?;
+        let mut ep_rescore = self.conn.prepare_cached(
+            "SELECT mv.vector
+             FROM memory_vectors mv
+             JOIN episodes e ON e.id = mv.record_id
+             WHERE mv.record_type = 'episode'
+               AND mv.record_id = ?1
+               AND mv.dim = ?2
+               AND (?3 IS NULL OR e.layer = ?3)
+               AND (?4 IS NULL OR e.corpus = ?4)",
+        )?;
+        let mut matched = 0usize;
+        for key in keys {
+            match key {
+                RecordKey::Fact(fid) => {
+                    let mut rows = fact_rescore.query(params![fid, dim, layer, corpus, as_of])?;
+                    if let Some(row) = rows.next()? {
+                        let blob = row.get_ref(0)?.as_blob()?;
+                        if let Some(sim) = cosine_similarity_le_bytes(qvec, blob) {
+                            on_score(RecordKey::Fact(fid), sim);
+                            matched += 1;
+                        }
+                    }
+                }
+                RecordKey::Episode(eid) => {
+                    let mut rows = ep_rescore.query(params![eid, dim, layer, corpus])?;
+                    if let Some(row) = rows.next()? {
+                        let blob = row.get_ref(0)?.as_blob()?;
+                        if let Some(sim) = cosine_similarity_le_bytes(qvec, blob) {
+                            on_score(RecordKey::Episode(eid), sim);
+                            matched += 1;
+                        }
+                    }
+                }
+            }
+        }
+        Ok(matched)
+    }
+
     /// Unified Hybrid Memory Search:
     /// 1. Full-corpus FTS5 BM25 lexical recall (zero 200-record cap)
     /// 2. Matching-dimension f32 vector cosine scan (zero hard cosine cutoff)
@@ -4080,56 +4146,19 @@ impl MemoryStore {
 
                         // Exact-rescore any lexical hits not already scored by disk ANN.
                         if !lexical_ranks.is_empty() {
-                            let mut fact_rescore = self.conn.prepare(
-                                "SELECT mv.vector
-                                 FROM memory_vectors mv
-                                 JOIN facts f ON f.id = mv.record_id
-                                 WHERE mv.record_type = 'fact'
-                                   AND mv.record_id = ?1
-                                   AND mv.dim = ?2
-                                   AND (?3 IS NULL OR f.layer = ?3)
-                                   AND (?4 IS NULL OR f.corpus = ?4)
-                                   AND (?5 IS NULL OR (f.valid_from <= ?5 AND (f.valid_until IS NULL OR f.valid_until > ?5)))",
+                            let missing_lexical = lexical_ranks
+                                .keys()
+                                .copied()
+                                .filter(|k| !disk_scored_keys.contains(k));
+                            self.rescore_record_keys_exact(
+                                missing_lexical,
+                                qvec,
+                                dim,
+                                layer,
+                                corpus,
+                                as_of,
+                                &mut consider,
                             )?;
-                            let mut ep_rescore = self.conn.prepare(
-                                "SELECT mv.vector
-                                 FROM memory_vectors mv
-                                 JOIN episodes e ON e.id = mv.record_id
-                                 WHERE mv.record_type = 'episode'
-                                   AND mv.record_id = ?1
-                                   AND mv.dim = ?2
-                                   AND (?3 IS NULL OR e.layer = ?3)
-                                   AND (?4 IS NULL OR e.corpus = ?4)",
-                            )?;
-                            for &lkey in lexical_ranks.keys() {
-                                if disk_scored_keys.contains(&lkey) {
-                                    continue;
-                                }
-                                match lkey {
-                                    RecordKey::Fact(fid) => {
-                                        let mut rows = fact_rescore
-                                            .query(params![fid, dim, layer, corpus, as_of])?;
-                                        if let Some(row) = rows.next()? {
-                                            let blob = row.get_ref(0)?.as_blob()?;
-                                            if let Some(sim) = cosine_similarity_le_bytes(qvec, blob)
-                                            {
-                                                consider(RecordKey::Fact(fid), sim);
-                                            }
-                                        }
-                                    }
-                                    RecordKey::Episode(eid) => {
-                                        let mut rows =
-                                            ep_rescore.query(params![eid, dim, layer, corpus])?;
-                                        if let Some(row) = rows.next()? {
-                                            let blob = row.get_ref(0)?.as_blob()?;
-                                            if let Some(sim) = cosine_similarity_le_bytes(qvec, blob)
-                                            {
-                                                consider(RecordKey::Episode(eid), sim);
-                                            }
-                                        }
-                                    }
-                                }
-                            }
                         }
 
                         if total_indexed > 0
@@ -4198,82 +4227,41 @@ impl MemoryStore {
                     };
 
                     // Exact f32 SQLite rescoring for ANN candidates (with metadata/temporal filters).
-                    let mut fact_rescore = self.conn.prepare(
-                        "SELECT mv.vector
-                         FROM memory_vectors mv
-                         JOIN facts f ON f.id = mv.record_id
-                         WHERE mv.record_type = 'fact'
-                           AND mv.record_id = ?1
-                           AND mv.dim = ?2
-                           AND (?3 IS NULL OR f.layer = ?3)
-                           AND (?4 IS NULL OR f.corpus = ?4)
-                           AND (?5 IS NULL OR (f.valid_from <= ?5 AND (f.valid_until IS NULL OR f.valid_until > ?5)))",
-                    )?;
-                    let mut ep_rescore = self.conn.prepare(
-                        "SELECT mv.vector
-                         FROM memory_vectors mv
-                         JOIN episodes e ON e.id = mv.record_id
-                         WHERE mv.record_type = 'episode'
-                           AND mv.record_id = ?1
-                           AND mv.dim = ?2
-                           AND (?3 IS NULL OR e.layer = ?3)
-                           AND (?4 IS NULL OR e.corpus = ?4)",
-                    )?;
-                    let mut matched_filtered = 0usize;
-                    let mut ann_scored_keys: HashSet<RecordKey> = HashSet::new();
-                    for ((ktype, rid), _approx) in ann_cands {
+                    let ann_keys = ann_cands.into_iter().map(|((ktype, rid), _)| {
                         if ktype == crate::ann::RECORD_TYPE_FACT {
-                            let mut rows =
-                                fact_rescore.query(params![rid, dim, layer, corpus, as_of])?;
-                            if let Some(row) = rows.next()? {
-                                let blob = row.get_ref(0)?.as_blob()?;
-                                if let Some(sim) = cosine_similarity_le_bytes(qvec, blob) {
-                                    let k = RecordKey::Fact(rid);
-                                    ann_scored_keys.insert(k);
-                                    consider(k, sim);
-                                    matched_filtered += 1;
-                                }
-                            }
+                            RecordKey::Fact(rid)
                         } else {
-                            let mut rows = ep_rescore.query(params![rid, dim, layer, corpus])?;
-                            if let Some(row) = rows.next()? {
-                                let blob = row.get_ref(0)?.as_blob()?;
-                                if let Some(sim) = cosine_similarity_le_bytes(qvec, blob) {
-                                    let k = RecordKey::Episode(rid);
-                                    ann_scored_keys.insert(k);
-                                    consider(k, sim);
-                                    matched_filtered += 1;
-                                }
-                            }
+                            RecordKey::Episode(rid)
                         }
-                    }
+                    });
+                    let mut ann_scored_keys: HashSet<RecordKey> = HashSet::new();
+                    let matched_filtered = self.rescore_record_keys_exact(
+                        ann_keys,
+                        qvec,
+                        dim,
+                        layer,
+                        corpus,
+                        as_of,
+                        &mut |k, sim| {
+                            ann_scored_keys.insert(k);
+                            consider(k, sim);
+                        },
+                    )?;
                     // Also exact-rescore any lexical hits so exact lexical IDs retain their vector score.
-                    for &lkey in lexical_ranks.keys() {
-                        if ann_scored_keys.contains(&lkey) {
-                            continue;
-                        }
-                        match lkey {
-                            RecordKey::Fact(fid) => {
-                                let mut rows = fact_rescore
-                                    .query(params![fid, dim, layer, corpus, as_of])?;
-                                if let Some(row) = rows.next()? {
-                                    let blob = row.get_ref(0)?.as_blob()?;
-                                    if let Some(sim) = cosine_similarity_le_bytes(qvec, blob) {
-                                        consider(RecordKey::Fact(fid), sim);
-                                    }
-                                }
-                            }
-                            RecordKey::Episode(eid) => {
-                                let mut rows =
-                                    ep_rescore.query(params![eid, dim, layer, corpus])?;
-                                if let Some(row) = rows.next()? {
-                                    let blob = row.get_ref(0)?.as_blob()?;
-                                    if let Some(sim) = cosine_similarity_le_bytes(qvec, blob) {
-                                        consider(RecordKey::Episode(eid), sim);
-                                    }
-                                }
-                            }
-                        }
+                    if !lexical_ranks.is_empty() {
+                        let missing_lexical = lexical_ranks
+                            .keys()
+                            .copied()
+                            .filter(|k| !ann_scored_keys.contains(k));
+                        self.rescore_record_keys_exact(
+                            missing_lexical,
+                            qvec,
+                            dim,
+                            layer,
+                            corpus,
+                            as_of,
+                            &mut consider,
+                        )?;
                     }
                     // If selective metadata filters eliminated almost all ANN candidates,
                     // fall back to exact filtered SQLite streaming scan so zero valid hits are missed.
