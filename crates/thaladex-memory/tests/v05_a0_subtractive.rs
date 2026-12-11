@@ -290,3 +290,321 @@ fn a01_rerank_candidates_clamped_uniformly_and_empty_vault_short_circuits() {
     assert_eq!(v_reqs.len(), 1);
     assert_eq!(v_reqs[0]["documents"].as_array().unwrap().len(), 2);
 }
+
+fn spawn_counting_embed_server(
+    max_requests: usize,
+    vec_out: Vec<f32>,
+) -> (String, Arc<AtomicUsize>, thread::JoinHandle<()>) {
+    let listener = TcpListener::bind("127.0.0.1:0").unwrap();
+    let addr = listener.local_addr().unwrap();
+    let count = Arc::new(AtomicUsize::new(0));
+    let cnt_bg = Arc::clone(&count);
+
+    let handle = thread::spawn(move || {
+        for _ in 0..max_requests {
+            let Ok((mut stream, _)) = listener.accept() else {
+                break;
+            };
+            let mut reader = BufReader::new(stream.try_clone().unwrap());
+            let mut content_len = 0usize;
+            loop {
+                let mut line = String::new();
+                if reader.read_line(&mut line).unwrap_or(0) == 0
+                    || line == "\r\n"
+                    || line == "\n"
+                {
+                    break;
+                }
+                if let Some((k, v)) = line.split_once(':')
+                    && k.trim().eq_ignore_ascii_case("content-length")
+                {
+                    content_len = v.trim().parse().unwrap_or(0);
+                }
+            }
+            let mut body_bytes = vec![0u8; content_len];
+            reader.read_exact(&mut body_bytes).unwrap();
+            let req_json: Value = serde_json::from_slice(&body_bytes).unwrap();
+            cnt_bg.fetch_add(1, Ordering::SeqCst);
+            let model = req_json["model"]
+                .as_str()
+                .unwrap_or("test-embed")
+                .to_string();
+            let payload = json!({
+                "model": model,
+                "data": [{"index": 0, "embedding": vec_out}]
+            })
+            .to_string();
+            let resp = format!(
+                "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                payload.len(),
+                payload
+            );
+            stream.write_all(resp.as_bytes()).unwrap();
+        }
+    });
+
+    (format!("http://{addr}/v1/embeddings"), count, handle)
+}
+
+#[test]
+fn a02_disk_ann_filtered_query_recalls_beyond_ten_hits() {
+    let dir = TempDir::new().unwrap();
+    let state = dir.path().join("state");
+    fs::create_dir_all(&state).unwrap();
+    let store = MemoryStore::open(&state).unwrap();
+
+    // Create > 2048 noise facts closer to qvec than 8 of the 20 target facts so
+    // disk_top_k (capped at 2048) contains ~12 target hits. Previously
+    // `matched_filtered >= capped_limit.min(10)` accepted 12 hits and missed the remaining 8.
+    let ep_noise = store
+        .add_episode(&NewEpisode {
+            layer: "semantic".into(),
+            corpus: "noise_big".into(),
+            title: "Noise".into(),
+            content: "Background".into(),
+            source: "test".into(),
+        })
+        .unwrap();
+    let ep_target = store
+        .add_episode(&NewEpisode {
+            layer: "semantic".into(),
+            corpus: "target_small".into(),
+            title: "Target".into(),
+            content: "Target corpus".into(),
+            source: "test".into(),
+        })
+        .unwrap();
+
+    let qvec = vec![1.0_f32, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0];
+    let mut vec_batch: Vec<(String, i64, Vec<f32>)> = Vec::new();
+
+    for i in 0..2100 {
+        let f = store
+            .add_fact(&NewFact {
+                episode_id: ep_noise.id,
+                statement: format!("noise item {i}"),
+                confidence: 0.9,
+                ..Default::default()
+            })
+            .unwrap();
+        // High cosine similarity (~0.995) to qvec
+        let v = vec![0.995_f32, 0.05 + (i as f32) * 1e-5, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0];
+        vec_batch.push(("fact".into(), f.id, v));
+    }
+
+    let mut target_ids = Vec::new();
+    for i in 0..20 {
+        let f = store
+            .add_fact(&NewFact {
+                episode_id: ep_target.id,
+                statement: format!("target record {i}"),
+                confidence: 0.9,
+                ..Default::default()
+            })
+            .unwrap();
+        target_ids.push(f.id);
+        // First 12 target facts are slightly higher than noise; last 8 are lower than noise
+        // so disk_top_k=2048 includes only the first 12 target facts.
+        let v = if i < 12 {
+            vec![0.999_f32, 0.01, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+        } else {
+            vec![0.50_f32, 0.866, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0]
+        };
+        vec_batch.push(("fact".into(), f.id, v));
+    }
+
+    let refs: Vec<(&str, i64, &str, &[f32])> = vec_batch
+        .iter()
+        .map(|(t, id, v)| (t.as_str(), *id, "test-embed", v.as_slice()))
+        .collect();
+    store.set_vectors_batch(&refs).unwrap();
+
+    let report = store.compact_disk_ann("test-embed").unwrap();
+    assert_eq!(report.vectors_compacted, 2120);
+
+    // Pure vector search (no lexical tokens) with corpus="target_small" and limit=20
+    let hits = store
+        .search_records_hybrid("", Some(&qvec), None, Some("target_small"), None, 20)
+        .unwrap();
+    assert_eq!(
+        hits.len(),
+        20,
+        "filtered DiskANN must recall all 20 matching target facts when limit=20, got {}",
+        hits.len()
+    );
+}
+
+#[test]
+fn a02_embed_query_reuses_cached_vector_and_compile_embeds_once() {
+    let dir = TempDir::new().unwrap();
+    let vault = dir.path().join("vault");
+    let state = dir.path().join("state");
+    fs::create_dir_all(&vault).unwrap();
+    fs::create_dir_all(&state).unwrap();
+    fs::write(vault.join("doc.md"), "# Doc\nalpha semantic vault content").unwrap();
+
+    let store = MemoryStore::open(&state).unwrap();
+    let ep = store
+        .add_episode(&NewEpisode {
+            layer: "semantic".into(),
+            corpus: "emb_test".into(),
+            title: "Ep".into(),
+            content: "Alpha memory".into(),
+            source: "test".into(),
+        })
+        .unwrap();
+    let fact = store
+        .add_fact(&NewFact {
+            episode_id: ep.id,
+            statement: "Alpha semantic fact content.".into(),
+            confidence: 0.9,
+            ..Default::default()
+        })
+        .unwrap();
+    store
+        .set_vector("episode", ep.id, "test-embed", &[0.5, 0.5, 0.5, 0.5])
+        .unwrap();
+    store
+        .set_vector("fact", fact.id, "test-embed", &[0.5, 0.5, 0.5, 0.5])
+        .unwrap();
+    drop(store);
+
+    // Expect: 1 embed during index::build (1 vault chunk) + 1 embed during compile_context
+    // (reused across memory AND vault search) + 1 embed for direct Embedder unit check.
+    let (emb_ep, count, handle) = spawn_counting_embed_server(4, vec![0.5, 0.5, 0.5, 0.5]);
+    let cfg = Config {
+        vault_root: vault,
+        state_root: state,
+        model: "test-embed".into(),
+        endpoints: vec![emb_ep],
+        ..Config::default()
+    };
+    index::build(&cfg).unwrap();
+    let after_build = count.load(Ordering::SeqCst);
+    assert!(after_build >= 1);
+
+    // compile_context with include_vault=true must issue ONLY 1 /v1/embeddings call.
+    let req = CompileRequest {
+        query: "alpha semantic".into(),
+        corpus: Some("emb_test".into()),
+        include_vault: true,
+        include_core_blocks: false,
+        include_foresight: false,
+        include_scenes: false,
+        include_trajectories: false,
+        ..CompileRequest::default()
+    };
+    let _compiled = compiler::compile_context(&cfg, &req).unwrap();
+    assert_eq!(
+        count.load(Ordering::SeqCst),
+        after_build + 1,
+        "compile_context with include_vault=true must not double-embed the same query"
+    );
+
+    // Direct Embedder::embed_query repeated call with matching dimension must hit cache.
+    let emb = thaladex_memory::embedding::Embedder::new(&cfg).unwrap();
+    let v1 = emb.embed_query("repeat query", None).unwrap().unwrap();
+    let v2 = emb
+        .embed_query("repeat query", Some(v1.len()))
+        .unwrap()
+        .unwrap();
+    assert_eq!(v1, v2);
+    assert_eq!(count.load(Ordering::SeqCst), after_build + 2);
+    handle.join().unwrap();
+}
+
+#[test]
+fn a02_touch_facts_batches_updates_cleanly() {
+    let dir = TempDir::new().unwrap();
+    let state = dir.path().join("state");
+    fs::create_dir_all(&state).unwrap();
+    let store = MemoryStore::open(&state).unwrap();
+    let ep = store
+        .add_episode(&NewEpisode {
+            layer: "semantic".into(),
+            corpus: "touch_test".into(),
+            title: "Ep".into(),
+            content: "Body".into(),
+            source: "test".into(),
+        })
+        .unwrap();
+    let mut ids = Vec::new();
+    for i in 0..15 {
+        let f = store
+            .add_fact(&NewFact {
+                episode_id: ep.id,
+                statement: format!("Fact {i}"),
+                confidence: 0.9,
+                ..Default::default()
+            })
+            .unwrap();
+        ids.push(f.id);
+    }
+
+    store.touch_facts(&[]).unwrap();
+    store.touch_facts(&ids[..12]).unwrap();
+
+    let facts = store
+        .list_facts(Some("semantic"), Some("touch_test"), None, None, 50)
+        .unwrap();
+    for f in facts {
+        if ids[..12].contains(&f.id) {
+            assert_eq!(f.access_count, 1, "fact {} should have access_count=1", f.id);
+        } else {
+            assert_eq!(f.access_count, 0, "fact {} should remain untouched", f.id);
+        }
+    }
+}
+
+#[test]
+fn a02_index_load_shared_caches_invalidates_on_rebuild_and_skips_empty_vault() {
+    let dir = TempDir::new().unwrap();
+    let vault = dir.path().join("vault");
+    let state = dir.path().join("state");
+    fs::create_dir_all(&vault).unwrap();
+    fs::create_dir_all(&state).unwrap();
+
+    let cfg = Config {
+        vault_root: vault.clone(),
+        state_root: state.clone(),
+        ..Config::default()
+    };
+
+    // Empty vault without index.sqlite3 should skip creating index.sqlite3 on compile_context.
+    assert!(index::vault_is_empty_without_index(&cfg));
+    let req = CompileRequest {
+        query: "anything".into(),
+        include_vault: true,
+        include_core_blocks: false,
+        include_foresight: false,
+        include_scenes: false,
+        include_trajectories: false,
+        ..CompileRequest::default()
+    };
+    let _ = compiler::compile_context(&cfg, &req).unwrap();
+    assert!(
+        !state.join("index.sqlite3").exists(),
+        "empty vault without index should not create index.sqlite3 during compile_context"
+    );
+
+    // Populate vault, build index, verify Arc<Index> cache hit and rebuild invalidation.
+    fs::write(vault.join("one.md"), "# One\nfirst page").unwrap();
+    assert!(!index::vault_is_empty_without_index(&cfg));
+    index::build(&cfg).unwrap();
+
+    let a = index::load_shared(&cfg).unwrap();
+    let b = index::load_shared(&cfg).unwrap();
+    assert!(
+        Arc::ptr_eq(&a, &b),
+        "repeated load_shared on unchanged index.sqlite3 must return cached Arc<Index>"
+    );
+
+    fs::write(vault.join("two.md"), "# Two\nsecond page").unwrap();
+    index::build(&cfg).unwrap();
+    let c = index::load_shared(&cfg).unwrap();
+    assert!(
+        !Arc::ptr_eq(&b, &c),
+        "rebuilt index.sqlite3 must invalidate Arc<Index> cache deterministically"
+    );
+    assert_eq!(c.pages.len(), 2);
+}

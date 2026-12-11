@@ -3506,13 +3506,51 @@ impl MemoryStore {
     }
 
     pub fn touch_facts(&self, ids: &[i64]) -> Result<()> {
-        let now = canonical_utc_rfc3339(Utc::now());
-        for &id in ids {
-            self.conn.execute(
-                "UPDATE facts SET access_count = access_count + 1, last_accessed_at = ?1 WHERE id = ?2",
-                params![now, id],
-            )?;
+        if ids.is_empty() {
+            return Ok(());
         }
+        let now = canonical_utc_rfc3339(Utc::now());
+        const CHUNK: usize = 500;
+        if ids.len() <= CHUNK {
+            let mut sql = String::from(
+                "UPDATE facts SET access_count = access_count + 1, last_accessed_at = ?1 WHERE id IN (",
+            );
+            for idx in 0..ids.len() {
+                if idx > 0 {
+                    sql.push(',');
+                }
+                sql.push('?');
+            }
+            sql.push(')');
+            let mut bound: Vec<rusqlite::types::Value> = Vec::with_capacity(ids.len() + 1);
+            bound.push(rusqlite::types::Value::Text(now));
+            for &id in ids {
+                bound.push(rusqlite::types::Value::Integer(id));
+            }
+            self.conn
+                .execute(&sql, rusqlite::params_from_iter(bound))?;
+            return Ok(());
+        }
+        let tx = self.begin_immediate_tx()?;
+        for chunk in ids.chunks(CHUNK) {
+            let mut sql = String::from(
+                "UPDATE facts SET access_count = access_count + 1, last_accessed_at = ?1 WHERE id IN (",
+            );
+            for idx in 0..chunk.len() {
+                if idx > 0 {
+                    sql.push(',');
+                }
+                sql.push('?');
+            }
+            sql.push(')');
+            let mut bound: Vec<rusqlite::types::Value> = Vec::with_capacity(chunk.len() + 1);
+            bound.push(rusqlite::types::Value::Text(now.clone()));
+            for &id in chunk {
+                bound.push(rusqlite::types::Value::Integer(id));
+            }
+            tx.execute(&sql, rusqlite::params_from_iter(bound))?;
+        }
+        tx.commit()?;
         Ok(())
     }
 
@@ -4095,7 +4133,7 @@ impl MemoryStore {
                         }
 
                         if total_indexed > 0
-                            && (!has_filters || matched_filtered >= capped_limit.min(10))
+                            && (!has_filters || matched_filtered >= capped_limit)
                         {
                             used_ann = true;
                         }

@@ -589,7 +589,8 @@ pub(crate) fn call_with_build(
                 layer,
                 corpus,
             };
-            let index = index::load(config).or_else(|_| build(config))?;
+            let index =
+                index::load_shared(config).or_else(|_| build(config).map(std::sync::Arc::new))?;
             let embedder = Embedder::new(config)?;
             let mut resp =
                 search::search_with_config(&index, config, &embedder, query, limit, &opts)?;
@@ -882,7 +883,8 @@ pub(crate) fn call_with_build(
             }
         }
         "backlinks" | "recent_changes" => {
-            let index = index::load(config).or_else(|_| build(config))?;
+            let index =
+                index::load_shared(config).or_else(|_| build(config).map(std::sync::Arc::new))?;
             match name {
                 "backlinks" => {
                     let path = string(args, "path")?;

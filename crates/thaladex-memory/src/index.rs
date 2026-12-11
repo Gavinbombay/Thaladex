@@ -9,6 +9,7 @@ use std::{
     io::{Read, Write},
     os::unix::fs::{DirBuilderExt, MetadataExt, OpenOptionsExt, PermissionsExt},
     path::{Component, Path, PathBuf},
+    sync::{Arc, Mutex, OnceLock},
 };
 use walkdir::WalkDir;
 
@@ -210,8 +211,157 @@ pub(crate) fn open_state_file(root: &Path, name: &str, create: bool) -> Result<F
     Ok(file)
 }
 
+const MAX_CACHED_INDEXES: usize = 16;
+
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+struct IndexCacheKey {
+    canonical_state_root: PathBuf,
+    dev: u64,
+    ino: u64,
+    len: u64,
+    mtime: i64,
+    mtime_nsec: i64,
+    model: String,
+    code_roots: Vec<PathBuf>,
+    max_page_bytes: u64,
+    max_snapshot_files: usize,
+}
+
+struct CachedIndexEntry {
+    index: Arc<Index>,
+    last_used: u64,
+}
+
+struct IndexCacheState {
+    entries: HashMap<IndexCacheKey, CachedIndexEntry>,
+    clock: u64,
+}
+
+fn index_cache() -> &'static Mutex<IndexCacheState> {
+    static CACHE: OnceLock<Mutex<IndexCacheState>> = OnceLock::new();
+    CACHE.get_or_init(|| {
+        Mutex::new(IndexCacheState {
+            entries: HashMap::new(),
+            clock: 0,
+        })
+    })
+}
+
 pub fn load(config: &Config) -> Result<Index> {
     load_generation(config, true)
+}
+
+/// Load the vault/code index through an immutable process-wide `Arc<Index>` cache
+/// keyed by `(canonical_state_root, dev, ino, len, mtime, model, code_roots, limits)`.
+/// Every call still validates `config` and opens `index.sqlite3` via `open_state_file`
+/// (preserving `O_NOFOLLOW`, `nlink == 1`, and size-bound checks), avoiding repeated
+/// 64 MiB temp-file copies and SQLite deserialization when the file is unchanged.
+pub fn load_shared(config: &Config) -> Result<Arc<Index>> {
+    config.validate()?;
+    let file = open_state_file(&config.state_root, "index.sqlite3", false)?;
+    let meta = file.metadata()?;
+    ensure!(
+        meta.len() <= config.max_index_bytes,
+        "state file exceeds size limit"
+    );
+    let canonical_state_root = fs::canonicalize(&config.state_root)
+        .or_else(|_| std::path::absolute(&config.state_root))
+        .unwrap_or_else(|_| config.state_root.clone());
+    let key = IndexCacheKey {
+        canonical_state_root: canonical_state_root.clone(),
+        dev: meta.dev(),
+        ino: meta.ino(),
+        len: meta.len(),
+        mtime: meta.mtime(),
+        mtime_nsec: meta.mtime_nsec(),
+        model: config.model.clone(),
+        code_roots: config.absolute_code_roots()?,
+        max_page_bytes: config.max_page_bytes,
+        max_snapshot_files: config.max_snapshot_files,
+    };
+
+    {
+        let mut cache = index_cache()
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        let next_clock = cache.clock.saturating_add(1);
+        if let Some(entry) = cache.entries.get_mut(&key) {
+            entry.last_used = next_clock;
+            let hit = Arc::clone(&entry.index);
+            cache.clock = next_clock;
+            return Ok(hit);
+        }
+    }
+
+    let bytes = read_bounded(file, config.max_index_bytes)?;
+    let fresh = Arc::new(crate::store::load(config, &bytes)?);
+
+    let mut cache = index_cache()
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let next_clock = cache.clock.saturating_add(1);
+    if let Some(existing) = cache.entries.get_mut(&key) {
+        existing.last_used = next_clock;
+        let hit = Arc::clone(&existing.index);
+        cache.clock = next_clock;
+        return Ok(hit);
+    }
+    cache
+        .entries
+        .retain(|k, _| k.canonical_state_root != canonical_state_root);
+    while cache.entries.len() >= MAX_CACHED_INDEXES {
+        if let Some(oldest) = cache
+            .entries
+            .iter()
+            .min_by_key(|(_, v)| v.last_used)
+            .map(|(k, _)| k.clone())
+        {
+            cache.entries.remove(&oldest);
+        } else {
+            break;
+        }
+    }
+    cache.clock = next_clock;
+    cache.entries.insert(
+        key,
+        CachedIndexEntry {
+            index: Arc::clone(&fresh),
+            last_used: next_clock,
+        },
+    );
+    Ok(fresh)
+}
+
+/// Fast-path check for compile callers: returns `true` only when `code_roots` is empty,
+/// `index.sqlite3` does not exist yet, `vault_root` passes symlink checks and is a valid
+/// directory, and `vault_root` contains zero `.md` files.
+pub fn vault_is_empty_without_index(config: &Config) -> bool {
+    if !config.code_roots.is_empty() || config.state_root.join("index.sqlite3").exists() {
+        return false;
+    }
+    if no_links(&config.vault_root).is_err() || !config.vault_root.is_dir() {
+        return false;
+    }
+    for entry in WalkDir::new(&config.vault_root)
+        .follow_links(false)
+        .max_depth(MAX_VAULT_DEPTH)
+    {
+        let Ok(entry) = entry else {
+            return false;
+        };
+        if entry.file_type().is_symlink() {
+            return false;
+        }
+        if entry.file_type().is_file()
+            && entry
+                .path()
+                .extension()
+                .is_some_and(|e| e.eq_ignore_ascii_case("md"))
+        {
+            return false;
+        }
+    }
+    true
 }
 
 fn load_generation(config: &Config, require_current_roots: bool) -> Result<Index> {

@@ -1429,8 +1429,8 @@ pub(crate) fn compile_context_with_build(
     }
 
     // 4. Harvest optional Vault & Code chunks via existing search engine.
-    if req.include_vault {
-        let idx = index::load(config).or_else(|_| build(config))?;
+    if req.include_vault && !index::vault_is_empty_without_index(config) {
+        let idx = index::load_shared(config).or_else(|_| build(config).map(std::sync::Arc::new))?;
         if !idx.chunks.is_empty() {
             let opts = search::SearchOptions {
                 kind: search::KindFilter::All,
