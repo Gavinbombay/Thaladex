@@ -27,7 +27,8 @@ pub fn tools() -> Value {
                     "layer": {"type": "string", "maxLength": memory::MAX_LABEL_CHARS},
                     "corpus": {"type": "string", "maxLength": memory::MAX_LABEL_CHARS},
                     "as_of": {"type": "string", "maxLength": 64},
-                    "auto_temporal": {"type": "boolean", "default": false}
+                    "auto_temporal": {"type": "boolean", "default": false},
+                    "rerank_mode": {"type": "string", "enum": ["off", "rust_heuristic", "external", "combined"]}
                 },
                 "required": ["query"],
                 "additionalProperties": false
@@ -177,7 +178,8 @@ pub fn tools() -> Value {
                     "episode_decay": {"type": "number", "minimum": 0.01, "maximum": 1.0, "default": compiler::DEFAULT_EPISODE_DECAY},
                     "min_score_ratio": {"type": "number", "minimum": 0.0, "maximum": 1.0, "default": compiler::DEFAULT_MIN_SCORE_RATIO},
                     "min_items": {"type": "integer", "minimum": 0, "default": compiler::DEFAULT_MIN_ITEMS},
-                    "pack_format": {"type": "string", "enum": ["compact", "json", "markdown", "xml"], "default": "compact"}
+                    "pack_format": {"type": "string", "enum": ["compact", "json", "markdown", "xml"], "default": "compact"},
+                    "rerank_mode": {"type": "string", "enum": ["off", "rust_heuristic", "external", "combined"]}
                 },
                 "required": ["query"],
                 "additionalProperties": false
@@ -422,10 +424,16 @@ fn attach_memory_search(
         None
     };
 
-    let rerank_enabled = config
-        .rerank_endpoint
-        .as_deref()
-        .is_some_and(|ep| !ep.trim().is_empty());
+    let rerank_mode_override: Option<crate::config::RerankMode> = args
+        .get("rerank_mode")
+        .map(|v| {
+            serde_json::from_value::<crate::config::RerankMode>(v.clone())
+                .map_err(|_| anyhow::anyhow!("invalid rerank_mode"))
+        })
+        .transpose()?;
+    let rerank_enabled = config.effective_rerank_mode(rerank_mode_override)
+        != crate::config::RerankMode::Off
+        && config.rerank_blend_weight() > 0.0;
     let fetch_limit = if rerank_enabled {
         let target = config
             .rerank_candidates
@@ -446,8 +454,12 @@ fn attach_memory_search(
     )?;
 
     crate::rerank::prune_episode_stubs_with_facts(&mut mem_hits, as_of);
-    let (mut mem_hits, memory_reranked) =
-        crate::rerank::rerank_and_blend_memory_hits(config, query, mem_hits);
+    let (mut mem_hits, memory_reranked) = crate::rerank::rerank_and_blend_memory_hits_with_mode(
+        config,
+        query,
+        mem_hits,
+        rerank_mode_override,
+    );
     mem_hits.truncate(limit);
 
     if expand_neighbors {
@@ -584,10 +596,18 @@ pub(crate) fn call_with_build(
                 .and_then(Value::as_str)
                 .filter(|s| !s.is_empty())
                 .map(ToString::to_string);
+            let rerank_mode = args
+                .get("rerank_mode")
+                .map(|v| {
+                    serde_json::from_value::<crate::config::RerankMode>(v.clone())
+                        .map_err(|_| anyhow::anyhow!("invalid rerank_mode"))
+                })
+                .transpose()?;
             let opts = search::SearchOptions {
                 kind,
                 layer,
                 corpus,
+                rerank_mode,
             };
             let index =
                 index::load_shared(config).or_else(|_| build(config).map(std::sync::Arc::new))?;

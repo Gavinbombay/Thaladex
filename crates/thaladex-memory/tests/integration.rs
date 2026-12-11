@@ -167,6 +167,8 @@ fn setup() -> (tempfile::TempDir, Config) {
         llm_model: None,
         llm_api_key_env: None,
         mcp_profile: thaladex_memory::config::McpProfile::Full,
+        rerank_mode: None,
+        rerank_conditional_margin: None,
     };
     (temp, config)
 }

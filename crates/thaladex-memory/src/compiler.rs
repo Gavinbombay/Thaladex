@@ -260,6 +260,9 @@ pub struct CompileRequest {
     pub max_candidates: usize,
     #[serde(default)]
     pub pack_format: PackFormat,
+    /// Optional Stage-2 reranker mode override (`"off" | "rust_heuristic" | "external" | "combined"`).
+    #[serde(default)]
+    pub rerank_mode: Option<crate::config::RerankMode>,
 }
 
 impl CompileRequest {
@@ -304,6 +307,7 @@ impl Default for CompileRequest {
             min_items: Some(DEFAULT_MIN_ITEMS),
             max_candidates: DEFAULT_MAX_CANDIDATES,
             pack_format: PackFormat::Compact,
+            rerank_mode: None,
         }
     }
 }
@@ -1306,7 +1310,12 @@ pub(crate) fn compile_context_with_build(
     )?;
 
     rerank::prune_episode_stubs_with_facts(&mut mem_hits, as_of);
-    let (mem_hits, _) = rerank::rerank_and_blend_memory_hits(config, &req.query, mem_hits);
+    let (mem_hits, _) = rerank::rerank_and_blend_memory_hits_with_mode(
+        config,
+        &req.query,
+        mem_hits,
+        req.rerank_mode,
+    );
 
     let mut seen_neighbor_fact_ids: HashSet<i64> = HashSet::new();
     for h in &mem_hits {
@@ -1462,6 +1471,7 @@ pub(crate) fn compile_context_with_build(
                 kind: search::KindFilter::All,
                 layer: layer.map(ToString::to_string),
                 corpus: corpus.map(ToString::to_string),
+                rerank_mode: req.rerank_mode,
             };
             let vault_resp = search::search_with_config(
                 &idx,

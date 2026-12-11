@@ -78,6 +78,8 @@ pub struct SearchOptions {
     pub layer: Option<String>,
     #[serde(default)]
     pub corpus: Option<String>,
+    #[serde(default)]
+    pub rerank_mode: Option<crate::config::RerankMode>,
 }
 
 pub fn search_filtered(
@@ -96,6 +98,7 @@ pub fn search_filtered(
             kind,
             layer: None,
             corpus: None,
+            rerank_mode: None,
         },
     )
 }
@@ -222,9 +225,8 @@ fn search_with_vector(
     fused.sort_by(rank_order);
 
     let rerank_cfg = config.filter(|c| {
-        c.rerank_endpoint
-            .as_deref()
-            .is_some_and(|ep| !ep.trim().is_empty())
+        c.effective_rerank_mode(opts.rerank_mode) != crate::config::RerankMode::Off
+            && c.rerank_blend_weight() > 0.0
     });
     let (primary, reranked): (Vec<(usize, f64, Option<VaultRerankScores>)>, bool) =
         if let Some(cfg) = rerank_cfg
@@ -244,18 +246,12 @@ fn search_with_vector(
                     crate::chunk::contextual_breadcrumb(&c.path, &c.heading_path, &c.text)
                 })
                 .collect();
-            let model = cfg
-                .rerank_model
-                .as_deref()
-                .filter(|s| !s.trim().is_empty())
-                .unwrap_or("bge-reranker");
-            if let Some(ranked) = crate::rerank::rerank_documents(
+            if let Some(ranked) = crate::rerank::rerank_documents_with_mode(
                 cfg,
-                cfg.rerank_endpoint.as_deref(),
-                model,
                 query,
                 &docs,
                 effective_limit,
+                opts.rerank_mode,
             ) {
                 let stage1_scores: Vec<f64> = candidates.iter().map(|(_, s)| *s).collect();
                 let rrf_norms = crate::memory::min_max_normalize(&stage1_scores);
@@ -745,6 +741,7 @@ mod tests {
                 kind: KindFilter::Vault,
                 layer: None,
                 corpus: Some("alpha".to_string()),
+                rerank_mode: None,
             },
         )
         .unwrap();

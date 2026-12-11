@@ -13,6 +13,37 @@ pub enum McpProfile {
     Lean,
 }
 
+/// Stage-2 reranker execution mode for 4-arm Rust vs. external neural ablation (`A7a` / `V05-R02`).
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum RerankMode {
+    /// Disable Stage-2 reranking completely (0 HTTP calls, pure Stage-1 order).
+    #[serde(alias = "none", alias = "stage1")]
+    Off,
+    /// Pure-Rust deterministic Stage-2 lexical/structural reranker (< 2 ms CPU, 0 VRAM).
+    #[serde(alias = "rust", alias = "heuristic")]
+    RustHeuristic,
+    /// External HTTP POST /v1/rerank sidecar (e.g. Cadence v2.0.0 on :18629).
+    #[serde(alias = "cadence", alias = "http")]
+    External,
+    /// Fuse RustHeuristic + External scores (with optional conditional margin skip).
+    #[serde(alias = "hybrid", alias = "both")]
+    Combined,
+}
+
+impl RerankMode {
+    /// Parse a case-insensitive mode label (used by env/config/request overrides).
+    pub fn parse_label(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "off" | "none" | "stage1" => Some(Self::Off),
+            "rust_heuristic" | "rust" | "heuristic" => Some(Self::RustHeuristic),
+            "external" | "cadence" | "http" => Some(Self::External),
+            "combined" | "hybrid" | "both" => Some(Self::Combined),
+            _ => None,
+        }
+    }
+}
+
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct Config {
@@ -66,6 +97,14 @@ pub struct Config {
     pub llm_api_key_env: Option<String>,
     #[serde(default)]
     pub mcp_profile: McpProfile,
+    /// Optional Stage-2 reranker mode (`off | rust_heuristic | external | combined`).
+    /// When omitted (`None`), defaults to `external` if `rerank_endpoint` is set else `off`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rerank_mode: Option<RerankMode>,
+    /// Optional decisive top-1 minus top-2 raw score margin (`0.0..=1.0`) in `combined`
+    /// mode above which the external HTTP rerank call is skipped in favor of `rust_heuristic`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rerank_conditional_margin: Option<f64>,
 }
 
 impl Default for Config {
@@ -101,6 +140,8 @@ impl Default for Config {
             llm_model: None,
             llm_api_key_env: None,
             mcp_profile: McpProfile::Full,
+            rerank_mode: None,
+            rerank_conditional_margin: None,
         }
     }
 }
@@ -137,6 +178,46 @@ impl Config {
         self.rerank_blend_weight
             .filter(|w| w.is_finite())
             .map_or(crate::memory::DEFAULT_RERANK_BLEND_WEIGHT, |w| w.clamp(0.0, 1.0))
+    }
+
+    /// Resolve effective Stage-2 reranker mode with precedence:
+    /// per-request override -> `THALADEX_RERANK_MODE` env var -> `config.rerank_mode` ->
+    /// v0.4.0 default (`External` when `rerank_endpoint` is non-empty, else `Off`).
+    pub fn effective_rerank_mode(&self, request_override: Option<RerankMode>) -> RerankMode {
+        if let Some(mode) = request_override {
+            return mode;
+        }
+        if let Ok(raw) = std::env::var("THALADEX_RERANK_MODE")
+            && let Some(parsed) = RerankMode::parse_label(&raw)
+        {
+            return parsed;
+        }
+        if let Some(mode) = self.rerank_mode {
+            return mode;
+        }
+        if self
+            .rerank_endpoint
+            .as_deref()
+            .is_some_and(|ep| !ep.trim().is_empty())
+        {
+            RerankMode::External
+        } else {
+            RerankMode::Off
+        }
+    }
+
+    /// Effective conditional skip margin for `RerankMode::Combined`:
+    /// `THALADEX_RERANK_CONDITIONAL_MARGIN` env var -> `config.rerank_conditional_margin`.
+    pub fn effective_rerank_conditional_margin(&self) -> Option<f64> {
+        if let Ok(raw) = std::env::var("THALADEX_RERANK_CONDITIONAL_MARGIN")
+            && let Ok(val) = raw.trim().parse::<f64>()
+            && val.is_finite()
+            && (0.0..=1.0).contains(&val)
+        {
+            return Some(val);
+        }
+        self.rerank_conditional_margin
+            .filter(|m| m.is_finite() && (0.0..=1.0).contains(m))
     }
 
     pub(crate) fn absolute_code_roots(&self) -> Result<Vec<PathBuf>> {
@@ -319,6 +400,12 @@ impl Config {
             ensure!(
                 w.is_finite() && (0.0..=1.0).contains(&w),
                 "rerank_blend_weight must be a finite number between 0.0 and 1.0"
+            );
+        }
+        if let Some(m) = self.rerank_conditional_margin {
+            ensure!(
+                m.is_finite() && (0.0..=1.0).contains(&m),
+                "rerank_conditional_margin must be a finite number between 0.0 and 1.0"
             );
         }
         if let Some(ref endpoint) = self.llm_endpoint {

@@ -1,7 +1,8 @@
+pub use crate::config::RerankMode;
 use crate::config::Config;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 
 /// Upper bound on Stage-2 rerank candidates enforced uniformly across memory,
 /// compiler, and vault search call sites.
@@ -51,6 +52,516 @@ pub fn prune_episode_stubs_with_facts(mem_hits: &mut Vec<Value>, as_of: Option<&
     }
 }
 
+fn is_heuristic_stopword(tok: &str) -> bool {
+    matches!(
+        tok,
+        "a" | "an" | "and" | "are" | "as" | "at" | "be" | "been" | "but" | "by"
+            | "can" | "could" | "did" | "do" | "does" | "for" | "from" | "had" | "has"
+            | "have" | "he" | "her" | "here" | "him" | "his" | "how" | "i" | "if"
+            | "in" | "into" | "is" | "it" | "its" | "just" | "me" | "more" | "my"
+            | "of" | "on" | "one" | "or" | "our" | "out" | "she" | "so" | "some"
+            | "than" | "that" | "the" | "their" | "them" | "then" | "there" | "these"
+            | "they" | "this" | "those" | "to" | "too" | "up" | "us" | "was" | "we"
+            | "were" | "what" | "when" | "where" | "which" | "who" | "why" | "will"
+            | "with" | "would" | "you" | "your"
+    )
+}
+
+fn is_month_token(tok: &str) -> bool {
+    matches!(
+        tok,
+        "january" | "jan"
+            | "february" | "feb"
+            | "march" | "mar"
+            | "april" | "apr"
+            | "may"
+            | "june" | "jun"
+            | "july" | "jul"
+            | "august" | "aug"
+            | "september" | "sep" | "sept"
+            | "october" | "oct"
+            | "november" | "nov"
+            | "december" | "dec"
+    )
+}
+
+fn is_year_token(tok: &str) -> bool {
+    tok.len() == 4
+        && tok.bytes().all(|b| b.is_ascii_digit())
+        && (tok.starts_with("19") || tok.starts_with("20"))
+}
+
+fn is_iso_date_token(tok: &str) -> bool {
+    let b = tok.as_bytes();
+    b.len() >= 10
+        && b[0..4].iter().all(u8::is_ascii_digit)
+        && b[4] == b'-'
+        && b[5..7].iter().all(u8::is_ascii_digit)
+        && b[7] == b'-'
+        && b[8..10].iter().all(u8::is_ascii_digit)
+}
+
+fn is_temporal_intent_token(tok: &str) -> bool {
+    matches!(
+        tok,
+        "when" | "before" | "after" | "since" | "during" | "until" | "yesterday" | "today"
+            | "tomorrow" | "recent" | "recently" | "latest" | "first" | "last" | "date"
+            | "year" | "month" | "week" | "ago" | "earlier" | "later"
+    )
+}
+
+fn normalize_ws_lower(text: &str) -> String {
+    text.split_whitespace()
+        .map(str::to_lowercase)
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
+fn tokenize_with_identifiers(text: &str) -> Vec<String> {
+    let mut out = Vec::new();
+    for raw in text.split(|c: char| !(c.is_alphanumeric() || matches!(c, '_' | '-' | '.'))) {
+        let trimmed = raw.trim_matches(|c: char| matches!(c, '_' | '-' | '.'));
+        if trimmed.is_empty() || !trimmed.chars().any(char::is_alphanumeric) {
+            continue;
+        }
+        let lower = trimmed.to_ascii_lowercase();
+        out.push(lower.clone());
+        // Also emit sub-parts for compound identifiers (`llama-echo-3060`, `foo_bar`, `v0.4.0`).
+        if lower.contains(['_', '-', '.']) {
+            for part in lower.split(['_', '-', '.']) {
+                if part.len() >= 2 && part.chars().any(char::is_alphanumeric) {
+                    out.push(part.to_owned());
+                }
+            }
+        }
+    }
+    out
+}
+
+fn extract_quoted_phrases(query: &str) -> Vec<String> {
+    let mut phrases = Vec::new();
+    let mut in_quote = false;
+    let mut current = String::new();
+    for ch in query.chars() {
+        if ch == '"' {
+            if in_quote {
+                let norm = normalize_ws_lower(&current);
+                if norm.len() >= 2 {
+                    phrases.push(norm);
+                }
+                current.clear();
+                in_quote = false;
+            } else {
+                in_quote = true;
+            }
+        } else if in_quote {
+            current.push(ch);
+        }
+    }
+    phrases
+}
+
+fn extract_anchors(query: &str) -> Vec<String> {
+    let mut anchors = Vec::new();
+    let mut seen = HashSet::new();
+    for (idx, raw) in query
+        .split(|c: char| !(c.is_alphanumeric() || matches!(c, '_' | '-' | '.' | ':')))
+        .enumerate()
+    {
+        let trimmed = raw.trim_matches(|c: char| matches!(c, '_' | '-' | '.' | ':'));
+        if trimmed.len() < 2 || !trimmed.chars().any(char::is_alphanumeric) {
+            continue;
+        }
+        let upper_count = trimmed.chars().filter(|c| c.is_uppercase()).count();
+        let has_digit = trimmed.chars().any(|c| c.is_ascii_digit());
+        let is_compound = trimmed.contains(['_', '-', '.']) || trimmed.contains("::");
+        let is_proper_noun =
+            idx > 0 && trimmed.chars().next().is_some_and(char::is_uppercase) && trimmed.len() >= 2;
+        let is_acronym_or_camel = upper_count >= 2;
+        if is_proper_noun || is_acronym_or_camel || is_compound || has_digit {
+            let norm = trimmed.to_ascii_lowercase();
+            if !is_heuristic_stopword(&norm) && seen.insert(norm.clone()) {
+                anchors.push(norm);
+            }
+        }
+    }
+    anchors
+}
+
+fn longest_contiguous_span(q_terms: &[String], doc_terms: &[String]) -> usize {
+    if q_terms.is_empty() || doc_terms.is_empty() {
+        return 0;
+    }
+    let mut best = 0usize;
+    for qi in 0..q_terms.len() {
+        for di in 0..doc_terms.len() {
+            if q_terms[qi] == doc_terms[di] {
+                let mut len = 1usize;
+                while qi + len < q_terms.len()
+                    && di + len < doc_terms.len()
+                    && q_terms[qi + len] == doc_terms[di + len]
+                {
+                    len += 1;
+                }
+                if len > best {
+                    best = len;
+                }
+            }
+        }
+    }
+    best
+}
+
+/// Pure-Rust deterministic Stage-2 lexical/structural reranker (`< 2 ms` CPU, `0 B` VRAM).
+///
+/// Combines four complementary signals across the Stage-1 candidate pool:
+/// 1. Rare-term BM25+ IDF and query coverage density across the candidate pool.
+/// 2. Exact quoted phrase and contiguous multi-token span matching.
+/// 3. Entity, code-identifier, uppercase/acronym, and numeric anchor overlap.
+/// 4. Temporal/date anchor alignment when the query contains dates or temporal cues.
+///
+/// Scores lie in `[0.0, 1.0]` and sort deterministically with index tie-breaking.
+pub fn rust_heuristic_rerank(
+    query: &str,
+    documents: &[String],
+    top_n: usize,
+) -> Vec<RerankCandidate> {
+    if query.trim().is_empty() || documents.is_empty() || top_n == 0 {
+        return Vec::new();
+    }
+
+    let q_all = tokenize_with_identifiers(query);
+    if q_all.is_empty() {
+        return Vec::new();
+    }
+    let q_content: Vec<String> = {
+        let filtered: Vec<String> = q_all
+            .iter()
+            .filter(|t| !is_heuristic_stopword(t))
+            .cloned()
+            .collect();
+        if filtered.is_empty() {
+            q_all.clone()
+        } else {
+            filtered
+        }
+    };
+    let mut q_unique: Vec<String> = Vec::new();
+    let mut q_seen = HashSet::new();
+    for t in &q_content {
+        if q_seen.insert(t.clone()) {
+            q_unique.push(t.clone());
+        }
+    }
+
+    let quoted_phrases = extract_quoted_phrases(query);
+    let anchors = extract_anchors(query);
+
+    let q_temporal_anchors: Vec<String> = q_all
+        .iter()
+        .filter(|t| is_year_token(t) || is_month_token(t) || is_iso_date_token(t))
+        .cloned()
+        .collect::<HashSet<_>>()
+        .into_iter()
+        .collect();
+    let q_has_temporal_intent = q_all.iter().any(|t| is_temporal_intent_token(t));
+
+    // Pre-tokenize documents once.
+    let n_docs = documents.len();
+    let mut doc_tokens: Vec<Vec<String>> = Vec::with_capacity(n_docs);
+    let mut doc_norm_texts: Vec<String> = Vec::with_capacity(n_docs);
+    let mut doc_tf: Vec<HashMap<String, usize>> = Vec::with_capacity(n_docs);
+    let mut total_dl = 0usize;
+
+    for doc in documents {
+        let toks = tokenize_with_identifiers(doc);
+        total_dl += toks.len();
+        let mut tf: HashMap<String, usize> = HashMap::with_capacity(toks.len().min(64));
+        for t in &toks {
+            *tf.entry(t.clone()).or_insert(0) += 1;
+        }
+        doc_tokens.push(toks);
+        doc_tf.push(tf);
+        doc_norm_texts.push(normalize_ws_lower(doc));
+    }
+    let avgdl = (total_dl as f64 / n_docs as f64).max(1.0);
+
+    // Pool-level BM25+ IDF over unique query content terms.
+    let mut idf_map: HashMap<&str, f64> = HashMap::with_capacity(q_unique.len());
+    let mut total_idf = 0.0_f64;
+    for term in &q_unique {
+        let df = doc_tf
+            .iter()
+            .filter(|tf| tf.contains_key(term.as_str()))
+            .count() as f64;
+        let idf = (((n_docs as f64 - df + 0.5) / (df + 0.5)) + 1.0)
+            .ln()
+            .max(0.1);
+        idf_map.insert(term.as_str(), idf);
+        total_idf += idf;
+    }
+
+    let q_bigrams: Vec<(&str, &str)> = q_content
+        .windows(2)
+        .map(|w| (w[0].as_str(), w[1].as_str()))
+        .collect();
+    let has_phrase_signal = !quoted_phrases.is_empty() || !q_bigrams.is_empty();
+    let has_anchor_signal = !anchors.is_empty();
+    let has_temporal_signal = !q_temporal_anchors.is_empty() || q_has_temporal_intent;
+
+    const K1: f64 = 1.2;
+    const B: f64 = 0.35;
+    let max_bm25_per_term = K1 + 1.0;
+
+    let mut scored: Vec<RerankCandidate> = Vec::with_capacity(n_docs);
+    for idx in 0..n_docs {
+        let tf = &doc_tf[idx];
+        let toks = &doc_tokens[idx];
+        let norm_text = &doc_norm_texts[idx];
+        let dl = toks.len() as f64;
+
+        // (b) Rare-term IDF / BM25+ + coverage density
+        let mut bm25_sum = 0.0_f64;
+        let mut matched_idf = 0.0_f64;
+        for term in &q_unique {
+            if let Some(&freq) = tf.get(term.as_str()) {
+                let idf = idf_map[term.as_str()];
+                matched_idf += idf;
+                let f = freq as f64;
+                let denom = f + K1 * (1.0 - B + B * (dl / avgdl));
+                bm25_sum += idf * ((f * (K1 + 1.0)) / denom);
+            }
+        }
+        let idf_bm25_score = if total_idf > 0.0 {
+            let bm25_norm = (bm25_sum / (total_idf * max_bm25_per_term)).clamp(0.0, 1.0);
+            let cov_norm = (matched_idf / total_idf).clamp(0.0, 1.0);
+            0.55 * cov_norm + 0.45 * bm25_norm
+        } else {
+            0.0
+        };
+
+        // (a) Exact quoted phrases & contiguous multi-token span match
+        let phrase_score = if has_phrase_signal {
+            let mut quote_score = 0.0_f64;
+            if !quoted_phrases.is_empty() {
+                let hits = quoted_phrases
+                    .iter()
+                    .filter(|p| norm_text.contains(p.as_str()))
+                    .count();
+                quote_score = hits as f64 / quoted_phrases.len() as f64;
+            }
+            let span_score = if !q_bigrams.is_empty() {
+                let doc_content: Vec<String> = toks
+                    .iter()
+                    .filter(|t| !is_heuristic_stopword(t))
+                    .cloned()
+                    .collect();
+                let span = longest_contiguous_span(&q_content, &doc_content);
+                let span_norm = if span >= 2 {
+                    (span as f64 / q_content.len().clamp(2, 4) as f64).clamp(0.0, 1.0)
+                } else {
+                    0.0
+                };
+                let bigram_hits = q_bigrams
+                    .iter()
+                    .filter(|(a, b)| {
+                        doc_content
+                            .windows(2)
+                            .any(|w| w[0] == *a && w[1] == *b)
+                    })
+                    .count();
+                let bigram_norm = bigram_hits as f64 / q_bigrams.len() as f64;
+                0.6 * span_norm + 0.4 * bigram_norm
+            } else {
+                0.0
+            };
+            if !quoted_phrases.is_empty() && !q_bigrams.is_empty() {
+                0.6 * quote_score + 0.4 * span_score
+            } else if !quoted_phrases.is_empty() {
+                quote_score
+            } else {
+                span_score
+            }
+        } else {
+            0.0
+        };
+
+        // (c) Entity / code-identifier / uppercase / numeric anchor overlap
+        let anchor_score = if has_anchor_signal {
+            let hits = anchors
+                .iter()
+                .filter(|a| tf.contains_key(a.as_str()) || norm_text.contains(a.as_str()))
+                .count();
+            hits as f64 / anchors.len() as f64
+        } else {
+            0.0
+        };
+
+        // (d) Temporal / date anchor alignment
+        let temporal_score = if !q_temporal_anchors.is_empty() {
+            let hits = q_temporal_anchors
+                .iter()
+                .filter(|ta| tf.contains_key(ta.as_str()) || norm_text.contains(ta.as_str()))
+                .count();
+            hits as f64 / q_temporal_anchors.len() as f64
+        } else if q_has_temporal_intent {
+            let doc_has_date = toks
+                .iter()
+                .any(|t| is_year_token(t) || is_month_token(t) || is_iso_date_token(t))
+                || norm_text.contains("[date:");
+            if doc_has_date { 1.0 } else { 0.0 }
+        } else {
+            0.0
+        };
+
+        // Dynamic weight normalization across signals active for this query.
+        let mut w_sum = 0.45_f64;
+        let mut total = 0.45 * idf_bm25_score;
+        if has_phrase_signal {
+            w_sum += 0.25;
+            total += 0.25 * phrase_score;
+        }
+        if has_anchor_signal {
+            w_sum += 0.20;
+            total += 0.20 * anchor_score;
+        }
+        if has_temporal_signal {
+            w_sum += 0.10;
+            total += 0.10 * temporal_score;
+        }
+        let final_score = (total / w_sum).clamp(0.0, 1.0);
+        scored.push(RerankCandidate {
+            index: idx,
+            score: final_score,
+        });
+    }
+
+    scored.sort_by(|a, b| b.score.total_cmp(&a.score).then(a.index.cmp(&b.index)));
+    scored.truncate(top_n.min(n_docs));
+    scored
+}
+
+/// Fuse `RustHeuristic` and external neural rerank candidates using independent
+/// min-max normalization (`0.65 * ext_norm + 0.35 * rust_norm`).
+fn fuse_rust_and_external(
+    doc_count: usize,
+    rust_ranked: &[RerankCandidate],
+    ext_ranked: &[RerankCandidate],
+    top_n: usize,
+) -> Vec<RerankCandidate> {
+    let mut rust_raw = vec![f64::NAN; doc_count];
+    for c in rust_ranked {
+        if c.index < doc_count && c.score.is_finite() {
+            rust_raw[c.index] = c.score;
+        }
+    }
+    let rust_norm = crate::memory::min_max_normalize(&rust_raw);
+
+    let mut ext_raw: Vec<Option<f64>> = vec![None; doc_count];
+    for c in ext_ranked {
+        if c.index < doc_count && c.score.is_finite() && ext_raw[c.index].is_none() {
+            ext_raw[c.index] = Some(c.score);
+        }
+    }
+    let ext_scored: Vec<f64> = ext_raw.iter().filter_map(|s| *s).collect();
+    let ext_scored_norm = crate::memory::min_max_normalize(&ext_scored);
+    let mut ext_norm = vec![0.0_f64; doc_count];
+    let mut it = ext_scored_norm.into_iter();
+    for (i, raw) in ext_raw.iter().enumerate() {
+        if raw.is_some() {
+            ext_norm[i] = it.next().unwrap_or(0.0);
+        }
+    }
+
+    let mut out: Vec<RerankCandidate> = (0..doc_count)
+        .map(|i| RerankCandidate {
+            index: i,
+            score: 0.65 * ext_norm[i] + 0.35 * rust_norm[i],
+        })
+        .collect();
+    out.sort_by(|a, b| b.score.total_cmp(&a.score).then(a.index.cmp(&b.index)));
+    out.truncate(top_n.min(doc_count));
+    out
+}
+
+/// Unified 4-arm Stage-2 reranker dispatch (`Off`, `RustHeuristic`, `External`, `Combined`).
+///
+/// Short-circuits with zero HTTP calls when `mode == Off` or `rerank_blend_weight == 0.0`.
+/// In `Combined` mode, skips external HTTP when `rerank_conditional_margin` is configured
+/// and `rust_heuristic` top-1 minus top-2 raw score meets the margin, and fails open to
+/// `rust_heuristic` if the external endpoint is unavailable.
+pub fn rerank_documents_with_mode(
+    config: &Config,
+    query: &str,
+    documents: &[String],
+    top_n: usize,
+    mode_override: Option<RerankMode>,
+) -> Option<Vec<RerankCandidate>> {
+    if query.trim().is_empty() || documents.is_empty() || top_n == 0 {
+        return None;
+    }
+    let mode = config.effective_rerank_mode(mode_override);
+    if mode == RerankMode::Off || config.rerank_blend_weight() <= 0.0 {
+        return None;
+    }
+    let model = config
+        .rerank_model
+        .as_deref()
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or("bge-reranker");
+
+    match mode {
+        RerankMode::Off => None,
+        RerankMode::RustHeuristic => {
+            let ranked = rust_heuristic_rerank(query, documents, top_n);
+            (!ranked.is_empty()).then_some(ranked)
+        }
+        RerankMode::External => rerank_documents(
+            config,
+            config.rerank_endpoint.as_deref(),
+            model,
+            query,
+            documents,
+            top_n,
+        ),
+        RerankMode::Combined => {
+            let mut rust_ranked = rust_heuristic_rerank(query, documents, documents.len());
+            if rust_ranked.is_empty() {
+                return rerank_documents(
+                    config,
+                    config.rerank_endpoint.as_deref(),
+                    model,
+                    query,
+                    documents,
+                    top_n,
+                );
+            }
+            if let Some(margin) = config.effective_rerank_conditional_margin()
+                && rust_ranked.len() >= 2
+                && (rust_ranked[0].score - rust_ranked[1].score) >= margin
+            {
+                rust_ranked.truncate(top_n.min(documents.len()));
+                return Some(rust_ranked);
+            }
+            if let Some(ext_ranked) = rerank_documents(
+                config,
+                config.rerank_endpoint.as_deref(),
+                model,
+                query,
+                documents,
+                documents.len(),
+            ) {
+                let fused = fuse_rust_and_external(documents.len(), &rust_ranked, &ext_ranked, top_n);
+                (!fused.is_empty()).then_some(fused)
+            } else {
+                // Fail open to RustHeuristic when external reranker is unconfigured or offline.
+                rust_ranked.truncate(top_n.min(documents.len()));
+                Some(rust_ranked)
+            }
+        }
+    }
+}
+
 /// Shared Stage-2 memory rerank and RRF score-blending pipeline used by both
 /// `compiler::compile_context_with_build` and `mcp::attach_memory_search`.
 /// Always fails open, returning `(original_hits, false)` on skip or error.
@@ -59,11 +570,18 @@ pub fn rerank_and_blend_memory_hits(
     query: &str,
     mem_hits: Vec<Value>,
 ) -> (Vec<Value>, bool) {
-    let rerank_enabled = config
-        .rerank_endpoint
-        .as_deref()
-        .is_some_and(|ep| !ep.trim().is_empty());
-    if !rerank_enabled || mem_hits.len() <= 1 {
+    rerank_and_blend_memory_hits_with_mode(config, query, mem_hits, None)
+}
+
+/// [`rerank_and_blend_memory_hits`] with an explicit optional per-request [`RerankMode`] override.
+pub fn rerank_and_blend_memory_hits_with_mode(
+    config: &Config,
+    query: &str,
+    mem_hits: Vec<Value>,
+    mode_override: Option<RerankMode>,
+) -> (Vec<Value>, bool) {
+    let mode = config.effective_rerank_mode(mode_override);
+    if mode == RerankMode::Off || config.rerank_blend_weight() <= 0.0 || mem_hits.len() <= 1 {
         return (mem_hits, false);
     }
     let rerank_limit = effective_rerank_limit(config, mem_hits.len(), MAX_RERANK_CANDIDATES);
@@ -86,20 +604,10 @@ pub fn rerank_and_blend_memory_hits(
             }
         })
         .collect();
-    let model = config
-        .rerank_model
-        .as_deref()
-        .filter(|s| !s.trim().is_empty())
-        .unwrap_or("bge-reranker");
     let doc_count = docs.len();
-    if let Some(ranked) = rerank_documents(
-        config,
-        config.rerank_endpoint.as_deref(),
-        model,
-        query,
-        &docs,
-        doc_count,
-    ) {
+    if let Some(ranked) =
+        rerank_documents_with_mode(config, query, &docs, doc_count, mode_override)
+    {
         let blended =
             crate::memory::blend_rerank_scores(mem_hits, &ranked, config.rerank_blend_weight());
         (blended, true)
