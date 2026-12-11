@@ -158,6 +158,14 @@ struct ExpansionMeta<'a> {
     graph_path: &'a [String],
 }
 
+#[derive(Clone, Copy)]
+struct VaultRerankScores {
+    raw: f64,
+    rrf_norm: f64,
+    rerank_norm: f64,
+    blended: f64,
+}
+
 fn search_with_vector(
     index: &Index,
     config: Option<&Config>,
@@ -218,12 +226,16 @@ fn search_with_vector(
             .as_deref()
             .is_some_and(|ep| !ep.trim().is_empty())
     });
-    let (primary, reranked): (Vec<(usize, f64, Option<f64>)>, bool) =
+    let (primary, reranked): (Vec<(usize, f64, Option<VaultRerankScores>)>, bool) =
         if let Some(cfg) = rerank_cfg
             && effective_limit > 0
-            && !fused.is_empty()
+            && fused.len() > 1
         {
-            let overfetch = effective_limit.saturating_mul(3).clamp(10, 100);
+            let default_overfetch = effective_limit
+                .saturating_mul(3)
+                .clamp(10, crate::rerank::MAX_RERANK_CANDIDATES);
+            let overfetch =
+                crate::rerank::effective_rerank_limit(cfg, fused.len(), default_overfetch);
             let candidates: Vec<(usize, f64)> = fused.into_iter().take(overfetch).collect();
             let docs: Vec<String> = candidates
                 .iter()
@@ -245,15 +257,33 @@ fn search_with_vector(
                 &docs,
                 effective_limit,
             ) {
+                let stage1_scores: Vec<f64> = candidates.iter().map(|(_, s)| *s).collect();
+                let rrf_norms = crate::memory::min_max_normalize(&stage1_scores);
+                let raw_rerank_scores: Vec<f64> = ranked.iter().map(|c| c.score).collect();
+                let rerank_norms = crate::memory::min_max_normalize(&raw_rerank_scores);
+                let w = cfg.rerank_blend_weight();
+
                 let mut ordered = Vec::with_capacity(effective_limit.min(candidates.len()));
                 let mut used = HashSet::with_capacity(ranked.len());
-                for cand in ranked {
+                for (r_idx, cand) in ranked.into_iter().enumerate() {
                     if ordered.len() >= effective_limit {
                         break;
                     }
                     if used.insert(cand.index) {
                         let (chunk_idx, rrf_score) = candidates[cand.index];
-                        ordered.push((chunk_idx, rrf_score, Some(cand.score)));
+                        let rrf_norm = rrf_norms[cand.index];
+                        let rerank_norm = rerank_norms[r_idx];
+                        let blended = w * rerank_norm + (1.0 - w) * rrf_norm;
+                        ordered.push((
+                            chunk_idx,
+                            rrf_score,
+                            Some(VaultRerankScores {
+                                raw: cand.score,
+                                rrf_norm,
+                                rerank_norm,
+                                blended,
+                            }),
+                        ));
                     }
                 }
                 for (idx, &(chunk_idx, rrf_score)) in candidates.iter().enumerate() {
@@ -297,8 +327,9 @@ fn search_with_vector(
     // Concentrate PPR seeding on strong Stage-1 anchor hits (lexical matches or top
     // high-score anchors) so weak dense tail distractors neither dilute PPR mass nor
     // push multi-hop PPR neighbors past top-K.
-    let mut strong_primary: Vec<(usize, f64, Option<f64>)> = Vec::with_capacity(primary.len());
-    let mut weak_tail: Vec<(usize, f64, Option<f64>)> = Vec::new();
+    let mut strong_primary: Vec<(usize, f64, Option<VaultRerankScores>)> =
+        Vec::with_capacity(primary.len());
+    let mut weak_tail: Vec<(usize, f64, Option<VaultRerankScores>)> = Vec::new();
     let mut ordered_seeds: Vec<&str> = Vec::new();
     let mut seed_paths: HashSet<&str> = HashSet::new();
     let mut seed_weights: HashMap<String, f64> = HashMap::new();
@@ -573,7 +604,7 @@ fn result(
     i: usize,
     score: f64,
     expansion: Option<ExpansionMeta<'_>>,
-    rerank_score: Option<f64>,
+    rerank_scores: Option<VaultRerankScores>,
 ) -> Value {
     let c = &index.chunks[i];
     let page = index
@@ -610,8 +641,11 @@ fn result(
             map.insert("hop_distance".to_string(), json!(exp.hop_distance));
             map.insert("graph_path".to_string(), json!(exp.graph_path));
         }
-        if let Some(rs) = rerank_score {
-            map.insert("rerank_score".to_string(), json!(rs));
+        if let Some(rs) = rerank_scores {
+            map.insert("rerank_score".to_string(), json!(rs.raw));
+            map.insert("rrf_norm".to_string(), json!(rs.rrf_norm));
+            map.insert("rerank_norm".to_string(), json!(rs.rerank_norm));
+            map.insert("blended_score".to_string(), json!(rs.blended));
         }
     }
     obj

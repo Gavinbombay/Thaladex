@@ -1,7 +1,112 @@
 use crate::config::Config;
 use serde::{Deserialize, Serialize};
-use serde_json::json;
+use serde_json::{Value, json};
 use std::collections::HashSet;
+
+/// Upper bound on Stage-2 rerank candidates enforced uniformly across memory,
+/// compiler, and vault search call sites.
+pub const MAX_RERANK_CANDIDATES: usize = 60;
+
+/// Default Stage-2 rerank candidate fetch target for `/v1/search` memory hits.
+pub const DEFAULT_SEARCH_RERANK_CANDIDATES: usize = 24;
+
+/// Resolve the effective candidate window sent to Stage-2 reranking, respecting
+/// `config.rerank_candidates` (clamped to `1..=MAX_RERANK_CANDIDATES`) and the
+/// available candidate pool length.
+pub fn effective_rerank_limit(config: &Config, pool_len: usize, default_cap: usize) -> usize {
+    let cap = config
+        .rerank_candidates
+        .unwrap_or(default_cap)
+        .clamp(1, MAX_RERANK_CANDIDATES);
+    cap.min(pool_len)
+}
+
+/// Remove episode metadata wrappers whenever at least one active non-empty child
+/// fact from the same episode is already present in Stage-1 hits so wrappers
+/// neither waste rerank slots nor consume per-episode packing budget.
+pub fn prune_episode_stubs_with_facts(mem_hits: &mut Vec<Value>, as_of: Option<&str>) {
+    let episodes_with_facts: HashSet<i64> = mem_hits
+        .iter()
+        .filter(|h| {
+            let is_fact = h.get("record_type").and_then(Value::as_str) == Some("fact");
+            let superseded = h.get("status").and_then(Value::as_str) == Some("superseded")
+                && as_of.is_none();
+            let non_empty = h
+                .get("excerpt")
+                .and_then(Value::as_str)
+                .is_some_and(|s| !s.trim().is_empty());
+            is_fact && !superseded && non_empty
+        })
+        .filter_map(|h| h.get("episode_id").and_then(Value::as_i64))
+        .collect();
+    if !episodes_with_facts.is_empty() {
+        mem_hits.retain(|h| {
+            if h.get("record_type").and_then(Value::as_str) == Some("episode")
+                && let Some(eid) = h.get("id").and_then(Value::as_i64)
+            {
+                return !episodes_with_facts.contains(&eid);
+            }
+            true
+        });
+    }
+}
+
+/// Shared Stage-2 memory rerank and RRF score-blending pipeline used by both
+/// `compiler::compile_context_with_build` and `mcp::attach_memory_search`.
+/// Always fails open, returning `(original_hits, false)` on skip or error.
+pub fn rerank_and_blend_memory_hits(
+    config: &Config,
+    query: &str,
+    mem_hits: Vec<Value>,
+) -> (Vec<Value>, bool) {
+    let rerank_enabled = config
+        .rerank_endpoint
+        .as_deref()
+        .is_some_and(|ep| !ep.trim().is_empty());
+    if !rerank_enabled || mem_hits.len() <= 1 {
+        return (mem_hits, false);
+    }
+    let rerank_limit = effective_rerank_limit(config, mem_hits.len(), MAX_RERANK_CANDIDATES);
+    if rerank_limit == 0 {
+        return (mem_hits, false);
+    }
+    let docs: Vec<String> = mem_hits
+        .iter()
+        .take(rerank_limit)
+        .map(|h| {
+            let excerpt = h.get("excerpt").and_then(Value::as_str).unwrap_or("");
+            if let Some(title) = h
+                .get("title")
+                .and_then(Value::as_str)
+                .filter(|t| !t.trim().is_empty())
+            {
+                format!("{title}: {excerpt}")
+            } else {
+                excerpt.to_string()
+            }
+        })
+        .collect();
+    let model = config
+        .rerank_model
+        .as_deref()
+        .filter(|s| !s.trim().is_empty())
+        .unwrap_or("bge-reranker");
+    let doc_count = docs.len();
+    if let Some(ranked) = rerank_documents(
+        config,
+        config.rerank_endpoint.as_deref(),
+        model,
+        query,
+        &docs,
+        doc_count,
+    ) {
+        let blended =
+            crate::memory::blend_rerank_scores(mem_hits, &ranked, config.rerank_blend_weight());
+        (blended, true)
+    } else {
+        (mem_hits, false)
+    }
+}
 use std::io::Read;
 use std::sync::OnceLock;
 

@@ -1279,77 +1279,8 @@ pub(crate) fn compile_context_with_build(
         max_candidates,
     )?;
 
-    // Skip episode metadata stubs whenever at least one active non-empty child
-    // fact from that same episode is already present in Stage-1 hits so wrappers
-    // neither waste rerank slots nor consume per-episode packing budget.
-    let episodes_with_facts: HashSet<i64> = mem_hits
-        .iter()
-        .filter(|h| {
-            let is_fact = h.get("record_type").and_then(Value::as_str) == Some("fact");
-            let superseded = h.get("status").and_then(Value::as_str) == Some("superseded")
-                && as_of.is_none();
-            let non_empty = h
-                .get("excerpt")
-                .and_then(Value::as_str)
-                .is_some_and(|s| !s.trim().is_empty());
-            is_fact && !superseded && non_empty
-        })
-        .filter_map(|h| h.get("episode_id").and_then(Value::as_i64))
-        .collect();
-    if !episodes_with_facts.is_empty() {
-        mem_hits.retain(|h| {
-            if h.get("record_type").and_then(Value::as_str) == Some("episode")
-                && let Some(eid) = h.get("id").and_then(Value::as_i64)
-            {
-                return !episodes_with_facts.contains(&eid);
-            }
-            true
-        });
-    }
-
-    let rerank_enabled = config
-        .rerank_endpoint
-        .as_deref()
-        .is_some_and(|ep| !ep.trim().is_empty());
-    if rerank_enabled && mem_hits.len() > 1 {
-        let rerank_limit = config
-            .rerank_candidates
-            .map_or(mem_hits.len(), |c| c.clamp(1, mem_hits.len()));
-        let docs: Vec<String> = mem_hits
-            .iter()
-            .take(rerank_limit)
-            .map(|h| {
-                let excerpt = h.get("excerpt").and_then(Value::as_str).unwrap_or("");
-                if let Some(title) = h
-                    .get("title")
-                    .and_then(Value::as_str)
-                    .filter(|t| !t.trim().is_empty())
-                {
-                    format!("{title}: {excerpt}")
-                } else {
-                    excerpt.to_string()
-                }
-            })
-            .collect();
-        let model = config
-            .rerank_model
-            .as_deref()
-            .filter(|s| !s.trim().is_empty())
-            .unwrap_or("bge-reranker");
-        let doc_count = docs.len();
-        if let Some(ranked) = rerank::rerank_documents(
-            config,
-            config.rerank_endpoint.as_deref(),
-            model,
-            &req.query,
-            &docs,
-            doc_count,
-        ) {
-            // Blend normalized Stage-1 RRF with normalized Stage-2 rerank scores so the
-            // cross-encoder refines, rather than overwrites, hybrid retrieval order.
-            mem_hits = memory::blend_rerank_scores(mem_hits, &ranked, config.rerank_blend_weight());
-        }
-    }
+    rerank::prune_episode_stubs_with_facts(&mut mem_hits, as_of);
+    let (mem_hits, _) = rerank::rerank_and_blend_memory_hits(config, &req.query, mem_hits);
 
     let mut seen_neighbor_fact_ids: HashSet<i64> = HashSet::new();
     for h in &mem_hits {
@@ -1500,27 +1431,37 @@ pub(crate) fn compile_context_with_build(
     // 4. Harvest optional Vault & Code chunks via existing search engine.
     if req.include_vault {
         let idx = index::load(config).or_else(|_| build(config))?;
-        let opts = search::SearchOptions {
-            kind: search::KindFilter::All,
-            layer: layer.map(ToString::to_string),
-            corpus: corpus.map(ToString::to_string),
-        };
-        let vault_resp =
-            search::search_with_config(&idx, config, &embedder, &req.query, max_candidates, &opts)?;
-        if let Some(results) = vault_resp.get("results").and_then(Value::as_array) {
-            for r in results {
-                let kind = r.get("kind").and_then(Value::as_str).unwrap_or("vault");
-                let citation = r
-                    .get("citation")
-                    .and_then(Value::as_str)
-                    .unwrap_or("")
-                    .to_string();
-                let excerpt = r.get("excerpt").and_then(Value::as_str).unwrap_or("");
-                let raw_score = r
-                    .get("rerank_score")
-                    .and_then(Value::as_f64)
-                    .or_else(|| r.get("score").and_then(Value::as_f64))
-                    .unwrap_or(0.0);
+        if !idx.chunks.is_empty() {
+            let opts = search::SearchOptions {
+                kind: search::KindFilter::All,
+                layer: layer.map(ToString::to_string),
+                corpus: corpus.map(ToString::to_string),
+            };
+            let vault_resp = search::search_with_config(
+                &idx,
+                config,
+                &embedder,
+                &req.query,
+                max_candidates,
+                &opts,
+            )?;
+            if let Some(results) = vault_resp.get("results").and_then(Value::as_array) {
+                for r in results {
+                    let kind = r.get("kind").and_then(Value::as_str).unwrap_or("vault");
+                    let citation = r
+                        .get("citation")
+                        .and_then(Value::as_str)
+                        .unwrap_or("")
+                        .to_string();
+                    let excerpt = r.get("excerpt").and_then(Value::as_str).unwrap_or("");
+                    // Prefer normalized blended_score over raw cross-encoder logits so negative
+                    // logits never clamp to 0.0 during compiler source-group normalization.
+                    let raw_score = r
+                        .get("blended_score")
+                        .and_then(Value::as_f64)
+                        .or_else(|| r.get("score").and_then(Value::as_f64))
+                        .filter(|s| s.is_finite())
+                        .unwrap_or(0.0);
                 let meta_status = r
                     .get("metadata")
                     .and_then(|m| m.get("status"))
@@ -1529,16 +1470,17 @@ pub(crate) fn compile_context_with_build(
                 let superseded =
                     matches!(meta_status, "superseded" | "retired") && as_of.is_none();
 
-                candidates.push(CandidateItem {
-                    id: format!("{kind}:{citation}"),
-                    kind: kind.to_string(),
-                    citation,
-                    text: excerpt.to_string(),
-                    raw_score,
-                    source_group: "vault",
-                    pinned: false,
-                    superseded,
-                });
+                    candidates.push(CandidateItem {
+                        id: format!("{kind}:{citation}"),
+                        kind: kind.to_string(),
+                        citation,
+                        text: excerpt.to_string(),
+                        raw_score,
+                        source_group: "vault",
+                        pinned: false,
+                        superseded,
+                    });
+                }
             }
         }
     }

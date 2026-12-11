@@ -427,8 +427,11 @@ fn attach_memory_search(
         .as_deref()
         .is_some_and(|ep| !ep.trim().is_empty());
     let fetch_limit = if rerank_enabled {
-        let target = config.rerank_candidates.unwrap_or(24).clamp(5, 60);
-        target.max(limit).min(60)
+        let target = config
+            .rerank_candidates
+            .unwrap_or(crate::rerank::DEFAULT_SEARCH_RERANK_CANDIDATES)
+            .clamp(1, crate::rerank::MAX_RERANK_CANDIDATES);
+        target.max(limit).min(crate::rerank::MAX_RERANK_CANDIDATES)
     } else {
         limit
     };
@@ -442,48 +445,10 @@ fn attach_memory_search(
         fetch_limit,
     )?;
 
-    let mut memory_reranked = false;
-    if rerank_enabled && mem_hits.len() > 1 {
-        let docs: Vec<String> = mem_hits
-            .iter()
-            .map(|h| {
-                let excerpt = h.get("excerpt").and_then(Value::as_str).unwrap_or("");
-                if let Some(title) = h
-                    .get("title")
-                    .and_then(Value::as_str)
-                    .filter(|t| !t.trim().is_empty())
-                {
-                    format!("{title}: {excerpt}")
-                } else {
-                    excerpt.to_string()
-                }
-            })
-            .collect();
-        let model = config
-            .rerank_model
-            .as_deref()
-            .filter(|s| !s.trim().is_empty())
-            .unwrap_or("bge-reranker");
-        let doc_count = docs.len();
-        if let Some(ranked) = crate::rerank::rerank_documents(
-            config,
-            config.rerank_endpoint.as_deref(),
-            model,
-            query,
-            &docs,
-            doc_count,
-        ) {
-            // Blend normalized Stage-1 RRF with normalized Stage-2 rerank scores so the
-            // cross-encoder refines, rather than overwrites, hybrid retrieval order.
-            mem_hits = memory::blend_rerank_scores(mem_hits, &ranked, config.rerank_blend_weight());
-            mem_hits.truncate(limit);
-            memory_reranked = true;
-        } else {
-            mem_hits.truncate(limit);
-        }
-    } else {
-        mem_hits.truncate(limit);
-    }
+    crate::rerank::prune_episode_stubs_with_facts(&mut mem_hits, as_of);
+    let (mut mem_hits, memory_reranked) =
+        crate::rerank::rerank_and_blend_memory_hits(config, query, mem_hits);
+    mem_hits.truncate(limit);
 
     if expand_neighbors {
         for hit in &mut mem_hits {
