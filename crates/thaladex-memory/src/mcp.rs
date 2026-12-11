@@ -182,7 +182,8 @@ pub fn tools() -> Value {
                     "rerank_mode": {"type": "string", "enum": ["off", "rust_heuristic", "external", "combined"]},
                     "length_penalty_mode": {"type": "string", "enum": ["current_v04", "legacy_v032", "intent_gated"], "default": "current_v04"},
                     "exclude_hashes": {"type": "array", "maxItems": compiler::MAX_EXCLUDE_ITEMS, "items": {"type": "string", "minLength": compiler::MIN_EXCLUDE_HASH_PREFIX_LEN, "maxLength": 64}},
-                    "exclude_texts": {"type": "array", "maxItems": compiler::MAX_EXCLUDE_ITEMS, "items": {"type": "string", "maxLength": compiler::MAX_EXCLUDE_TEXT_CHARS}}
+                    "exclude_texts": {"type": "array", "maxItems": compiler::MAX_EXCLUDE_ITEMS, "items": {"type": "string", "maxLength": compiler::MAX_EXCLUDE_TEXT_CHARS}},
+                    "max_core_block_tokens": {"type": "integer", "minimum": 0, "maximum": compiler::MAX_TOKEN_BUDGET}
                 },
                 "required": ["query"],
                 "additionalProperties": false

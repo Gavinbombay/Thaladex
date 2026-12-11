@@ -419,6 +419,10 @@ pub struct CompileRequest {
     /// normalized text match or Jaccard >= 0.80 token overlap.
     #[serde(default)]
     pub exclude_texts: Vec<String>,
+    /// Optional explicit token budget cap for pinned `memory_blocks` (`W2-A4`).
+    /// When `None`, preserves the default 75% core-block cap (or 100% if no MMR items exist).
+    #[serde(default)]
+    pub max_core_block_tokens: Option<usize>,
 }
 
 impl CompileRequest {
@@ -484,6 +488,7 @@ impl Default for CompileRequest {
             length_penalty_mode: None,
             exclude_hashes: Vec::new(),
             exclude_texts: Vec::new(),
+            max_core_block_tokens: None,
         }
     }
 }
@@ -668,6 +673,8 @@ pub struct PackOptions {
     pub exclude_hashes: Vec<String>,
     /// Optional active-tail raw texts to exclude via normalized match or Jaccard >= 0.80.
     pub exclude_texts: Vec<String>,
+    /// Optional explicit token budget cap for pinned `memory_blocks` (`None` = default 75% cap).
+    pub max_core_block_tokens: Option<usize>,
 }
 
 /// Compute length normalization penalty for `tokens` under a concrete or intent-gated mode.
@@ -1110,12 +1117,18 @@ pub fn compile_candidates_with_options(
     let mut selected_norm_texts: HashSet<String> = HashSet::new();
     let mut tokens_used = 0usize;
 
-    // Stage 3: Pack pinned Core Memory Blocks first under a priority budget cap
-    // (75% of budget when query candidates also exist, 100% if only core blocks exist).
-    let core_budget_cap = if mmr_pool.is_empty() {
+    // Stage 3: Pack pinned Core Memory Blocks first under a priority budget cap.
+    // Default (`None`): 75% of budget when query candidates also exist, 100% if only core blocks exist.
+    // Explicit (`Some(cap)`): deterministically bounded to `cap.min(budget)` so working-state
+    // slots never starve MMR retrieval.
+    let default_core_cap = if mmr_pool.is_empty() {
         budget
     } else {
         (budget.saturating_mul(3) / 4).max(1)
+    };
+    let core_budget_cap = match opts.max_core_block_tokens {
+        Some(explicit) => explicit.min(budget),
+        None => default_core_cap,
     };
     let mut core_tokens_used = 0usize;
 
@@ -1863,6 +1876,7 @@ pub(crate) fn compile_context_with_build(
             episode_keys,
             exclude_hashes: req.exclude_hashes.clone(),
             exclude_texts: req.exclude_texts.clone(),
+            max_core_block_tokens: req.max_core_block_tokens,
         },
     );
 

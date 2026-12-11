@@ -392,3 +392,178 @@ fn w2_a2a_http_and_mcp_active_tail_exclusion() {
         .unwrap();
     assert_eq!(bad_resp.status().as_u16(), 400);
 }
+
+#[test]
+fn w2_a4_max_core_block_tokens_bounds_working_state_without_starving_mmr() {
+    use thaladex_memory::memory::UpsertMemoryBlock;
+
+    let tmp = TempDir::new().unwrap();
+    let cfg = test_config(&tmp);
+    let store = MemoryStore::open(&cfg.state_root).unwrap();
+
+    // Upsert version 1 then version 2 (latest-wins working state) plus a second oversized block.
+    let small_state_v1 = "Working state v1: old goal alpha.";
+    let small_state_v2 = "Working state v2: ship Thaladex v0.5 Wave 2 core bounded memory slots cleanly.";
+    store
+        .set_memory_block(&UpsertMemoryBlock {
+            namespace: "workstate".to_string(),
+            block_key: "active_plan".to_string(),
+            content: small_state_v1.to_string(),
+            max_chars: Some(4096),
+            expected_version: None,
+        })
+        .unwrap();
+    store
+        .set_memory_block(&UpsertMemoryBlock {
+            namespace: "workstate".to_string(),
+            block_key: "active_plan".to_string(),
+            content: small_state_v2.to_string(),
+            max_chars: Some(4096),
+            expected_version: None,
+        })
+        .unwrap();
+
+    // Large secondary core block (~600 tokens) that would fit under default 75% of 1000 (= 750)
+    // but must be capped when max_core_block_tokens = Some(150).
+    let huge_block = (0..90)
+        .map(|i| format!("inventory_slot_{i}_detail"))
+        .collect::<Vec<_>>()
+        .join(" ");
+    store
+        .set_memory_block(&UpsertMemoryBlock {
+            namespace: "workstate".to_string(),
+            block_key: "z_overflow_notes".to_string(),
+            content: huge_block,
+            max_chars: Some(8192),
+            expected_version: None,
+        })
+        .unwrap();
+
+    let ep = store
+        .add_episode(&NewEpisode {
+            layer: "project".to_string(),
+            corpus: "workstate".to_string(),
+            title: "Architecture".to_string(),
+            content: "Specs".to_string(),
+            source: "test".to_string(),
+        })
+        .unwrap();
+    let distinct_facts = [
+        "Thaladex v0.5 Wave 2 core slot architecture caps working state memory blocks cleanly.",
+        "Thaladex v0.5 Wave 2 active tail dedup removes duplicate turns before MMR packing.",
+        "Thaladex v0.5 Wave 2 store_gen triggers invalidate compile LRU cache on non-vector writes.",
+        "Thaladex v0.5 Wave 2 rust heuristic reranker delivers nine times faster latency on NPU.",
+    ];
+    for stmt in distinct_facts {
+        store
+            .add_fact(&NewFact {
+                episode_id: ep.id,
+                statement: stmt.to_string(),
+                confidence: 0.95,
+                status: "active".to_string(),
+                valid_from: None,
+                valid_until: None,
+                supersedes_fact_id: None,
+                subject: None,
+                predicate: None,
+                object: None,
+                aliases: Vec::new(),
+                auto_supersede: false,
+            })
+            .unwrap();
+    }
+
+    // 1. Default (None) preserves 75% core-block cap (allows both blocks under 1200 budget).
+    let resp_default = compile_context(
+        &cfg,
+        &CompileRequest {
+            query: "Thaladex v0.5 Wave 2 core slot architecture".to_string(),
+            layer: Some("project".to_string()),
+            corpus: Some("workstate".to_string()),
+            token_budget: 1200,
+            include_vault: false,
+            include_core_blocks: true,
+            expand_neighbors: false,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let default_core_tokens: usize = resp_default
+        .selected
+        .iter()
+        .filter(|s| s.kind == "core_block")
+        .map(|s| s.tokens)
+        .sum();
+    assert!(
+        default_core_tokens > 150,
+        "default None cap should preserve 75% behavior and pack oversized block, got {default_core_tokens}"
+    );
+
+    // 2. Bounded max_core_block_tokens = Some(150) pins latest-wins active_plan and protects MMR budget.
+    let resp_capped = compile_context(
+        &cfg,
+        &CompileRequest {
+            query: "Thaladex v0.5 Wave 2 core slot architecture".to_string(),
+            layer: Some("project".to_string()),
+            corpus: Some("workstate".to_string()),
+            token_budget: 1200,
+            include_vault: false,
+            include_core_blocks: true,
+            expand_neighbors: false,
+            max_core_block_tokens: Some(150),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    let capped_core_tokens: usize = resp_capped
+        .selected
+        .iter()
+        .filter(|s| s.kind == "core_block")
+        .map(|s| s.tokens)
+        .sum();
+    assert!(
+        capped_core_tokens > 0 && capped_core_tokens <= 150,
+        "core blocks must stay within 150-token cap, got {capped_core_tokens}"
+    );
+    assert!(
+        resp_capped.compiled_text.contains("Working state v2"),
+        "latest-wins working state must be pinned:\n{}",
+        resp_capped.compiled_text
+    );
+    assert!(
+        !resp_capped.compiled_text.contains("Working state v1"),
+        "superseded working state v1 must not appear"
+    );
+    assert!(
+        !resp_capped.compiled_text.contains("inventory_slot_0_detail"),
+        "overflowing core block must be dropped when exceeding max_core_block_tokens"
+    );
+    let mmr_selected = resp_capped
+        .selected
+        .iter()
+        .filter(|s| s.kind != "core_block")
+        .count();
+    assert_eq!(mmr_selected, 4, "all 4 MMR facts must pack without starvation");
+
+    // 3. Explicit Some(0) drops all core blocks cleanly via budget_exceeded.
+    let resp_zero = compile_context(
+        &cfg,
+        &CompileRequest {
+            query: "Thaladex v0.5 Wave 2 core slot architecture".to_string(),
+            layer: Some("project".to_string()),
+            corpus: Some("workstate".to_string()),
+            token_budget: 1200,
+            include_vault: false,
+            include_core_blocks: true,
+            expand_neighbors: false,
+            max_core_block_tokens: Some(0),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(
+        resp_zero.selected.iter().filter(|s| s.kind == "core_block").count(),
+        0,
+        "max_core_block_tokens=0 must select zero core blocks"
+    );
+}
