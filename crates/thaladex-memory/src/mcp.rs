@@ -180,7 +180,9 @@ pub fn tools() -> Value {
                     "min_items": {"type": "integer", "minimum": 0, "default": compiler::DEFAULT_MIN_ITEMS},
                     "pack_format": {"type": "string", "enum": ["compact", "json", "markdown", "xml"], "default": "compact"},
                     "rerank_mode": {"type": "string", "enum": ["off", "rust_heuristic", "external", "combined"]},
-                    "length_penalty_mode": {"type": "string", "enum": ["current_v04", "legacy_v032", "intent_gated"], "default": "current_v04"}
+                    "length_penalty_mode": {"type": "string", "enum": ["current_v04", "legacy_v032", "intent_gated"], "default": "current_v04"},
+                    "exclude_hashes": {"type": "array", "maxItems": compiler::MAX_EXCLUDE_ITEMS, "items": {"type": "string", "minLength": compiler::MIN_EXCLUDE_HASH_PREFIX_LEN, "maxLength": 64}},
+                    "exclude_texts": {"type": "array", "maxItems": compiler::MAX_EXCLUDE_ITEMS, "items": {"type": "string", "maxLength": compiler::MAX_EXCLUDE_TEXT_CHARS}}
                 },
                 "required": ["query"],
                 "additionalProperties": false

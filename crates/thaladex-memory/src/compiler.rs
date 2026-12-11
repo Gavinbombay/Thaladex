@@ -7,8 +7,9 @@ use crate::{
     scenes::ProactiveContextSignals,
     search,
 };
-use anyhow::Result;
+use anyhow::{Result, ensure};
 use serde::{Deserialize, Serialize};
+use sha2::{Digest, Sha256};
 use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet};
 
@@ -22,6 +23,10 @@ pub const MAX_CANDIDATES_CAP: usize = 200;
 /// Token-set Jaccard similarity at or above this threshold classifies a candidate
 /// as a near-duplicate of an already selected item (`why_dropped == "redundant"`).
 pub const REDUNDANCY_JACCARD_THRESHOLD: f64 = 0.80;
+pub const EXCLUDE_JACCARD_THRESHOLD: f64 = 0.80;
+pub const MAX_EXCLUDE_ITEMS: usize = 256;
+pub const MAX_EXCLUDE_TEXT_CHARS: usize = 8192;
+pub const MIN_EXCLUDE_HASH_PREFIX_LEN: usize = 8;
 
 /// Source group tag for pre-calibrated proactive signals (foresight, scenes,
 /// trajectories). Their `raw_score` is already a deterministic value in `[0.0, 1.0]`.
@@ -406,6 +411,14 @@ pub struct CompileRequest {
     /// When omitted (`None`), falls back to env/config default (`current_v04`).
     #[serde(default)]
     pub length_penalty_mode: Option<LengthPenaltyMode>,
+    /// Optional SHA-256 hex hashes (full 64-char or >= 8-char prefixes) of normalized
+    /// active-tail turn text to exclude before MMR packing.
+    #[serde(default)]
+    pub exclude_hashes: Vec<String>,
+    /// Optional raw active-tail turn texts to exclude before MMR packing via exact
+    /// normalized text match or Jaccard >= 0.80 token overlap.
+    #[serde(default)]
+    pub exclude_texts: Vec<String>,
 }
 
 impl CompileRequest {
@@ -469,6 +482,8 @@ impl Default for CompileRequest {
             pack_format: PackFormat::Compact,
             rerank_mode: None,
             length_penalty_mode: None,
+            exclude_hashes: Vec::new(),
+            exclude_texts: Vec::new(),
         }
     }
 }
@@ -649,6 +664,10 @@ pub struct PackOptions {
     /// Candidate id to episode key mapping used by episode decay and optional cap.
     /// Candidates without an entry are unaffected.
     pub episode_keys: HashMap<String, String>,
+    /// Optional active-tail normalized SHA-256 hex hashes or prefixes (>= 8 hex chars) to exclude.
+    pub exclude_hashes: Vec<String>,
+    /// Optional active-tail raw texts to exclude via normalized match or Jaccard >= 0.80.
+    pub exclude_texts: Vec<String>,
 }
 
 /// Compute length normalization penalty for `tokens` under a concrete or intent-gated mode.
@@ -660,11 +679,65 @@ pub fn length_penalty_for_mode(tokens: usize, mode: LengthPenaltyMode, query: &s
     }
 }
 
-fn normalize_for_exact_dedup(text: &str) -> String {
+pub fn normalize_for_exact_dedup(text: &str) -> String {
     text.split_whitespace()
         .map(str::to_lowercase)
         .collect::<Vec<_>>()
         .join(" ")
+}
+
+/// Lowercase 64-char SHA-256 hex digest of `normalize_for_exact_dedup(text)`.
+pub fn normalized_text_sha256_hex(text: &str) -> String {
+    let norm = normalize_for_exact_dedup(text);
+    sha256_hex_bytes(norm.as_bytes())
+}
+
+fn sha256_hex_bytes(bytes: &[u8]) -> String {
+    let digest = Sha256::digest(bytes);
+    let mut out = String::with_capacity(64);
+    for b in digest {
+        use std::fmt::Write as _;
+        let _ = write!(&mut out, "{b:02x}");
+    }
+    out
+}
+
+fn strip_resolved_date_suffix(text: &str) -> &str {
+    if let Some(idx) = text.rfind(" [resolved dates: ")
+        && text.ends_with(']')
+    {
+        return text[..idx].trim_end();
+    }
+    text
+}
+
+fn validate_exclude_inputs(exclude_hashes: &[String], exclude_texts: &[String]) -> Result<()> {
+    ensure!(
+        exclude_hashes.len() <= MAX_EXCLUDE_ITEMS,
+        "exclude_hashes must have <= {MAX_EXCLUDE_ITEMS} entries"
+    );
+    ensure!(
+        exclude_texts.len() <= MAX_EXCLUDE_ITEMS,
+        "exclude_texts must have <= {MAX_EXCLUDE_ITEMS} entries"
+    );
+    for h in exclude_hashes {
+        let trimmed = h.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        ensure!(
+            (MIN_EXCLUDE_HASH_PREFIX_LEN..=64).contains(&trimmed.len())
+                && trimmed.bytes().all(|b| b.is_ascii_hexdigit()),
+            "exclude_hashes entries must be {MIN_EXCLUDE_HASH_PREFIX_LEN}..=64 ASCII hex chars"
+        );
+    }
+    for t in exclude_texts {
+        ensure!(
+            t.chars().count() <= MAX_EXCLUDE_TEXT_CHARS,
+            "exclude_texts entries must be <= {MAX_EXCLUDE_TEXT_CHARS} chars"
+        );
+    }
+    Ok(())
 }
 
 fn xml_escape(input: &str) -> String {
@@ -867,6 +940,85 @@ pub fn compile_candidates_with_options(
             },
             est,
         ));
+    }
+
+    // Stage 1.5 (W2-A2a): Drop non-pinned candidates matching caller-supplied active-tail
+    // exclusions (normalized exact match, SHA-256 full/prefix match, or Jaccard >= 0.80)
+    // BEFORE source-group score normalization and MMR packing.
+    let excl_hash_prefixes: Vec<String> = opts
+        .exclude_hashes
+        .iter()
+        .map(|h| h.trim().to_ascii_lowercase())
+        .filter(|h| {
+            (MIN_EXCLUDE_HASH_PREFIX_LEN..=64).contains(&h.len())
+                && h.bytes().all(|b| b.is_ascii_hexdigit())
+        })
+        .collect();
+    let mut excl_norm_texts: HashSet<String> = HashSet::new();
+    let mut excl_term_sets: Vec<HashSet<String>> = Vec::new();
+    for raw in &opts.exclude_texts {
+        let norm = normalize_for_exact_dedup(raw);
+        if norm.is_empty() {
+            continue;
+        }
+        excl_norm_texts.insert(norm);
+        let ts = tokenize_terms(raw);
+        if !ts.is_empty() {
+            excl_term_sets.push(ts);
+        }
+    }
+    if !excl_hash_prefixes.is_empty() || !excl_norm_texts.is_empty() {
+        let mut kept: Vec<(CandidateItem, usize)> = Vec::with_capacity(active.len());
+        for (cand, est) in active {
+            if cand.pinned {
+                kept.push((cand, est));
+                continue;
+            }
+            let base_text = strip_resolved_date_suffix(&cand.text);
+            let norm_full = normalize_for_exact_dedup(&cand.text);
+            let norm_base = if base_text.len() != cand.text.len() {
+                Some(normalize_for_exact_dedup(base_text))
+            } else {
+                None
+            };
+            let mut excluded = excl_norm_texts.contains(&norm_full)
+                || norm_base
+                    .as_ref()
+                    .is_some_and(|nb| excl_norm_texts.contains(nb));
+            if !excluded && !excl_hash_prefixes.is_empty() {
+                let h_full = sha256_hex_bytes(norm_full.as_bytes());
+                let h_base = norm_base
+                    .as_ref()
+                    .map(|nb| sha256_hex_bytes(nb.as_bytes()));
+                excluded = excl_hash_prefixes.iter().any(|p| {
+                    h_full.starts_with(p)
+                        || h_base.as_ref().is_some_and(|hb| hb.starts_with(p))
+                });
+            }
+            if !excluded && !excl_term_sets.is_empty() {
+                let cand_terms = tokenize_terms(base_text);
+                if !cand_terms.is_empty()
+                    && excl_term_sets
+                        .iter()
+                        .any(|et| jaccard_similarity(&cand_terms, et) >= EXCLUDE_JACCARD_THRESHOLD)
+                {
+                    excluded = true;
+                }
+            }
+            if excluded {
+                dropped.push(DroppedItem {
+                    id: cand.id,
+                    kind: cand.kind,
+                    citation: cand.citation,
+                    score: cand.raw_score.max(0.0),
+                    tokens: est,
+                    why_dropped: "excluded_active_tail".to_string(),
+                });
+            } else {
+                kept.push((cand, est));
+            }
+        }
+        active = kept;
     }
 
     // Stage 2: Normalize scores per source group into [0.0, 1.0] so heterogeneous sources
@@ -1419,6 +1571,7 @@ pub(crate) fn compile_context_with_build(
     config.validate()?;
     search::validate_query(&req.query)?;
     let resolved = req.resolve_options_with_config(config)?;
+    validate_exclude_inputs(&req.exclude_hashes, &req.exclude_texts)?;
 
     let layer = req.layer.as_deref().filter(|s| !s.is_empty());
     let corpus = req.corpus.as_deref().filter(|s| !s.is_empty());
@@ -1708,6 +1861,8 @@ pub(crate) fn compile_context_with_build(
             min_items: Some(resolved.min_items),
             length_penalty_mode: Some(resolved.length_penalty_mode),
             episode_keys,
+            exclude_hashes: req.exclude_hashes.clone(),
+            exclude_texts: req.exclude_texts.clone(),
         },
     );
 
