@@ -179,7 +179,8 @@ pub fn tools() -> Value {
                     "min_score_ratio": {"type": "number", "minimum": 0.0, "maximum": 1.0, "default": compiler::DEFAULT_MIN_SCORE_RATIO},
                     "min_items": {"type": "integer", "minimum": 0, "default": compiler::DEFAULT_MIN_ITEMS},
                     "pack_format": {"type": "string", "enum": ["compact", "json", "markdown", "xml"], "default": "compact"},
-                    "rerank_mode": {"type": "string", "enum": ["off", "rust_heuristic", "external", "combined"]}
+                    "rerank_mode": {"type": "string", "enum": ["off", "rust_heuristic", "external", "combined"]},
+                    "length_penalty_mode": {"type": "string", "enum": ["current_v04", "legacy_v032", "intent_gated"], "default": "current_v04"}
                 },
                 "required": ["query"],
                 "additionalProperties": false
@@ -703,8 +704,13 @@ pub(crate) fn call_with_build(
             store.ingest_batch(&req, embedder.as_ref(), &config.model)
         }
         "memory_compile_context" => {
-            let req: compiler::CompileRequest = serde_json::from_value(args.clone())
+            let mut req: compiler::CompileRequest = serde_json::from_value(args.clone())
                 .context("invalid context compile arguments")?;
+            if args.get("pack_format").is_none()
+                && let Some(fmt) = config.effective_default_pack_format()
+            {
+                req.pack_format = fmt;
+            }
             let resp = compiler::compile_context_with_build(config, &req, build)?;
             Ok(serde_json::to_value(resp)?)
         }

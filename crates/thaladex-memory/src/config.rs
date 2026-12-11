@@ -105,6 +105,19 @@ pub struct Config {
     /// mode above which the external HTTP rerank call is skipped in favor of `rust_heuristic`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub rerank_conditional_margin: Option<f64>,
+    /// Optional default length normalization mode for context compilation (`A6` / `V05-R01`).
+    /// Overridden by `THALADEX_LENGTH_PENALTY_MODE` env var or explicit per-request value.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub length_penalty_mode: Option<crate::compiler::LengthPenaltyMode>,
+    /// Optional default context pack format when omitted from `/v1/context/compile` or MCP.
+    /// Overridden by `THALADEX_DEFAULT_PACK_FORMAT` env var or explicit per-request `pack_format`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_pack_format: Option<crate::compiler::PackFormat>,
+    /// Optional default per-episode smooth decay (`0.01..=1.0`, default `0.88`) when omitted
+    /// from `/v1/context/compile` or MCP. Overridden by `THALADEX_DEFAULT_EPISODE_DECAY` or
+    /// explicit per-request `episode_decay`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub default_episode_decay: Option<f64>,
 }
 
 impl Default for Config {
@@ -142,6 +155,9 @@ impl Default for Config {
             mcp_profile: McpProfile::Full,
             rerank_mode: None,
             rerank_conditional_margin: None,
+            length_penalty_mode: None,
+            default_pack_format: None,
+            default_episode_decay: None,
         }
     }
 }
@@ -218,6 +234,43 @@ impl Config {
         }
         self.rerank_conditional_margin
             .filter(|m| m.is_finite() && (0.0..=1.0).contains(m))
+    }
+
+    /// Effective default length penalty mode: `THALADEX_LENGTH_PENALTY_MODE` env var,
+    /// else `config.length_penalty_mode`, else `LengthPenaltyMode::CurrentV04`.
+    pub fn effective_length_penalty_mode(&self) -> crate::compiler::LengthPenaltyMode {
+        if let Ok(raw) = std::env::var("THALADEX_LENGTH_PENALTY_MODE")
+            && let Some(parsed) = crate::compiler::LengthPenaltyMode::parse_label(&raw)
+        {
+            return parsed;
+        }
+        self.length_penalty_mode.unwrap_or_default()
+    }
+
+    /// Effective default pack format override when a request omits `pack_format`:
+    /// `THALADEX_DEFAULT_PACK_FORMAT` env var, else `config.default_pack_format`.
+    pub fn effective_default_pack_format(&self) -> Option<crate::compiler::PackFormat> {
+        if let Ok(raw) = std::env::var("THALADEX_DEFAULT_PACK_FORMAT")
+            && let Some(parsed) = crate::compiler::PackFormat::parse_label(&raw)
+        {
+            return Some(parsed);
+        }
+        self.default_pack_format
+    }
+
+    /// Effective default episode decay override when a request omits `episode_decay`:
+    /// `THALADEX_DEFAULT_EPISODE_DECAY` env var, else `config.default_episode_decay`.
+    pub fn effective_default_episode_decay(&self) -> Option<f64> {
+        if let Ok(raw) = std::env::var("THALADEX_DEFAULT_EPISODE_DECAY")
+            && let Ok(val) = raw.trim().parse::<f64>()
+            && val.is_finite()
+            && val > 0.0
+        {
+            return Some(val.clamp(0.01, 1.0));
+        }
+        self.default_episode_decay
+            .filter(|d| d.is_finite() && *d > 0.0)
+            .map(|d| d.clamp(0.01, 1.0))
     }
 
     pub(crate) fn absolute_code_roots(&self) -> Result<Vec<PathBuf>> {
@@ -406,6 +459,12 @@ impl Config {
             ensure!(
                 m.is_finite() && (0.0..=1.0).contains(&m),
                 "rerank_conditional_margin must be a finite number between 0.0 and 1.0"
+            );
+        }
+        if let Some(d) = self.default_episode_decay {
+            ensure!(
+                d.is_finite() && (0.01..=1.0).contains(&d),
+                "default_episode_decay must be a finite number between 0.01 and 1.0"
             );
         }
         if let Some(ref endpoint) = self.llm_endpoint {

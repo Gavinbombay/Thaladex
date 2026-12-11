@@ -1005,10 +1005,20 @@ async fn context_compile(
         Ok(b) => b,
         Err(_) => return error(StatusCode::PAYLOAD_TOO_LARGE),
     };
-    let req: compiler::CompileRequest = match serde_json::from_slice(&bytes) {
+    let raw: Value = match serde_json::from_slice(&bytes) {
         Ok(v) => v,
         Err(_) => return error(StatusCode::BAD_REQUEST),
     };
+    let explicit_pack_format = raw.get("pack_format").is_some();
+    let mut req: compiler::CompileRequest = match serde_json::from_value(raw) {
+        Ok(v) => v,
+        Err(_) => return error(StatusCode::BAD_REQUEST),
+    };
+    if !explicit_pack_format
+        && let Some(fmt) = config.effective_default_pack_format()
+    {
+        req.pack_format = fmt;
+    }
     match tokio::task::spawn_blocking(move || {
         let _permit = permit;
         compiler::compile_context_with_build(&config, &req, index::try_build)

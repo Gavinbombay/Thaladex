@@ -2993,7 +2993,8 @@ impl MemoryStore {
             ],
         )?;
         let id = tx.last_insert_rowid();
-        let fts_text = crate::cognitive::fts_date_enrichment(statement, &valid_from);
+        let date_anchor = crate::cognitive::explicit_valid_from(&valid_from, &now);
+        let fts_text = crate::cognitive::fts_date_enrichment_opt(statement, date_anchor);
         tx.execute(
             "INSERT INTO facts_fts(rowid, statement) VALUES (?1, ?2)",
             params![id, fts_text],
@@ -4371,13 +4372,15 @@ impl MemoryStore {
                         };
                         let score = rrf * f.confidence * f.retention * status_mult;
                         stage1_fact_ids.insert(f.id);
-                        let resolved_dates =
-                            crate::cognitive::resolve_relative_dates(&f.statement, &f.valid_from);
-                        let resolved_note = if resolved_dates.is_empty() {
-                            None
-                        } else {
-                            crate::cognitive::format_resolved_date_note(&f.statement, &f.valid_from)
-                        };
+                        let date_anchor = crate::cognitive::explicit_valid_from(
+                            &f.valid_from,
+                            &f.ingested_at,
+                        );
+                        let resolved_dates = crate::cognitive::resolve_relative_dates_opt(
+                            &f.statement,
+                            date_anchor,
+                        );
+                        let resolved_note = crate::cognitive::format_resolved_dates(&resolved_dates);
                         let mut hit = json!({
                             "record_type": "fact",
                             "id": f.id,
@@ -5479,7 +5482,8 @@ impl MemoryStore {
             ],
         )?;
         let id = tx.last_insert_rowid();
-        let fts_text = crate::cognitive::fts_date_enrichment(statement, valid_from);
+        let date_anchor = crate::cognitive::explicit_valid_from(valid_from, now);
+        let fts_text = crate::cognitive::fts_date_enrichment_opt(statement, date_anchor);
         tx.execute(
             "INSERT INTO facts_fts(rowid, statement) VALUES (?1, ?2)",
             params![id, fts_text],

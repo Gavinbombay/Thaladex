@@ -662,6 +662,91 @@ fn parse_anchor_naive_date(anchor_rfc3339: &str) -> Option<NaiveDate> {
     parse_iso_date(&s[..10])
 }
 
+fn parse_day_of_month(tok: &str) -> Option<u32> {
+    let lower = tok.to_ascii_lowercase();
+    let digits = lower
+        .strip_suffix("st")
+        .or_else(|| lower.strip_suffix("nd"))
+        .or_else(|| lower.strip_suffix("rd"))
+        .or_else(|| lower.strip_suffix("th"))
+        .unwrap_or(lower.as_str());
+    if digits.is_empty() || digits.len() > 2 || !digits.chars().all(|c| c.is_ascii_digit()) {
+        return None;
+    }
+    let d: u32 = digits.parse().ok()?;
+    (1..=31).contains(&d).then_some(d)
+}
+
+fn parse_slash_ymd(tok: &str) -> Option<NaiveDate> {
+    let mut parts = tok.split('/');
+    let y_str = parts.next()?;
+    let m_str = parts.next()?;
+    let d_str = parts.next()?;
+    if parts.next().is_some() {
+        return None;
+    }
+    let y = parse_year(y_str)?;
+    if !(1..=2).contains(&m_str.len()) || !(1..=2).contains(&d_str.len()) {
+        return None;
+    }
+    let m: u32 = m_str.parse().ok()?;
+    let d: u32 = d_str.parse().ok()?;
+    NaiveDate::from_ymd_opt(y, m, d)
+}
+
+/// Extract the first explicit inline calendar date from a fact statement when
+/// `valid_from` was omitted at ingest time. Supports ISO (`2023-05-08`),
+/// slash YMD (`2023/05/08`), Day-Month-Year (`8 May, 2023`), and Month-Day-Year
+/// (`May 8, 2023`). Never falls back to wall-clock `Utc::now()`.
+pub fn extract_inline_date(statement: &str) -> Option<NaiveDate> {
+    let tokens: Vec<&str> = statement
+        .split_whitespace()
+        .map(clean_token)
+        .filter(|t| !t.is_empty())
+        .collect();
+    for i in 0..tokens.len() {
+        let t0 = tokens[i];
+        if let Some(d) = parse_iso_date(t0).or_else(|| parse_slash_ymd(t0)) {
+            return Some(d);
+        }
+        if i + 2 < tokens.len() {
+            let t1 = tokens[i + 1];
+            let t2 = tokens[i + 2];
+            // Day Month Year: "8 May, 2023" / "8th May 2023"
+            if let (Some(day), Some(month), Some(year)) = (
+                parse_day_of_month(t0),
+                parse_month_name(t1),
+                parse_year(t2),
+            ) && let Some(d) = NaiveDate::from_ymd_opt(year, month, day)
+            {
+                return Some(d);
+            }
+            // Month Day Year: "May 8, 2023" / "May 8th, 2023"
+            if let (Some(month), Some(day), Some(year)) = (
+                parse_month_name(t0),
+                parse_day_of_month(t1),
+                parse_year(t2),
+            ) && let Some(d) = NaiveDate::from_ymd_opt(year, month, day)
+            {
+                return Some(d);
+            }
+        }
+    }
+    None
+}
+
+/// Return `Some(valid_from)` only when `valid_from` was explicitly set by the
+/// caller (distinct from wall-clock `ingested_at`). When `valid_from == ingested_at`,
+/// returns `None` so downstream relative-date resolution uses only an inline date
+/// inside the statement and never stamps synthetic wall-clock `Utc::now()` dates.
+pub fn explicit_valid_from<'a>(valid_from: &'a str, ingested_at: &str) -> Option<&'a str> {
+    if valid_from.is_empty() || valid_from == ingested_at {
+        None
+    } else {
+        Some(valid_from)
+    }
+}
+
 fn push_unique_date(
     out: &mut Vec<ResolvedRelativeDate>,
     phrase: String,
@@ -681,12 +766,31 @@ fn push_unique_date(
 }
 
 /// Resolve deterministic relative date expressions inside `statement` against
+/// an optional explicit `anchor_rfc3339`. When `anchor_rfc3339` is `None`,
+/// extracts any explicit inline calendar date from `statement`; if neither
+/// exists, returns empty rather than using synthetic wall-clock `Utc::now()`.
+pub fn resolve_relative_dates_opt(
+    statement: &str,
+    anchor_rfc3339: Option<&str>,
+) -> Vec<ResolvedRelativeDate> {
+    let anchor = match anchor_rfc3339 {
+        Some(ts) => parse_anchor_naive_date(ts),
+        None => extract_inline_date(statement),
+    };
+    let Some(anchor) = anchor else {
+        return Vec::new();
+    };
+    resolve_relative_dates_from_naive(statement, anchor)
+}
+
+/// Resolve deterministic relative date expressions inside `statement` against
 /// `anchor_rfc3339` (the fact's `valid_from` session timestamp). Pure Rust,
 /// zero LLM calls, safe on arbitrary user text.
 pub fn resolve_relative_dates(statement: &str, anchor_rfc3339: &str) -> Vec<ResolvedRelativeDate> {
-    let Some(anchor) = parse_anchor_naive_date(anchor_rfc3339) else {
-        return Vec::new();
-    };
+    resolve_relative_dates_opt(statement, Some(anchor_rfc3339))
+}
+
+fn resolve_relative_dates_from_naive(statement: &str, anchor: NaiveDate) -> Vec<ResolvedRelativeDate> {
     let tokens: Vec<String> = statement
         .split_whitespace()
         .map(|w| clean_token(w).to_ascii_lowercase())
@@ -1082,15 +1186,13 @@ pub fn resolve_relative_dates(statement: &str, anchor_rfc3339: &str) -> Vec<Reso
     out
 }
 
-/// Compact human-readable date annotation appended at read/compile time when a
-/// fact contains relative date expressions, leaving stored statements verbatim.
-pub fn format_resolved_date_note(statement: &str, anchor_rfc3339: &str) -> Option<String> {
-    let resolved = resolve_relative_dates(statement, anchor_rfc3339);
+/// Format already-resolved relative dates into the compact annotation string.
+pub fn format_resolved_dates(resolved: &[ResolvedRelativeDate]) -> Option<String> {
     if resolved.is_empty() {
         return None;
     }
     let parts: Vec<String> = resolved
-        .into_iter()
+        .iter()
         .map(|r| {
             if r.readable == r.iso_date {
                 format!("{} = {}", r.phrase, r.readable)
@@ -1102,11 +1204,30 @@ pub fn format_resolved_date_note(statement: &str, anchor_rfc3339: &str) -> Optio
     Some(format!("[resolved dates: {}]", parts.join("; ")))
 }
 
+/// Compact human-readable date annotation appended at read/compile time when a
+/// fact contains relative date expressions, leaving stored statements verbatim.
+/// When `anchor_rfc3339` is `None`, falls back strictly to an explicit inline
+/// date in `statement` and never stamps wall-clock `Utc::now()`.
+pub fn format_resolved_date_note_opt(
+    statement: &str,
+    anchor_rfc3339: Option<&str>,
+) -> Option<String> {
+    let resolved = resolve_relative_dates_opt(statement, anchor_rfc3339);
+    format_resolved_dates(&resolved)
+}
+
+/// Compact human-readable date annotation appended at read/compile time when a
+/// fact contains relative date expressions, leaving stored statements verbatim.
+pub fn format_resolved_date_note(statement: &str, anchor_rfc3339: &str) -> Option<String> {
+    format_resolved_date_note_opt(statement, Some(anchor_rfc3339))
+}
+
 /// Text indexed into `facts_fts`: original verbatim statement plus any
 /// resolved calendar dates so lexical search for "May 7 2023" matches a turn
-/// that originally said "yesterday" on May 8, 2023.
-pub fn fts_date_enrichment(statement: &str, anchor_rfc3339: &str) -> String {
-    let resolved = resolve_relative_dates(statement, anchor_rfc3339);
+/// that originally said "yesterday" on May 8, 2023. When `anchor_rfc3339` is
+/// `None`, falls back strictly to an inline historical date inside `statement`.
+pub fn fts_date_enrichment_opt(statement: &str, anchor_rfc3339: Option<&str>) -> String {
+    let resolved = resolve_relative_dates_opt(statement, anchor_rfc3339);
     if resolved.is_empty() {
         return statement.to_string();
     }
@@ -1121,6 +1242,11 @@ pub fn fts_date_enrichment(statement: &str, anchor_rfc3339: &str) -> String {
         }
     }
     enriched
+}
+
+/// Text indexed into `facts_fts` using an explicit RFC3339 anchor timestamp.
+pub fn fts_date_enrichment(statement: &str, anchor_rfc3339: &str) -> String {
+    fts_date_enrichment_opt(statement, Some(anchor_rfc3339))
 }
 
 #[cfg(test)]
@@ -1295,5 +1421,66 @@ mod tests {
         assert!(enriched.contains("May 7, 2023"));
         let note = format_resolved_date_note("I ran a 5K yesterday.", anchor).unwrap();
         assert!(note.contains("yesterday = May 7, 2023 (2023-05-07)"));
+    }
+
+    #[test]
+    fn omitted_valid_from_uses_inline_date_and_never_wall_clock() {
+        // Explicit inline formats: Day Month Year, Month Day Year, ISO, slash YMD.
+        assert_eq!(
+            extract_inline_date("[1:56 pm on 8 May, 2023] Caroline: I went yesterday."),
+            NaiveDate::from_ymd_opt(2023, 5, 8)
+        );
+        assert_eq!(
+            extract_inline_date("On May 8, 2023 we met and talked about last Friday."),
+            NaiveDate::from_ymd_opt(2023, 5, 8)
+        );
+        assert_eq!(
+            extract_inline_date("Log [2023-05-08]: finished the prototype yesterday."),
+            NaiveDate::from_ymd_opt(2023, 5, 8)
+        );
+        assert_eq!(
+            extract_inline_date("2023/05/20 (Sat) 02:21 User: bought shoes yesterday."),
+            NaiveDate::from_ymd_opt(2023, 5, 20)
+        );
+        assert_eq!(
+            extract_inline_date("I went to the support group yesterday without any date."),
+            None
+        );
+
+        let with_inline = format_resolved_date_note_opt(
+            "[1:56 pm on 8 May, 2023] Caroline: I went to a support group yesterday.",
+            None,
+        )
+        .expect("inline date should anchor yesterday");
+        assert!(
+            with_inline.contains("yesterday = May 7, 2023 (2023-05-07)"),
+            "unexpected note: {with_inline}"
+        );
+
+        let fts_inline = fts_date_enrichment_opt(
+            "[1:56 pm on 8 May, 2023] Caroline: I went to a support group yesterday.",
+            None,
+        );
+        assert!(fts_inline.contains("2023-05-07"));
+
+        // Without valid_from or inline date, NEVER stamp wall-clock dates.
+        assert!(
+            resolve_relative_dates_opt("Caroline: I went to a support group yesterday.", None)
+                .is_empty()
+        );
+        assert_eq!(
+            format_resolved_date_note_opt("Caroline: I went to a support group yesterday.", None),
+            None
+        );
+        let raw = "Caroline: I went to a support group yesterday.";
+        assert_eq!(fts_date_enrichment_opt(raw, None), raw);
+        assert_eq!(
+            explicit_valid_from("2026-12-11T12:00:00.123456789Z", "2026-12-11T12:00:00.123456789Z"),
+            None
+        );
+        assert_eq!(
+            explicit_valid_from("2023-05-08T00:00:00Z", "2026-12-11T12:00:00.123456789Z"),
+            Some("2023-05-08T00:00:00Z")
+        );
     }
 }

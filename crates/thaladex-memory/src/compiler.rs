@@ -93,6 +93,144 @@ pub enum PackFormat {
     Compact,
 }
 
+impl PackFormat {
+    /// Parse a case-insensitive pack format label (`compact`, `markdown`, `xml`, `json`).
+    pub fn parse_label(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "compact" => Some(Self::Compact),
+            "markdown" | "md" => Some(Self::Markdown),
+            "xml" => Some(Self::Xml),
+            "json" => Some(Self::Json),
+            _ => None,
+        }
+    }
+}
+
+/// Configurable length normalization strategy inside MMR context packing (`A6` / `V05-R01`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum LengthPenaltyMode {
+    /// Current v0.3.3 / v0.4.0 gentle sublinear penalty: `(1 + tokens / 256)^0.25`.
+    #[default]
+    #[serde(alias = "current", alias = "v04")]
+    CurrentV04,
+    /// Legacy v0.3.2 tighter penalty: `(1 + tokens / 64)^0.5`.
+    #[serde(alias = "legacy", alias = "v032")]
+    LegacyV032,
+    /// Deterministic zero-LLM query-intent gated penalty: uses `LegacyV032` for
+    /// factual, multi-hop, temporal, and open-domain queries, and `CurrentV04` for
+    /// long-evidence, table, behavioral, enumeration, and list-all queries.
+    #[serde(alias = "intent", alias = "auto")]
+    IntentGated,
+}
+
+impl LengthPenaltyMode {
+    /// Parse a case-insensitive mode label (used by env/config overrides).
+    pub fn parse_label(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "current_v04" | "current" | "v04" | "v0.4" | "v0.4.0" => Some(Self::CurrentV04),
+            "legacy_v032" | "legacy" | "v032" | "v0.3.2" => Some(Self::LegacyV032),
+            "intent_gated" | "intent" | "auto" => Some(Self::IntentGated),
+            _ => None,
+        }
+    }
+}
+
+/// Deterministic zero-LLM query intent classifier for `LengthPenaltyMode::IntentGated`.
+///
+/// Returns `LengthPenaltyMode::CurrentV04` (relaxed `(1 + t/256)^0.25`) for queries that
+/// require long-evidence retention (enumerations, list-all, tables, rubrics, behavioral
+/// records, structured checklists, or long multi-constraint prompts), and
+/// `LengthPenaltyMode::LegacyV032` (tighter `(1 + t/64)^0.5`) for concise factual,
+/// multi-hop, temporal, and open-domain QA queries where packing density matters most.
+pub fn classify_length_penalty_intent(query: &str) -> LengthPenaltyMode {
+    let trimmed = query.trim();
+    if trimmed.is_empty() {
+        return LengthPenaltyMode::LegacyV032;
+    }
+
+    // Long multi-constraint prompts or multi-line structured instructions benefit from
+    // retaining full long-form evidence chunks rather than aggressively penalizing length.
+    let word_count = trimmed.split_whitespace().count();
+    let non_empty_lines = trimmed.lines().filter(|l| !l.trim().is_empty()).count();
+    if word_count > 60 || non_empty_lines >= 4 {
+        return LengthPenaltyMode::CurrentV04;
+    }
+
+    let lower = trimmed.to_ascii_lowercase();
+    const LONG_EVIDENCE_PHRASES: &[&str] = &[
+        "list all",
+        "all of the",
+        "full list",
+        "complete list",
+        "summarize all",
+        "compare all",
+        "count all",
+        "how many times",
+        "chronological order",
+        "timeline of all",
+        "all tasks",
+        "all items",
+        "all steps",
+        "all rules",
+        "all constraints",
+        "all requirements",
+        "step-by-step",
+        "step by step",
+        "compare and contrast",
+        "in detail",
+        "detailed breakdown",
+        "full log",
+        "behavior pattern",
+        "behavioral pattern",
+        "behavioral record",
+        "markdown table",
+    ];
+    if LONG_EVIDENCE_PHRASES.iter().any(|p| lower.contains(p)) {
+        return LengthPenaltyMode::CurrentV04;
+    }
+
+    let tokens: Vec<&str> = lower
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .filter(|t| !t.is_empty())
+        .collect();
+    const LONG_EVIDENCE_TOKENS: &[&str] = &[
+        "enumerate",
+        "every",
+        "table",
+        "tables",
+        "tabular",
+        "csv",
+        "schema",
+        "rubric",
+        "checklist",
+        "policy",
+        "policies",
+        "specification",
+        "procedure",
+        "workflow",
+        "behavioral",
+        "behavioural",
+        "transcript",
+        "matrix",
+    ];
+    if tokens.iter().any(|t| LONG_EVIDENCE_TOKENS.contains(t)) {
+        return LengthPenaltyMode::CurrentV04;
+    }
+
+    LengthPenaltyMode::LegacyV032
+}
+
+/// Resolve any `LengthPenaltyMode` (including `IntentGated`) to its concrete penalty curve
+/// (`CurrentV04` or `LegacyV032`) for a specific query.
+pub fn resolve_length_penalty_mode(mode: LengthPenaltyMode, query: &str) -> LengthPenaltyMode {
+    match mode {
+        LengthPenaltyMode::CurrentV04 => LengthPenaltyMode::CurrentV04,
+        LengthPenaltyMode::LegacyV032 => LengthPenaltyMode::LegacyV032,
+        LengthPenaltyMode::IntentGated => classify_length_penalty_intent(query),
+    }
+}
+
 /// Resolved reader-model profile supplying default packing thresholds when a
 /// request omits explicit overrides.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
@@ -124,6 +262,7 @@ pub struct ResolvedCompileOptions {
     pub episode_decay: f64,
     pub min_items: usize,
     pub pack_format: PackFormat,
+    pub length_penalty_mode: LengthPenaltyMode,
 }
 
 fn classify_reader_model(model: &str) -> ReaderProfile {
@@ -263,6 +402,10 @@ pub struct CompileRequest {
     /// Optional Stage-2 reranker mode override (`"off" | "rust_heuristic" | "external" | "combined"`).
     #[serde(default)]
     pub rerank_mode: Option<crate::config::RerankMode>,
+    /// Optional length normalization mode (`"current_v04" | "legacy_v032" | "intent_gated"`).
+    /// When omitted (`None`), falls back to env/config default (`current_v04`).
+    #[serde(default)]
+    pub length_penalty_mode: Option<LengthPenaltyMode>,
 }
 
 impl CompileRequest {
@@ -279,7 +422,24 @@ impl CompileRequest {
             episode_decay: self.episode_decay.unwrap_or(defaults.episode_decay),
             min_items: self.min_items.unwrap_or(DEFAULT_MIN_ITEMS),
             pack_format: self.pack_format,
+            length_penalty_mode: self.length_penalty_mode.unwrap_or_default(),
         })
+    }
+
+    /// Resolve effective packing options with `Config` and environment variable defaults
+    /// (`THALADEX_LENGTH_PENALTY_MODE`, `THALADEX_DEFAULT_EPISODE_DECAY`), always letting
+    /// explicit request fields win.
+    pub fn resolve_options_with_config(&self, config: &Config) -> Result<ResolvedCompileOptions> {
+        let mut resolved = self.resolve_options()?;
+        if self.episode_decay.is_none()
+            && let Some(cfg_decay) = config.effective_default_episode_decay()
+        {
+            resolved.episode_decay = cfg_decay;
+        }
+        resolved.length_penalty_mode = self
+            .length_penalty_mode
+            .unwrap_or_else(|| config.effective_length_penalty_mode());
+        Ok(resolved)
     }
 }
 
@@ -308,6 +468,7 @@ impl Default for CompileRequest {
             max_candidates: DEFAULT_MAX_CANDIDATES,
             pack_format: PackFormat::Compact,
             rerank_mode: None,
+            length_penalty_mode: None,
         }
     }
 }
@@ -483,14 +644,20 @@ pub struct PackOptions {
     /// Safety minimum number of MMR items selected before `min_score_ratio` prunes
     /// remaining candidates (defaults to `DEFAULT_MIN_ITEMS = 5`).
     pub min_items: Option<usize>,
+    /// Optional length normalization mode (`None` defaults to `LengthPenaltyMode::CurrentV04`).
+    pub length_penalty_mode: Option<LengthPenaltyMode>,
     /// Candidate id to episode key mapping used by episode decay and optional cap.
     /// Candidates without an entry are unaffected.
     pub episode_keys: HashMap<String, String>,
 }
 
-/// Gentle sublinear length normalization `(1 + tokens / 256)^0.25`.
-fn length_penalty(tokens: usize) -> f64 {
-    (1.0 + (tokens as f64) / 256.0).powf(0.25)
+/// Compute length normalization penalty for `tokens` under a concrete or intent-gated mode.
+pub fn length_penalty_for_mode(tokens: usize, mode: LengthPenaltyMode, query: &str) -> f64 {
+    match resolve_length_penalty_mode(mode, query) {
+        LengthPenaltyMode::CurrentV04 => (1.0 + (tokens as f64) / 256.0).powf(0.25),
+        LengthPenaltyMode::LegacyV032 => (1.0 + (tokens as f64) / 64.0).sqrt(),
+        LengthPenaltyMode::IntentGated => unreachable!("resolved above"),
+    }
 }
 
 fn normalize_for_exact_dedup(text: &str) -> String {
@@ -655,6 +822,8 @@ pub fn compile_candidates_with_options(
         .filter(|r| r.is_finite() && *r > 0.0)
         .map(|r| r.clamp(0.0, 1.0));
     let min_items = opts.min_items.unwrap_or(DEFAULT_MIN_ITEMS);
+    let effective_lp_mode =
+        resolve_length_penalty_mode(opts.length_penalty_mode.unwrap_or_default(), query);
     let budget = token_budget.clamp(MIN_TOKEN_BUDGET, MAX_TOKEN_BUDGET);
     let lambda = if diversity_lambda.is_finite() {
         diversity_lambda.clamp(0.0, 1.0)
@@ -830,7 +999,7 @@ pub fn compile_candidates_with_options(
             });
             continue;
         }
-        let penalty = length_penalty(blk.tokens);
+        let penalty = length_penalty_for_mode(blk.tokens, effective_lp_mode, query);
         let marginal_gain = (lambda * blk.score - (1.0 - lambda) * max_sim) / penalty;
         tokens_used += blk.tokens;
         core_tokens_used += blk.tokens;
@@ -958,7 +1127,7 @@ pub fn compile_candidates_with_options(
                     episode_decay.powi(ep_count.min(64) as i32)
                 };
                 let mmr_eff = lambda * (cand.score * ep_factor) - (1.0 - lambda) * cand.max_sim;
-                let gain = mmr_eff / length_penalty(cand.tokens);
+                let gain = mmr_eff / length_penalty_for_mode(cand.tokens, effective_lp_mode, query);
                 let is_better = match best_idx {
                     None => true,
                     Some(cur) => {
@@ -1249,7 +1418,7 @@ pub(crate) fn compile_context_with_build(
 ) -> Result<CompileResponse> {
     config.validate()?;
     search::validate_query(&req.query)?;
-    let resolved = req.resolve_options()?;
+    let resolved = req.resolve_options_with_config(config)?;
 
     let layer = req.layer.as_deref().filter(|s| !s.is_empty());
     let corpus = req.corpus.as_deref().filter(|s| !s.is_empty());
@@ -1402,8 +1571,10 @@ pub(crate) fn compile_context_with_build(
                 && seen_neighbor_fact_ids.insert(p.id)
             {
                 let mut line = p.statement.clone();
-                if let Some(note) =
-                    crate::cognitive::format_resolved_date_note(&p.statement, &p.valid_from)
+                if let Some(note) = crate::cognitive::format_resolved_date_note_opt(
+                    &p.statement,
+                    crate::cognitive::explicit_valid_from(&p.valid_from, &p.ingested_at),
+                )
                 {
                     line.push(' ');
                     line.push_str(&note);
@@ -1415,8 +1586,10 @@ pub(crate) fn compile_context_with_build(
                 && seen_neighbor_fact_ids.insert(n.id)
             {
                 let mut line = n.statement.clone();
-                if let Some(note) =
-                    crate::cognitive::format_resolved_date_note(&n.statement, &n.valid_from)
+                if let Some(note) = crate::cognitive::format_resolved_date_note_opt(
+                    &n.statement,
+                    crate::cognitive::explicit_valid_from(&n.valid_from, &n.ingested_at),
+                )
                 {
                     line.push(' ');
                     line.push_str(&note);
@@ -1533,6 +1706,7 @@ pub(crate) fn compile_context_with_build(
             episode_decay: Some(resolved.episode_decay),
             min_score_ratio: Some(resolved.min_score_ratio),
             min_items: Some(resolved.min_items),
+            length_penalty_mode: Some(resolved.length_penalty_mode),
             episode_keys,
         },
     );

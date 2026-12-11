@@ -169,6 +169,9 @@ fn setup() -> (tempfile::TempDir, Config) {
         mcp_profile: thaladex_memory::config::McpProfile::Full,
         rerank_mode: None,
         rerank_conditional_margin: None,
+        length_penalty_mode: None,
+        default_pack_format: None,
+        default_episode_decay: None,
     };
     (temp, config)
 }
