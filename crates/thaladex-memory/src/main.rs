@@ -27,6 +27,10 @@ fn main() -> Result<()> {
         println!("{USAGE}");
         return Ok(());
     }
+    if first == "-V" || first == "--version" {
+        println!("thaladex-memory {}", env!("CARGO_PKG_VERSION"));
+        return Ok(());
+    }
 
     let config_path = PathBuf::from(first);
     let mode = args.next().unwrap_or_else(|| "serve".into());

@@ -19,6 +19,43 @@ This document publishes Thaladex's reproducible retrieval-quality, scale, end-to
 - **v0.4.0 Workspace Rust Tests**: **`185 passed, 0 failed, 3 ignored`** (up from `178` in v0.3), `0` clippy warnings (`-D warnings`), `#![forbid(unsafe_code)]` (the ignored tests are heavy opt-in release stress benchmarks such as the 1M x 384d disk ANN run)
 - **v0.2 baseline**: `124 passed, 0 failed, 2 ignored` (`51` unit + `60` integration + `5` production chaos + `8` feature tests)
 
+## 2.0-v0.5 v0.5.0 Release Qualification Benchmarks
+
+All v0.5.0 end-to-end memory scores were evaluated under the exact same pinned judge (`Qwen3-30B-A3B-Instruct-2507-Q4_K_M`, FP16-KV) across LoCoMo (`93` QA), LongMemEval (`60` QA), and CL-bench-Life (`27` tasks, `376` rubrics) on the reference NUC + RTX 3060 12 GB rig. Workspace tests: **`221 passed, 0 failed, 3 ignored`** (`0` clippy warnings with `-D warnings`, `#![forbid(unsafe_code)]`).
+
+### v0.5.0 Artifact SHA-256 Manifest
+- Release binary (`target/release/thaladex-memory`, `0.5.0`): `19b404bee1f23adf97fcfbfe12ac711f27e81143597f18c136672b8e4f855baa`
+- Packaged context proxy (`integrations/context-proxy/thaladex_proxy.py`): `ec43ed60093b1097185836ec70617d007ef2eb3477f816f027413afd3de1358a`
+- Recommended config (`configs/v05-recommended.toml`): `25dd6da1b860726f002f673996b588646692e1c574e02bddfcd2d2b89b054104`
+- Pure-Rust config (`configs/v05-rust-only.toml`): `3e1252cff04bb15d7d8db176c5f0ba55c6a401f30357962543cca52e4407016c`
+
+### Final Combined Memory Regression (`exp/v05-candidate`, `Qwen3-30B` & `Gemma 4 12B`)
+
+| Model & Config | Ref | LoCoMo (93) | LME (60) | 2-Bench Avg (`F->P / P->F`, `p`) | CLB27 Rubric (376) (`F->P / P->F`, `p`) | 3-Bench Avg (Delta vs W2 / v0.4.0) |
+|---|---|---:|---:|---|---|---|
+| **`Qwen3-30B` `cand_margin015`** (`v05-recommended.toml`, `23.5%` Cadence skipped) | `w2_comb` | **`66.67%`** | **`61.67%`** | **`64.17%`** (`+3.04 pp`, `4/0`, `p=0.125`) | `72.61%` (`11/27` strict, `-0.26 pp`, `1/2`, `p=1.0`) | **`66.98%`** (`+1.94 pp` / `+6.51 pp`) |
+| **`Qwen3-30B` `cand_rust_v2`** (`v05-rust-only.toml`, `0` Cadence calls) | `w2_rust` | `64.52%` | `56.67%` | **`60.59%`** (`+0.83 pp`, `2/1`, `p=1.0`) | **`71.81%`** (`8/27` strict, `+4.26 pp`, **`16/0`**, `p=0.000031`) | **`64.33%`** (`+1.97 pp` / `+3.86 pp`) |
+| **`Gemma 4 12B` `cand_margin015`** (`v05-recommended.toml`) | `w2_comb` | `61.29%` | **`56.67%`** | **`58.98%`** (`+1.43 pp`, `3/2`, `p=1.0`) | `71.54%` (`10/27` strict, `-1.07 pp`, `0/4`, `p=0.125`) | **`63.17%`** (`+0.60 pp` / `+1.00 pp`) |
+| `Gemma 4 12B` `cand_rust_v2` (`v05-rust-only.toml`) | `w2_rust` | `62.37%` | `53.33%` | `57.85%` (`-1.67 pp`, `1/3`, `p=0.625`) | `69.41%` (`11/27` strict, `+0.53 pp`, `5/3`, `p=0.7266`) | `61.70%` (`-0.94 pp` / `-0.47 pp`) |
+| **`Qwen3-30B` `p2_table` (Vault-Indexed `chunk.rs`)** | `vault_ref` | n/a | n/a | n/a | **`77.13%`** (`290/376`, Behavioral `71.94%`, `2/0` vs vault ref; **`30/14` `p=0.0226`** vs `w2_comb`) | Vault-index path (`31/31` TSV headers on `8302c264-0`) |
+
+### Coding, TerminalBench, OpenCode & Longitudinal Qualification
+
+| Suite | Arm / Binary | Result | Overflows / Bloat | Operational / Telemetry Notes |
+|---|---|---|---|---|
+| Held-Out Coding Shards 2-5 (`32` tasks, `-c 8192`) | Wave 2 `v05-validated-baseline` + `thaladex_proxy.py` | **`22/32 (68.75%)`** | **`0` / `0`** | `4.93x` faster `gpu_prompt_ms`, `-31%` Wh/pass vs v0.4.0 |
+| Held-Out Coding Shards 2-5 (`32` tasks, `-c 8192`) | Step 2 Final Integrated `v0.5.0` (`19b404be...`) + `thaladex_proxy.py` | _Pending Step 2 Echo confirmation_ | _Pending_ | Final integrated release-candidate coding confirmation |
+| TerminalBench Shard 1 (`9` tasks, `-c 8192`) | `v05-validated-baseline` + `thaladex_proxy.py` | `1/9` (same as `native` & `v0.4.0`) | **`0` / `0`** | `4.91x` faster `gpu_prompt_ms` (`888.0 -> 180.7 ms`), `+24.49 pp` KV hit, `-14.8%` Wh vs v0.4.0 |
+| OpenCode `bouncer_policy_club` (`REQ-13`, `-c 32768`) | `solo` / `thaladex_lean` / `streamline_thaladex_lean` | `5/12` / `1/12` / `1/12` | **`0` / `0`** | `0` MCP-schema overflows; `opencode v2.3.2` internal `compaction.failed` template abort on 35B |
+| A8 120-Session Longitudinal (`999` facts, `500` queries) | `v0.5.0` `persist_rust` / `persist_combined` | **`100.0%`** all metrics | `0.0%` neg transfer | `75.41 ms` / `367.57 ms` med, `~98.7%` token savings vs naive full history |
+| Live Rollback Qualification (`verify_v04_rollback_and_backup.py`) | `frozen-v040` (`38c27d9a`) + `v0.5.0` (`19b404be`) | **PASS (Path A + Path B)** | `integrity_check = ok` | Verified direct v0.4.0 reopen/write on v8 DB AND `VACUUM INTO` v7 restore |
+
+### Statistical & Scope Limitations
+- All end-to-end LLM benchmarks were run with `n = 1` deterministic seed (`temperature = 0`, `seed = 42`). Small discordant flip counts have limited McNemar statistical power; non-significant negative deltas (`p > 0.05`, such as `Gemma 4 12B cand_margin015` CLB27 `-1.07 pp` `0/4` `p=0.125`, `Gemma 4 12B cand_rust_v2` 153-QA `-1.67 pp` `1/3` `p=0.625`, and `Qwen3-30B cand_margin015` CLB27 `-0.26 pp` `1/2` `p=1.0`) are observed regressions and are **not** claimed as proven quality parity.
+- `src/chunk.rs` table-header repetition applies to vault-indexed documents (`thaladex-memory index` + `include_vault: true`), whereas fact-level `/v1/memory/ingest/batch` relies on caller-side chunking.
+- A8 longitudinal checks are synthetic and mechanical; `lmx` multi-turn coding trajectories remain subject to stochastic model variance.
+- The 3 ignored Rust tests (`crates/thaladex-memory/src/ann.rs:1565`, `crates/thaladex-memory/tests/integration.rs:477`, `crates/thaladex-memory/tests/v03_disk_ann.rs:840`) are opt-in 250K/1M scale or live-embedding-server tests documented in `CHANGELOG.md`.
+
 ## 2.0 v0.4.0 Verified Benchmarks (Competitor Shootout, v0.3 vs v0.4 Upgrade, Quants & Token Savings)
 
 All v0.4.0 end-to-end scores below were graded by the exact same pinned judge (`Qwen3-30B-A3B-Instruct-2507-Q4_K_M`, FP16-KV) across LoCoMo (`93` QA, including `20` Cat 5 unanswerable hallucination traps), LongMemEval (`60` QA), and CL-bench-Life (`27` canonical long-log tasks, `376` rubrics).
