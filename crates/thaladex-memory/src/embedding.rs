@@ -211,6 +211,13 @@ impl Embedder {
         if self.config.endpoints.is_empty() {
             return Ok(None);
         }
+        if let Ok(guard) = self.last_query.lock()
+            && let Some((cached_query, vec)) = guard.as_ref()
+            && cached_query == query
+            && dimension.is_none_or(|d| d == vec.len())
+        {
+            return Ok(Some(vec.clone()));
+        }
         let _permit = try_query_permit(&self.config.state_root)?;
         let vector = self.embed(query, dimension);
         if let Some(ref v) = vector

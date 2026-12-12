@@ -19,7 +19,10 @@
 //!   - Stage 2: Exact `f32` cosine rescoring for only the top `rescore_k`
 //!     candidates read directly from disk via safe positioned I/O.
 
-use crate::ann::{AnnIndex, AnnKey, quantize_int8};
+use crate::ann::{
+    AnnIndex, AnnKey, dot_i8_i32, hamming_distance, int8_l2_norm, quantize_binary_into,
+    quantize_int8, quantize_sym_i8_packed_into,
+};
 use anyhow::{Context, Result, anyhow};
 use sha2::{Digest, Sha256};
 use std::{
@@ -743,28 +746,6 @@ fn dot_f32_le_bytes(query: &[f32], le_bytes: &[u8]) -> f32 {
     sum
 }
 
-#[inline]
-fn quantize_binary_words_into(vec: &[f32], out: &mut [u64]) {
-    for (word_idx, chunk) in vec.chunks(64).enumerate() {
-        let mut word = 0u64;
-        for (bit_idx, &x) in chunk.iter().enumerate() {
-            if x >= 0.0 {
-                word |= 1u64 << bit_idx;
-            }
-        }
-        out[word_idx] = word;
-    }
-}
-
-#[inline]
-fn hamming_distance_words(a: &[u64], b: &[u64]) -> u32 {
-    let mut dist = 0u32;
-    for (&wa, &wb) in a.iter().zip(b.iter()) {
-        dist += (wa ^ wb).count_ones();
-    }
-    dist
-}
-
 /// Encode a normalized vector into `min_val: f32`, `scale: f32`, and `ceil(dim/2)` packed 4-bit nibbles.
 fn quantize_asym4_into(vec: &[f32], out: &mut [u8]) {
     let packed_len = vec.len().div_ceil(2);
@@ -797,37 +778,6 @@ fn quantize_asym4_into(vec: &[f32], out: &mut [u8]) {
         };
         dst[pair_idx] = (lo & 0x0F) | ((hi & 0x0F) << 4);
     }
-}
-
-/// Encode a normalized vector into `inv_norm: f32` and `dim` symmetric `i8` bytes.
-fn quantize_sym_i8_into(vec: &[f32], out: &mut [u8]) {
-    debug_assert_eq!(out.len(), 4 + vec.len());
-    let mut max_abs = 0.0_f32;
-    for &x in vec {
-        let ax = x.abs();
-        if ax > max_abs {
-            max_abs = ax;
-        }
-    }
-    if max_abs == 0.0 {
-        out.fill(0);
-        return;
-    }
-    let inv_scale = 127.0 / max_abs;
-    let mut sq_sum = 0i64;
-    let dst = &mut out[4..];
-    for (slot, &x) in dst.iter_mut().zip(vec.iter()) {
-        let q = (x * inv_scale).round().clamp(-127.0, 127.0) as i8;
-        *slot = q as u8;
-        let qi = i64::from(q);
-        sq_sum += qi * qi;
-    }
-    let inv_norm = if sq_sum > 0 {
-        1.0 / (sq_sum as f64).sqrt() as f32
-    } else {
-        0.0
-    };
-    out[0..4].copy_from_slice(&inv_norm.to_le_bytes());
 }
 
 /// Prepared query representation for fast asymmetric 4-bit scoring.
@@ -911,13 +861,9 @@ struct SymI8Query {
 impl SymI8Query {
     fn new(query: &[f32]) -> Self {
         let (q_i8, _) = quantize_int8(query);
-        let mut sq = 0i64;
-        for &v in &q_i8 {
-            let vi = i64::from(v);
-            sq += vi * vi;
-        }
-        let q_inv_norm = if sq > 0 {
-            1.0 / (sq as f64).sqrt() as f32
+        let norm = int8_l2_norm(&q_i8);
+        let q_inv_norm = if norm > 0.0 && norm.is_finite() {
+            1.0 / norm
         } else {
             0.0
         };
@@ -963,37 +909,6 @@ fn dot_i8_u8(a: &[i8], b_raw: &[u8]) -> i32 {
     let mut sum = ((s0 + s1) + (s2 + s3)) + ((s4 + s5) + (s6 + s7));
     for (&x, &y) in a_rem.iter().zip(b_rem.iter()) {
         sum += i32::from(x) * i32::from(y as i8);
-    }
-    sum
-}
-
-#[inline]
-fn dot_i8_slice(a: &[i8], b: &[i8]) -> i32 {
-    debug_assert_eq!(a.len(), b.len());
-    let mut s0 = 0i32;
-    let mut s1 = 0i32;
-    let mut s2 = 0i32;
-    let mut s3 = 0i32;
-    let mut s4 = 0i32;
-    let mut s5 = 0i32;
-    let mut s6 = 0i32;
-    let mut s7 = 0i32;
-
-    let (a_chunks, a_rem) = a.as_chunks::<8>();
-    let (b_chunks, b_rem) = b.as_chunks::<8>();
-    for (ac, bc) in a_chunks.iter().zip(b_chunks.iter()) {
-        s0 += i32::from(ac[0]) * i32::from(bc[0]);
-        s1 += i32::from(ac[1]) * i32::from(bc[1]);
-        s2 += i32::from(ac[2]) * i32::from(bc[2]);
-        s3 += i32::from(ac[3]) * i32::from(bc[3]);
-        s4 += i32::from(ac[4]) * i32::from(bc[4]);
-        s5 += i32::from(ac[5]) * i32::from(bc[5]);
-        s6 += i32::from(ac[6]) * i32::from(bc[6]);
-        s7 += i32::from(ac[7]) * i32::from(bc[7]);
-    }
-    let mut sum = ((s0 + s1) + (s2 + s3)) + ((s4 + s5) + (s6 + s7));
-    for (&x, &y) in a_rem.iter().zip(b_rem.iter()) {
-        sum += i32::from(x) * i32::from(y);
     }
     sum
 }
@@ -1628,7 +1543,7 @@ impl CentroidsI8 {
 
     #[inline]
     fn score(&self, q_i8: &[i8], c: usize) -> f32 {
-        let dot = dot_i8_slice(q_i8, &self.codes[c * self.dim..(c + 1) * self.dim]);
+        let dot = dot_i8_i32(q_i8, &self.codes[c * self.dim..(c + 1) * self.dim]);
         (dot as f32) * self.inv_norms[c]
     }
 
@@ -2156,7 +2071,7 @@ impl DiskSegmentBuilder {
                     for (out, b) in vec_tmp.iter_mut().zip(f_chunks.iter()) {
                         *out = f32::from_le_bytes(*b);
                     }
-                    quantize_binary_words_into(&vec_tmp, &mut words_tmp);
+                    quantize_binary_into(&vec_tmp, &mut words_tmp);
                     let b_dst = &mut bin_slice[i * binary_stride..(i + 1) * binary_stride];
                     for (w_idx, &w) in words_tmp.iter().enumerate() {
                         b_dst[w_idx * 8..(w_idx + 1) * 8].copy_from_slice(&w.to_le_bytes());
@@ -2164,7 +2079,7 @@ impl DiskSegmentBuilder {
                     let q_dst = &mut q_slice[i * quant_stride..(i + 1) * quant_stride];
                     match quant_mode {
                         QuantMode::BinaryAsym4 => quantize_asym4_into(&vec_tmp, q_dst),
-                        QuantMode::BinarySymI8 => quantize_sym_i8_into(&vec_tmp, q_dst),
+                        QuantMode::BinarySymI8 => quantize_sym_i8_packed_into(&vec_tmp, q_dst),
                     }
                 }
             };
@@ -2806,7 +2721,7 @@ impl DiskSegment {
         let words = self.header.words_per_vec();
         let stride = words * 8;
         let mut q_words = vec![0u64; words];
-        quantize_binary_words_into(query_norm, &mut q_words);
+        quantize_binary_into(query_norm, &mut q_words);
 
         let mut raw = vec![0u8; p_len * stride];
         self.file.read_exact_at(
@@ -2822,7 +2737,7 @@ impl DiskSegment {
             for (dst, c) in vec_words.iter_mut().zip(chunks.iter()) {
                 *dst = u64::from_le_bytes(*c);
             }
-            let dist = hamming_distance_words(&q_words, &vec_words);
+            let dist = hamming_distance(&q_words, &vec_words);
             if heap.len() < keep {
                 heap.push((dist, local_idx));
             } else if let Some(&(worst_dist, _)) = heap.peek()

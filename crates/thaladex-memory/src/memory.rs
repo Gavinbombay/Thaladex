@@ -35,7 +35,7 @@ pub const MAX_CONTENT_CHARS: usize = 32_768;
 pub const MAX_LABEL_CHARS: usize = 128;
 pub const MAX_TIMESTAMP_CHARS: usize = 64;
 const MAX_FTS_TERM_CHARS: usize = 128;
-const MEMORY_SCHEMA_VERSION: i64 = 7;
+const MEMORY_SCHEMA_VERSION: i64 = 8;
 pub const DISK_ANN_AUTO_COMPACT_THRESHOLD: i64 = 500_000;
 const DISK_ANN_CACHE_RAM_BYTES: usize = crate::ann_disk::DEFAULT_MAX_RAM_BYTES;
 const MAX_CACHED_DISK_STORES: usize = 8;
@@ -1379,6 +1379,7 @@ impl MemoryStore {
                          val INTEGER NOT NULL DEFAULT 0
                      );
                      INSERT OR IGNORE INTO memory_meta(key, val) VALUES ('vec_gen', 0);
+                 INSERT OR IGNORE INTO memory_meta(key, val) VALUES ('store_gen', 0);
                      CREATE TABLE IF NOT EXISTS memory_vector_delta (
                          seq INTEGER PRIMARY KEY AUTOINCREMENT,
                          vec_gen INTEGER NOT NULL,
@@ -1516,6 +1517,72 @@ impl MemoryStore {
                              END;",
                         )?;
                     }
+                    if current_ver < 8 {
+                        tx.execute_batch(
+                            "INSERT OR IGNORE INTO memory_meta(key, val) VALUES ('store_gen', 0);
+                             DROP TRIGGER IF EXISTS trg_sgen_facts_ins;
+                             DROP TRIGGER IF EXISTS trg_sgen_facts_upd;
+                             DROP TRIGGER IF EXISTS trg_sgen_facts_del;
+                             DROP TRIGGER IF EXISTS trg_sgen_episodes_ins;
+                             DROP TRIGGER IF EXISTS trg_sgen_episodes_upd;
+                             DROP TRIGGER IF EXISTS trg_sgen_episodes_del;
+                             DROP TRIGGER IF EXISTS trg_sgen_blocks_ins;
+                             DROP TRIGGER IF EXISTS trg_sgen_blocks_upd;
+                             DROP TRIGGER IF EXISTS trg_sgen_blocks_del;
+                             DROP TRIGGER IF EXISTS trg_sgen_mv_ins;
+                             DROP TRIGGER IF EXISTS trg_sgen_mv_upd;
+                             DROP TRIGGER IF EXISTS trg_sgen_mv_del;
+                             CREATE TRIGGER trg_sgen_facts_ins AFTER INSERT ON facts
+                             BEGIN
+                                 UPDATE memory_meta SET val = val + 1 WHERE key = 'store_gen';
+                             END;
+                             CREATE TRIGGER trg_sgen_facts_upd
+                             AFTER UPDATE OF episode_id, layer, corpus, statement, confidence, status, valid_from, valid_until, supersedes_fact_id ON facts
+                             BEGIN
+                                 UPDATE memory_meta SET val = val + 1 WHERE key = 'store_gen';
+                             END;
+                             CREATE TRIGGER trg_sgen_facts_del AFTER DELETE ON facts
+                             BEGIN
+                                 UPDATE memory_meta SET val = val + 1 WHERE key = 'store_gen';
+                             END;
+                             CREATE TRIGGER trg_sgen_episodes_ins AFTER INSERT ON episodes
+                             BEGIN
+                                 UPDATE memory_meta SET val = val + 1 WHERE key = 'store_gen';
+                             END;
+                             CREATE TRIGGER trg_sgen_episodes_upd AFTER UPDATE ON episodes
+                             BEGIN
+                                 UPDATE memory_meta SET val = val + 1 WHERE key = 'store_gen';
+                             END;
+                             CREATE TRIGGER trg_sgen_episodes_del AFTER DELETE ON episodes
+                             BEGIN
+                                 UPDATE memory_meta SET val = val + 1 WHERE key = 'store_gen';
+                             END;
+                             CREATE TRIGGER trg_sgen_blocks_ins AFTER INSERT ON memory_blocks
+                             BEGIN
+                                 UPDATE memory_meta SET val = val + 1 WHERE key = 'store_gen';
+                             END;
+                             CREATE TRIGGER trg_sgen_blocks_upd AFTER UPDATE ON memory_blocks
+                             BEGIN
+                                 UPDATE memory_meta SET val = val + 1 WHERE key = 'store_gen';
+                             END;
+                             CREATE TRIGGER trg_sgen_blocks_del AFTER DELETE ON memory_blocks
+                             BEGIN
+                                 UPDATE memory_meta SET val = val + 1 WHERE key = 'store_gen';
+                             END;
+                             CREATE TRIGGER trg_sgen_mv_ins AFTER INSERT ON memory_vectors
+                             BEGIN
+                                 UPDATE memory_meta SET val = val + 1 WHERE key = 'store_gen';
+                             END;
+                             CREATE TRIGGER trg_sgen_mv_upd AFTER UPDATE ON memory_vectors
+                             BEGIN
+                                 UPDATE memory_meta SET val = val + 1 WHERE key = 'store_gen';
+                             END;
+                             CREATE TRIGGER trg_sgen_mv_del AFTER DELETE ON memory_vectors
+                             BEGIN
+                                 UPDATE memory_meta SET val = val + 1 WHERE key = 'store_gen';
+                             END;",
+                        )?;
+                    }
                     crate::ledger::ensure_ledger_columns(&tx)?;
                     tx.pragma_update(None, "user_version", MEMORY_SCHEMA_VERSION)?;
                 }
@@ -1524,8 +1591,83 @@ impl MemoryStore {
         }
 
         crate::scenes::ensure_scenes_schema(&conn)?;
+        Self::ensure_scene_store_gen_triggers(&conn)?;
 
         Ok(Self { conn, db_path })
+    }
+
+    fn ensure_scene_store_gen_triggers(conn: &Connection) -> Result<()> {
+        let count: i64 = conn.query_row(
+            "SELECT COUNT(*) FROM sqlite_master WHERE type = 'trigger' AND name IN (
+                'trg_sgen_foresight_ins', 'trg_sgen_foresight_upd', 'trg_sgen_foresight_del',
+                'trg_sgen_scenes_ins', 'trg_sgen_scenes_upd', 'trg_sgen_scenes_del',
+                'trg_sgen_trajectories_ins', 'trg_sgen_trajectories_upd', 'trg_sgen_trajectories_del'
+            )",
+            [],
+            |r| r.get(0),
+        )?;
+        if count == 9 {
+            return Ok(());
+        }
+        let tx = rusqlite::Transaction::new_unchecked(conn, TransactionBehavior::Immediate)?;
+        tx.execute_batch(
+            "INSERT OR IGNORE INTO memory_meta(key, val) VALUES ('store_gen', 0);
+             CREATE TRIGGER IF NOT EXISTS trg_sgen_foresight_ins AFTER INSERT ON foresight_states
+             BEGIN
+                 UPDATE memory_meta SET val = val + 1 WHERE key = 'store_gen';
+             END;
+             CREATE TRIGGER IF NOT EXISTS trg_sgen_foresight_upd AFTER UPDATE ON foresight_states
+             BEGIN
+                 UPDATE memory_meta SET val = val + 1 WHERE key = 'store_gen';
+             END;
+             CREATE TRIGGER IF NOT EXISTS trg_sgen_foresight_del AFTER DELETE ON foresight_states
+             BEGIN
+                 UPDATE memory_meta SET val = val + 1 WHERE key = 'store_gen';
+             END;
+             CREATE TRIGGER IF NOT EXISTS trg_sgen_scenes_ins AFTER INSERT ON mem_scenes
+             BEGIN
+                 UPDATE memory_meta SET val = val + 1 WHERE key = 'store_gen';
+             END;
+             CREATE TRIGGER IF NOT EXISTS trg_sgen_scenes_upd AFTER UPDATE ON mem_scenes
+             BEGIN
+                 UPDATE memory_meta SET val = val + 1 WHERE key = 'store_gen';
+             END;
+             CREATE TRIGGER IF NOT EXISTS trg_sgen_scenes_del AFTER DELETE ON mem_scenes
+             BEGIN
+                 UPDATE memory_meta SET val = val + 1 WHERE key = 'store_gen';
+             END;
+             CREATE TRIGGER IF NOT EXISTS trg_sgen_trajectories_ins AFTER INSERT ON agent_trajectories
+             BEGIN
+                 UPDATE memory_meta SET val = val + 1 WHERE key = 'store_gen';
+             END;
+             CREATE TRIGGER IF NOT EXISTS trg_sgen_trajectories_upd AFTER UPDATE ON agent_trajectories
+             BEGIN
+                 UPDATE memory_meta SET val = val + 1 WHERE key = 'store_gen';
+             END;
+             CREATE TRIGGER IF NOT EXISTS trg_sgen_trajectories_del AFTER DELETE ON agent_trajectories
+             BEGIN
+                 UPDATE memory_meta SET val = val + 1 WHERE key = 'store_gen';
+             END;",
+        )?;
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Monotonic generation counter bumped atomically by SQLite triggers across
+    /// `facts` (excluding read-only `touch_facts` access counters), `episodes`,
+    /// `memory_blocks`, `foresight_states`, `mem_scenes`, `agent_trajectories`,
+    /// and `memory_vectors`.
+    pub fn store_gen(&self) -> Result<i64> {
+        let sgen: i64 = self
+            .conn
+            .query_row(
+                "SELECT val FROM memory_meta WHERE key = 'store_gen'",
+                [],
+                |r| r.get(0),
+            )
+            .optional()?
+            .unwrap_or(0);
+        Ok(sgen)
     }
 
     fn begin_immediate_tx(&self) -> Result<rusqlite::Transaction<'_>> {
@@ -2993,7 +3135,8 @@ impl MemoryStore {
             ],
         )?;
         let id = tx.last_insert_rowid();
-        let fts_text = crate::cognitive::fts_date_enrichment(statement, &valid_from);
+        let date_anchor = crate::cognitive::explicit_valid_from(&valid_from, &now);
+        let fts_text = crate::cognitive::fts_date_enrichment_opt(statement, date_anchor);
         tx.execute(
             "INSERT INTO facts_fts(rowid, statement) VALUES (?1, ?2)",
             params![id, fts_text],
@@ -3506,13 +3649,51 @@ impl MemoryStore {
     }
 
     pub fn touch_facts(&self, ids: &[i64]) -> Result<()> {
-        let now = canonical_utc_rfc3339(Utc::now());
-        for &id in ids {
-            self.conn.execute(
-                "UPDATE facts SET access_count = access_count + 1, last_accessed_at = ?1 WHERE id = ?2",
-                params![now, id],
-            )?;
+        if ids.is_empty() {
+            return Ok(());
         }
+        let now = canonical_utc_rfc3339(Utc::now());
+        const CHUNK: usize = 500;
+        if ids.len() <= CHUNK {
+            let mut sql = String::from(
+                "UPDATE facts SET access_count = access_count + 1, last_accessed_at = ?1 WHERE id IN (",
+            );
+            for idx in 0..ids.len() {
+                if idx > 0 {
+                    sql.push(',');
+                }
+                sql.push('?');
+            }
+            sql.push(')');
+            let mut bound: Vec<rusqlite::types::Value> = Vec::with_capacity(ids.len() + 1);
+            bound.push(rusqlite::types::Value::Text(now));
+            for &id in ids {
+                bound.push(rusqlite::types::Value::Integer(id));
+            }
+            self.conn
+                .execute(&sql, rusqlite::params_from_iter(bound))?;
+            return Ok(());
+        }
+        let tx = self.begin_immediate_tx()?;
+        for chunk in ids.chunks(CHUNK) {
+            let mut sql = String::from(
+                "UPDATE facts SET access_count = access_count + 1, last_accessed_at = ?1 WHERE id IN (",
+            );
+            for idx in 0..chunk.len() {
+                if idx > 0 {
+                    sql.push(',');
+                }
+                sql.push('?');
+            }
+            sql.push(')');
+            let mut bound: Vec<rusqlite::types::Value> = Vec::with_capacity(chunk.len() + 1);
+            bound.push(rusqlite::types::Value::Text(now.clone()));
+            for &id in chunk {
+                bound.push(rusqlite::types::Value::Integer(id));
+            }
+            tx.execute(&sql, rusqlite::params_from_iter(bound))?;
+        }
+        tx.commit()?;
         Ok(())
     }
 
@@ -3853,6 +4034,72 @@ impl MemoryStore {
         Ok(expanded)
     }
 
+    /// Exact f32 SQLite cosine rescoring for a batch of candidate keys under the
+    /// active `(layer, corpus, as_of)` metadata filters. Used by both the DiskANN
+    /// and in-RAM ANN paths to rescore candidates and lexical hits without duplicating SQL.
+    #[allow(clippy::too_many_arguments)]
+    fn rescore_record_keys_exact<F>(
+        &self,
+        keys: impl IntoIterator<Item = RecordKey>,
+        qvec: &[f32],
+        dim: i64,
+        layer: Option<&str>,
+        corpus: Option<&str>,
+        as_of: Option<&str>,
+        on_score: &mut F,
+    ) -> Result<usize>
+    where
+        F: FnMut(RecordKey, f64),
+    {
+        let mut fact_rescore = self.conn.prepare_cached(
+            "SELECT mv.vector
+             FROM memory_vectors mv
+             JOIN facts f ON f.id = mv.record_id
+             WHERE mv.record_type = 'fact'
+               AND mv.record_id = ?1
+               AND mv.dim = ?2
+               AND (?3 IS NULL OR f.layer = ?3)
+               AND (?4 IS NULL OR f.corpus = ?4)
+               AND (?5 IS NULL OR (f.valid_from <= ?5 AND (f.valid_until IS NULL OR f.valid_until > ?5)))",
+        )?;
+        let mut ep_rescore = self.conn.prepare_cached(
+            "SELECT mv.vector
+             FROM memory_vectors mv
+             JOIN episodes e ON e.id = mv.record_id
+             WHERE mv.record_type = 'episode'
+               AND mv.record_id = ?1
+               AND mv.dim = ?2
+               AND (?3 IS NULL OR e.layer = ?3)
+               AND (?4 IS NULL OR e.corpus = ?4)",
+        )?;
+        let mut matched = 0usize;
+        for key in keys {
+            match key {
+                RecordKey::Fact(fid) => {
+                    let mut rows = fact_rescore.query(params![fid, dim, layer, corpus, as_of])?;
+                    if let Some(row) = rows.next()? {
+                        let blob = row.get_ref(0)?.as_blob()?;
+                        if let Some(sim) = cosine_similarity_le_bytes(qvec, blob) {
+                            on_score(RecordKey::Fact(fid), sim);
+                            matched += 1;
+                        }
+                    }
+                }
+                RecordKey::Episode(eid) => {
+                    let mut rows = ep_rescore.query(params![eid, dim, layer, corpus])?;
+                    if let Some(row) = rows.next()? {
+                        let blob = row.get_ref(0)?.as_blob()?;
+                        if let Some(sim) = cosine_similarity_le_bytes(qvec, blob) {
+                            on_score(RecordKey::Episode(eid), sim);
+                            matched += 1;
+                        }
+                    }
+                }
+            }
+        }
+        Ok(matched)
+    }
+
     /// Unified Hybrid Memory Search:
     /// 1. Full-corpus FTS5 BM25 lexical recall (zero 200-record cap)
     /// 2. Matching-dimension f32 vector cosine scan (zero hard cosine cutoff)
@@ -4042,60 +4289,23 @@ impl MemoryStore {
 
                         // Exact-rescore any lexical hits not already scored by disk ANN.
                         if !lexical_ranks.is_empty() {
-                            let mut fact_rescore = self.conn.prepare(
-                                "SELECT mv.vector
-                                 FROM memory_vectors mv
-                                 JOIN facts f ON f.id = mv.record_id
-                                 WHERE mv.record_type = 'fact'
-                                   AND mv.record_id = ?1
-                                   AND mv.dim = ?2
-                                   AND (?3 IS NULL OR f.layer = ?3)
-                                   AND (?4 IS NULL OR f.corpus = ?4)
-                                   AND (?5 IS NULL OR (f.valid_from <= ?5 AND (f.valid_until IS NULL OR f.valid_until > ?5)))",
+                            let missing_lexical = lexical_ranks
+                                .keys()
+                                .copied()
+                                .filter(|k| !disk_scored_keys.contains(k));
+                            self.rescore_record_keys_exact(
+                                missing_lexical,
+                                qvec,
+                                dim,
+                                layer,
+                                corpus,
+                                as_of,
+                                &mut consider,
                             )?;
-                            let mut ep_rescore = self.conn.prepare(
-                                "SELECT mv.vector
-                                 FROM memory_vectors mv
-                                 JOIN episodes e ON e.id = mv.record_id
-                                 WHERE mv.record_type = 'episode'
-                                   AND mv.record_id = ?1
-                                   AND mv.dim = ?2
-                                   AND (?3 IS NULL OR e.layer = ?3)
-                                   AND (?4 IS NULL OR e.corpus = ?4)",
-                            )?;
-                            for &lkey in lexical_ranks.keys() {
-                                if disk_scored_keys.contains(&lkey) {
-                                    continue;
-                                }
-                                match lkey {
-                                    RecordKey::Fact(fid) => {
-                                        let mut rows = fact_rescore
-                                            .query(params![fid, dim, layer, corpus, as_of])?;
-                                        if let Some(row) = rows.next()? {
-                                            let blob = row.get_ref(0)?.as_blob()?;
-                                            if let Some(sim) = cosine_similarity_le_bytes(qvec, blob)
-                                            {
-                                                consider(RecordKey::Fact(fid), sim);
-                                            }
-                                        }
-                                    }
-                                    RecordKey::Episode(eid) => {
-                                        let mut rows =
-                                            ep_rescore.query(params![eid, dim, layer, corpus])?;
-                                        if let Some(row) = rows.next()? {
-                                            let blob = row.get_ref(0)?.as_blob()?;
-                                            if let Some(sim) = cosine_similarity_le_bytes(qvec, blob)
-                                            {
-                                                consider(RecordKey::Episode(eid), sim);
-                                            }
-                                        }
-                                    }
-                                }
-                            }
                         }
 
                         if total_indexed > 0
-                            && (!has_filters || matched_filtered >= capped_limit.min(10))
+                            && (!has_filters || matched_filtered >= capped_limit)
                         {
                             used_ann = true;
                         }
@@ -4160,82 +4370,41 @@ impl MemoryStore {
                     };
 
                     // Exact f32 SQLite rescoring for ANN candidates (with metadata/temporal filters).
-                    let mut fact_rescore = self.conn.prepare(
-                        "SELECT mv.vector
-                         FROM memory_vectors mv
-                         JOIN facts f ON f.id = mv.record_id
-                         WHERE mv.record_type = 'fact'
-                           AND mv.record_id = ?1
-                           AND mv.dim = ?2
-                           AND (?3 IS NULL OR f.layer = ?3)
-                           AND (?4 IS NULL OR f.corpus = ?4)
-                           AND (?5 IS NULL OR (f.valid_from <= ?5 AND (f.valid_until IS NULL OR f.valid_until > ?5)))",
-                    )?;
-                    let mut ep_rescore = self.conn.prepare(
-                        "SELECT mv.vector
-                         FROM memory_vectors mv
-                         JOIN episodes e ON e.id = mv.record_id
-                         WHERE mv.record_type = 'episode'
-                           AND mv.record_id = ?1
-                           AND mv.dim = ?2
-                           AND (?3 IS NULL OR e.layer = ?3)
-                           AND (?4 IS NULL OR e.corpus = ?4)",
-                    )?;
-                    let mut matched_filtered = 0usize;
-                    let mut ann_scored_keys: HashSet<RecordKey> = HashSet::new();
-                    for ((ktype, rid), _approx) in ann_cands {
+                    let ann_keys = ann_cands.into_iter().map(|((ktype, rid), _)| {
                         if ktype == crate::ann::RECORD_TYPE_FACT {
-                            let mut rows =
-                                fact_rescore.query(params![rid, dim, layer, corpus, as_of])?;
-                            if let Some(row) = rows.next()? {
-                                let blob = row.get_ref(0)?.as_blob()?;
-                                if let Some(sim) = cosine_similarity_le_bytes(qvec, blob) {
-                                    let k = RecordKey::Fact(rid);
-                                    ann_scored_keys.insert(k);
-                                    consider(k, sim);
-                                    matched_filtered += 1;
-                                }
-                            }
+                            RecordKey::Fact(rid)
                         } else {
-                            let mut rows = ep_rescore.query(params![rid, dim, layer, corpus])?;
-                            if let Some(row) = rows.next()? {
-                                let blob = row.get_ref(0)?.as_blob()?;
-                                if let Some(sim) = cosine_similarity_le_bytes(qvec, blob) {
-                                    let k = RecordKey::Episode(rid);
-                                    ann_scored_keys.insert(k);
-                                    consider(k, sim);
-                                    matched_filtered += 1;
-                                }
-                            }
+                            RecordKey::Episode(rid)
                         }
-                    }
+                    });
+                    let mut ann_scored_keys: HashSet<RecordKey> = HashSet::new();
+                    let matched_filtered = self.rescore_record_keys_exact(
+                        ann_keys,
+                        qvec,
+                        dim,
+                        layer,
+                        corpus,
+                        as_of,
+                        &mut |k, sim| {
+                            ann_scored_keys.insert(k);
+                            consider(k, sim);
+                        },
+                    )?;
                     // Also exact-rescore any lexical hits so exact lexical IDs retain their vector score.
-                    for &lkey in lexical_ranks.keys() {
-                        if ann_scored_keys.contains(&lkey) {
-                            continue;
-                        }
-                        match lkey {
-                            RecordKey::Fact(fid) => {
-                                let mut rows = fact_rescore
-                                    .query(params![fid, dim, layer, corpus, as_of])?;
-                                if let Some(row) = rows.next()? {
-                                    let blob = row.get_ref(0)?.as_blob()?;
-                                    if let Some(sim) = cosine_similarity_le_bytes(qvec, blob) {
-                                        consider(RecordKey::Fact(fid), sim);
-                                    }
-                                }
-                            }
-                            RecordKey::Episode(eid) => {
-                                let mut rows =
-                                    ep_rescore.query(params![eid, dim, layer, corpus])?;
-                                if let Some(row) = rows.next()? {
-                                    let blob = row.get_ref(0)?.as_blob()?;
-                                    if let Some(sim) = cosine_similarity_le_bytes(qvec, blob) {
-                                        consider(RecordKey::Episode(eid), sim);
-                                    }
-                                }
-                            }
-                        }
+                    if !lexical_ranks.is_empty() {
+                        let missing_lexical = lexical_ranks
+                            .keys()
+                            .copied()
+                            .filter(|k| !ann_scored_keys.contains(k));
+                        self.rescore_record_keys_exact(
+                            missing_lexical,
+                            qvec,
+                            dim,
+                            layer,
+                            corpus,
+                            as_of,
+                            &mut consider,
+                        )?;
                     }
                     // If selective metadata filters eliminated almost all ANN candidates,
                     // fall back to exact filtered SQLite streaming scan so zero valid hits are missed.
@@ -4345,13 +4514,15 @@ impl MemoryStore {
                         };
                         let score = rrf * f.confidence * f.retention * status_mult;
                         stage1_fact_ids.insert(f.id);
-                        let resolved_dates =
-                            crate::cognitive::resolve_relative_dates(&f.statement, &f.valid_from);
-                        let resolved_note = if resolved_dates.is_empty() {
-                            None
-                        } else {
-                            crate::cognitive::format_resolved_date_note(&f.statement, &f.valid_from)
-                        };
+                        let date_anchor = crate::cognitive::explicit_valid_from(
+                            &f.valid_from,
+                            &f.ingested_at,
+                        );
+                        let resolved_dates = crate::cognitive::resolve_relative_dates_opt(
+                            &f.statement,
+                            date_anchor,
+                        );
+                        let resolved_note = crate::cognitive::format_resolved_dates(&resolved_dates);
                         let mut hit = json!({
                             "record_type": "fact",
                             "id": f.id,
@@ -5453,7 +5624,8 @@ impl MemoryStore {
             ],
         )?;
         let id = tx.last_insert_rowid();
-        let fts_text = crate::cognitive::fts_date_enrichment(statement, valid_from);
+        let date_anchor = crate::cognitive::explicit_valid_from(valid_from, now);
+        let fts_text = crate::cognitive::fts_date_enrichment_opt(statement, date_anchor);
         tx.execute(
             "INSERT INTO facts_fts(rowid, statement) VALUES (?1, ?2)",
             params![id, fts_text],

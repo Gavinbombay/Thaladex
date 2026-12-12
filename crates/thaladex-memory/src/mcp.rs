@@ -27,7 +27,8 @@ pub fn tools() -> Value {
                     "layer": {"type": "string", "maxLength": memory::MAX_LABEL_CHARS},
                     "corpus": {"type": "string", "maxLength": memory::MAX_LABEL_CHARS},
                     "as_of": {"type": "string", "maxLength": 64},
-                    "auto_temporal": {"type": "boolean", "default": false}
+                    "auto_temporal": {"type": "boolean", "default": false},
+                    "rerank_mode": {"type": "string", "enum": ["off", "rust_heuristic", "external", "combined"]}
                 },
                 "required": ["query"],
                 "additionalProperties": false
@@ -177,7 +178,12 @@ pub fn tools() -> Value {
                     "episode_decay": {"type": "number", "minimum": 0.01, "maximum": 1.0, "default": compiler::DEFAULT_EPISODE_DECAY},
                     "min_score_ratio": {"type": "number", "minimum": 0.0, "maximum": 1.0, "default": compiler::DEFAULT_MIN_SCORE_RATIO},
                     "min_items": {"type": "integer", "minimum": 0, "default": compiler::DEFAULT_MIN_ITEMS},
-                    "pack_format": {"type": "string", "enum": ["compact", "json", "markdown", "xml"], "default": "compact"}
+                    "pack_format": {"type": "string", "enum": ["compact", "json", "markdown", "xml"], "default": "compact"},
+                    "rerank_mode": {"type": "string", "enum": ["off", "rust_heuristic", "external", "combined"]},
+                    "length_penalty_mode": {"type": "string", "enum": ["current_v04", "legacy_v032", "intent_gated"], "default": "current_v04"},
+                    "exclude_hashes": {"type": "array", "maxItems": compiler::MAX_EXCLUDE_ITEMS, "items": {"type": "string", "minLength": compiler::MIN_EXCLUDE_HASH_PREFIX_LEN, "maxLength": 64}},
+                    "exclude_texts": {"type": "array", "maxItems": compiler::MAX_EXCLUDE_ITEMS, "items": {"type": "string", "maxLength": compiler::MAX_EXCLUDE_TEXT_CHARS}},
+                    "max_core_block_tokens": {"type": "integer", "minimum": 0, "maximum": compiler::MAX_TOKEN_BUDGET}
                 },
                 "required": ["query"],
                 "additionalProperties": false
@@ -422,13 +428,22 @@ fn attach_memory_search(
         None
     };
 
-    let rerank_enabled = config
-        .rerank_endpoint
-        .as_deref()
-        .is_some_and(|ep| !ep.trim().is_empty());
+    let rerank_mode_override: Option<crate::config::RerankMode> = args
+        .get("rerank_mode")
+        .map(|v| {
+            serde_json::from_value::<crate::config::RerankMode>(v.clone())
+                .map_err(|_| anyhow::anyhow!("invalid rerank_mode"))
+        })
+        .transpose()?;
+    let rerank_enabled = config.effective_rerank_mode(rerank_mode_override)
+        != crate::config::RerankMode::Off
+        && config.rerank_blend_weight() > 0.0;
     let fetch_limit = if rerank_enabled {
-        let target = config.rerank_candidates.unwrap_or(24).clamp(5, 60);
-        target.max(limit).min(60)
+        let target = config
+            .rerank_candidates
+            .unwrap_or(crate::rerank::DEFAULT_SEARCH_RERANK_CANDIDATES)
+            .clamp(1, crate::rerank::MAX_RERANK_CANDIDATES);
+        target.max(limit).min(crate::rerank::MAX_RERANK_CANDIDATES)
     } else {
         limit
     };
@@ -442,48 +457,14 @@ fn attach_memory_search(
         fetch_limit,
     )?;
 
-    let mut memory_reranked = false;
-    if rerank_enabled && mem_hits.len() > 1 {
-        let docs: Vec<String> = mem_hits
-            .iter()
-            .map(|h| {
-                let excerpt = h.get("excerpt").and_then(Value::as_str).unwrap_or("");
-                if let Some(title) = h
-                    .get("title")
-                    .and_then(Value::as_str)
-                    .filter(|t| !t.trim().is_empty())
-                {
-                    format!("{title}: {excerpt}")
-                } else {
-                    excerpt.to_string()
-                }
-            })
-            .collect();
-        let model = config
-            .rerank_model
-            .as_deref()
-            .filter(|s| !s.trim().is_empty())
-            .unwrap_or("bge-reranker");
-        let doc_count = docs.len();
-        if let Some(ranked) = crate::rerank::rerank_documents(
-            config,
-            config.rerank_endpoint.as_deref(),
-            model,
-            query,
-            &docs,
-            doc_count,
-        ) {
-            // Blend normalized Stage-1 RRF with normalized Stage-2 rerank scores so the
-            // cross-encoder refines, rather than overwrites, hybrid retrieval order.
-            mem_hits = memory::blend_rerank_scores(mem_hits, &ranked, config.rerank_blend_weight());
-            mem_hits.truncate(limit);
-            memory_reranked = true;
-        } else {
-            mem_hits.truncate(limit);
-        }
-    } else {
-        mem_hits.truncate(limit);
-    }
+    crate::rerank::prune_episode_stubs_with_facts(&mut mem_hits, as_of);
+    let (mut mem_hits, memory_reranked) = crate::rerank::rerank_and_blend_memory_hits_with_mode(
+        config,
+        query,
+        mem_hits,
+        rerank_mode_override,
+    );
+    mem_hits.truncate(limit);
 
     if expand_neighbors {
         for hit in &mut mem_hits {
@@ -619,12 +600,21 @@ pub(crate) fn call_with_build(
                 .and_then(Value::as_str)
                 .filter(|s| !s.is_empty())
                 .map(ToString::to_string);
+            let rerank_mode = args
+                .get("rerank_mode")
+                .map(|v| {
+                    serde_json::from_value::<crate::config::RerankMode>(v.clone())
+                        .map_err(|_| anyhow::anyhow!("invalid rerank_mode"))
+                })
+                .transpose()?;
             let opts = search::SearchOptions {
                 kind,
                 layer,
                 corpus,
+                rerank_mode,
             };
-            let index = index::load(config).or_else(|_| build(config))?;
+            let index =
+                index::load_shared(config).or_else(|_| build(config).map(std::sync::Arc::new))?;
             let embedder = Embedder::new(config)?;
             let mut resp =
                 search::search_with_config(&index, config, &embedder, query, limit, &opts)?;
@@ -717,8 +707,13 @@ pub(crate) fn call_with_build(
             store.ingest_batch(&req, embedder.as_ref(), &config.model)
         }
         "memory_compile_context" => {
-            let req: compiler::CompileRequest = serde_json::from_value(args.clone())
+            let mut req: compiler::CompileRequest = serde_json::from_value(args.clone())
                 .context("invalid context compile arguments")?;
+            if args.get("pack_format").is_none()
+                && let Some(fmt) = config.effective_default_pack_format()
+            {
+                req.pack_format = fmt;
+            }
             let resp = compiler::compile_context_with_build(config, &req, build)?;
             Ok(serde_json::to_value(resp)?)
         }
@@ -917,7 +912,8 @@ pub(crate) fn call_with_build(
             }
         }
         "backlinks" | "recent_changes" => {
-            let index = index::load(config).or_else(|_| build(config))?;
+            let index =
+                index::load_shared(config).or_else(|_| build(config).map(std::sync::Arc::new))?;
             match name {
                 "backlinks" => {
                     let path = string(args, "path")?;
