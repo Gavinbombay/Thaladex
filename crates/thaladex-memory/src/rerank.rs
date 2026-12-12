@@ -3,6 +3,24 @@ use crate::config::Config;
 use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use std::collections::{HashMap, HashSet};
+use std::sync::atomic::{AtomicU64, Ordering};
+
+static RERANK_CONDITIONAL_SKIPPED: AtomicU64 = AtomicU64::new(0);
+static RERANK_CONDITIONAL_INVOKED: AtomicU64 = AtomicU64::new(0);
+
+/// Return `(skipped_count, invoked_count)` for `Combined` mode conditional-margin gating.
+pub fn rerank_conditional_stats() -> (u64, u64) {
+    (
+        RERANK_CONDITIONAL_SKIPPED.load(Ordering::Relaxed),
+        RERANK_CONDITIONAL_INVOKED.load(Ordering::Relaxed),
+    )
+}
+
+/// Reset conditional-margin skip/invoke counters (primarily for deterministic tests).
+pub fn reset_rerank_conditional_stats() {
+    RERANK_CONDITIONAL_SKIPPED.store(0, Ordering::Relaxed);
+    RERANK_CONDITIONAL_INVOKED.store(0, Ordering::Relaxed);
+}
 
 /// Upper bound on Stage-2 rerank candidates enforced uniformly across memory,
 /// compiler, and vault search call sites.
@@ -119,16 +137,16 @@ fn normalize_ws_lower(text: &str) -> String {
 
 fn tokenize_with_identifiers(text: &str) -> Vec<String> {
     let mut out = Vec::new();
-    for raw in text.split(|c: char| !(c.is_alphanumeric() || matches!(c, '_' | '-' | '.'))) {
-        let trimmed = raw.trim_matches(|c: char| matches!(c, '_' | '-' | '.'));
+    for raw in text.split(|c: char| !(c.is_alphanumeric() || matches!(c, '_' | '-' | '.' | '/'))) {
+        let trimmed = raw.trim_matches(|c: char| matches!(c, '_' | '-' | '.' | '/'));
         if trimmed.is_empty() || !trimmed.chars().any(char::is_alphanumeric) {
             continue;
         }
         let lower = trimmed.to_ascii_lowercase();
         out.push(lower.clone());
-        // Also emit sub-parts for compound identifiers (`llama-echo-3060`, `foo_bar`, `v0.4.0`).
-        if lower.contains(['_', '-', '.']) {
-            for part in lower.split(['_', '-', '.']) {
+        // Also emit sub-parts for compound identifiers and slash-delimited categories.
+        if lower.contains(['_', '-', '.', '/']) {
+            for part in lower.split(['_', '-', '.', '/']) {
                 if part.len() >= 2 && part.chars().any(char::is_alphanumeric) {
                     out.push(part.to_owned());
                 }
@@ -188,26 +206,39 @@ fn extract_anchors(query: &str) -> Vec<String> {
     anchors
 }
 
-fn longest_contiguous_span(q_terms: &[String], doc_terms: &[String]) -> usize {
+/// Linear-time position-indexed DP for longest contiguous token match between `q_terms` and `doc_terms`.
+pub fn longest_contiguous_span(q_terms: &[String], doc_terms: &[String]) -> usize {
     if q_terms.is_empty() || doc_terms.is_empty() {
         return 0;
     }
+    let mut q_positions: HashMap<&str, Vec<usize>> = HashMap::with_capacity(q_terms.len());
+    for (qi, term) in q_terms.iter().enumerate() {
+        q_positions.entry(term.as_str()).or_default().push(qi);
+    }
+    let mut prev: Vec<(usize, usize)> = Vec::new();
+    let mut curr: Vec<(usize, usize)> = Vec::new();
     let mut best = 0usize;
-    for qi in 0..q_terms.len() {
-        for di in 0..doc_terms.len() {
-            if q_terms[qi] == doc_terms[di] {
+    for dterm in doc_terms {
+        curr.clear();
+        if let Some(positions) = q_positions.get(dterm.as_str()) {
+            let mut pi = 0usize;
+            for &qi in positions {
                 let mut len = 1usize;
-                while qi + len < q_terms.len()
-                    && di + len < doc_terms.len()
-                    && q_terms[qi + len] == doc_terms[di + len]
-                {
-                    len += 1;
+                if qi > 0 {
+                    while pi < prev.len() && prev[pi].0 < qi - 1 {
+                        pi += 1;
+                    }
+                    if pi < prev.len() && prev[pi].0 == qi - 1 {
+                        len = prev[pi].1 + 1;
+                    }
                 }
                 if len > best {
                     best = len;
                 }
+                curr.push((qi, len));
             }
         }
+        std::mem::swap(&mut prev, &mut curr);
     }
     best
 }
@@ -538,10 +569,28 @@ pub fn rerank_documents_with_mode(
             }
             if let Some(margin) = config.effective_rerank_conditional_margin()
                 && rust_ranked.len() >= 2
-                && (rust_ranked[0].score - rust_ranked[1].score) >= margin
             {
-                rust_ranked.truncate(top_n.min(documents.len()));
-                return Some(rust_ranked);
+                let observed = rust_ranked[0].score - rust_ranked[1].score;
+                if observed >= margin {
+                    RERANK_CONDITIONAL_SKIPPED.fetch_add(1, Ordering::Relaxed);
+                    crate::log::info(
+                        "rerank",
+                        format_args!(
+                            "conditional_margin action=skipped margin={observed:.4} threshold={margin:.4} docs={}",
+                            documents.len()
+                        ),
+                    );
+                    rust_ranked.truncate(top_n.min(documents.len()));
+                    return Some(rust_ranked);
+                }
+                RERANK_CONDITIONAL_INVOKED.fetch_add(1, Ordering::Relaxed);
+                crate::log::info(
+                    "rerank",
+                    format_args!(
+                        "conditional_margin action=invoked margin={observed:.4} threshold={margin:.4} docs={}",
+                        documents.len()
+                    ),
+                );
             }
             if let Some(ext_ranked) = rerank_documents(
                 config,
