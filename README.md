@@ -1,16 +1,14 @@
-<p align="center"><img src="docs/assets/thaladex-mark.svg" alt="Thaladex mark: glowing geometric neural brain emblem" width="88"></p>
-
 # Thaladex
 
-### Local-first, auditable memory engine for AI agents.
+### Your context window is not your memory.
 
 [![License: Apache License 2.0](docs/badges/license.svg)](LICENSE)
 [![Build: Rust forbid(unsafe_code)](docs/badges/build.svg)](#quickstart)
 [![Security audit: PASS, zero open findings](docs/badges/security-audit.svg)](AUDIT.md)
 
-![A luminous holographic neural lattice brain indexing episodic memories and facts into a crystalline obsidian knowledge vault](docs/assets/thaladex-hero.jpg)
+![Thaladex v0.5.0: Your context window is not your memory](docs/assets/thaladex-v05-release.png)
 
-**Thaladex is a portable, single-binary, `#![forbid(unsafe_code)]` Rust memory engine for AI agents (`v0.4.0`) that keeps 100% of your discrete GPU VRAM free for the LLM (`0 B` GPU VRAM on the NPU/iGPU path, `2.34 ms` warm p50 at `1M` vectors).** It combines Markdown/code vault indexing with SQLite-backed episodic and bi-temporal factual memory, hybrid lexical/vector retrieval with Stage-2 reranking (including companion [Cadence v2.0](https://github.com/Gavinbombay/Cadence)), multi-hop graph expansion, a token-budget context compiler, a tamper-evident SHA-256 audit ledger, and an embedded zero-CDN web explorer.
+**Thaladex is a portable, single-binary, `#![forbid(unsafe_code)]` Rust memory engine (`v0.5.0`) built to make the AI resources you already have go further, without demanding bigger context windows, bigger GPUs, or extra LLM calls.** Its core memory engine requires `0 B` GPU VRAM (running locally on CPU or Intel NPU/iGPU; optional inference backends vary), delivers `0.224 ms` p50 compiled-context cache hits (`2.34 ms` warm p50 ANN at `1M` vectors), and works with both local models and MCP clients including Claude, Gemini, Codex, Cursor, and OpenCode. It combines Markdown/code vault indexing with SQLite-backed episodic and bi-temporal factual memory, hybrid lexical/vector retrieval with selective Stage-2 reranking (upgraded pure-Rust heuristic + companion [Cadence v2.0](https://github.com/Gavinbombay/Cadence)), multi-hop graph expansion, a token-budget context compiler, a tamper-evident SHA-256 audit ledger, and an embedded zero-CDN web explorer.
 
 ### 3-Command Quickstart
 
@@ -39,7 +37,7 @@ Add to Claude Code, Cursor, Codex, or OpenCode MCP config:
 
 Thaladex is **NPU-first and zero-GPU-VRAM by design**: its reference memory path runs both embeddings and [Cadence v2.0](https://github.com/Gavinbombay/Cadence) cross-encoder reranking on an Intel NPU 3720, so 100% of your discrete GPU VRAM stays free for the LLM. Don't have an NPU? It remains hardware-agnostic: point it at any OpenAI-compatible `/v1/embeddings` and `/v1/rerank` endpoint on your iGPU or CPU (Diffuser, Ollama, llama.cpp, vLLM, OpenVINO, or cloud providers), and it degrades gracefully to built-in SQLite FTS5 BM25 lexical search when those backends are offline or unconfigured.
 
-[For AI agents](#for-ai-agents) · [What's new in v0.4.0](#whats-new-in-v040) · [Capabilities & limitations](#capabilities-and-current-limitations) · [Architecture](#architecture) · [Benchmarks](BENCHMARKS.md) · [Quickstart](#quickstart) · [Design](DESIGN.md) · [Security notes](docs/SECURITY.md) · [Security audit](AUDIT.md)
+[For AI agents](#for-ai-agents) · [What's new in v0.5.0](#whats-new-in-v050) · [Road to v1.0](#road-to-v10) · [Capabilities & limitations](#capabilities-and-current-limitations) · [Architecture](#architecture) · [Benchmarks](BENCHMARKS.md) · [Quickstart](#quickstart) · [Design](DESIGN.md) · [Security notes](docs/SECURITY.md) · [Security audit](AUDIT.md)
 
 ## Why Thaladex exists
 
@@ -49,14 +47,33 @@ Thaladex targets recurring failure modes in local agent memory setups:
 3. **Lexical Erasure**: Pure vector pipelines with hard cosine cutoffs frequently drop exact identifiers such as UUIDs, commit SHAs, kernel flags, and error codes. Thaladex fuses SQLite FTS5 BM25 and cosine similarity via Reciprocal Rank Fusion (`k=60`) with no hard cosine floor.
 4. **VRAM Contention**: Memory stacks that run embedders and rerankers on the same discrete GPU as the LLM shrink the context and model size you can afford. Thaladex keeps its accelerated path on the NPU and iGPU.
 
-## What's new in v0.4.0
+## What's new in v0.5.0
 
-![Thaladex v0.4.0 Qwen4-35B WITH vs WITHOUT](docs/assets/github-v04-qwen4-with-vs-without.png)
+### Why we built v0.5.0 (Testing & Research Story)
 
-- **`Qwen4-35B-A3B` (4-bit) WITH vs WITHOUT Thaladex (`96 GB` Blackwell GPU, 153 QA):** On the exact same model and pinned judge, **`Thaladex v0.4.0 + NPU` (`4K` context, `22.7 GB` VRAM) scores `63.0%`** (`71.0%` LoCoMo, `95.0%` Cat 5, `55.0%` LongMemEval) in **`0.36 s`** cold TTFT, beating **Raw `128K` (`47.9%`, `25.9 GB`, `15.3 s` TTFT) by `+15.1 pp` at `42x` faster TTFT, `96.4%` fewer prompt tokens, and `3.2 GB` less VRAM**, and beating **Raw `32K` (`41.0%`, `23.4 GB`, `3.4 s` TTFT) by `+22.0 pp`**.
-- **Fixed `12 GB` GPU VRAM Proof (`Qwen3-8B`, RTX 3060 `12 GB`):** `Q8_0` (8-bit) + Raw `32K` FP16 KV crashes with `cudaMalloc failed: out of memory`. With Thaladex `4K` (`0 MB` GPU memory path), **`Q8_0` fits in `8.5 GB`** (`47.9%` avg, `1.35 s` TTFT), beating forced 4-bit Raw `32K` (`30.1%`, `23.5 s` TTFT) by **`+17.8 pp`** (`17.4x` faster) and Raw `128K` (`28.8%`, `158.7 s` TTFT) by **`+19.1 pp`** (`117x` faster).
-- **Intel NPU 4-Bucket Reranking (`128,256,384,512`, `0 MB` GPU VRAM):** OpenVINO FP16 NPU bucketing cuts LoCoMo compile latency **`4.8x`** (`1207 ms -> 251 ms`), runs `2.48x` faster than CPU FP16 with `1.0000` rank parity, and warms from cache in `0.477 s`. Matched apples-to-apples on `v0.4.0` (`Qwen3 30B Instruct`), Cadence v2.0 (`33M` NPU, `56.23%`) lands within **`0.25 pp`** of the `568M` iGPU reranker (`56.48%`) while running `182 ms` faster on LongMemEval p50.
-- **Long-Query Retrieval, Built-In Savings Telemetry & MCP Hardening:** Raises `MAX_QUERY_CHARS` from `2048 -> 8192`, gates FTS5 stop-word filtering to long queries (`>32` unique terms, lifting `Gemma 4 12B` behavioral logs `48.9% -> 59.7%` and `CL-bench-Life 27` to `71.3%`), emits `sessions_used`, `sessions_total`, `corpus_tokens_est`, and `tokens_saved_pct` on every `CompileResponse` (`4.39x` lower `Claude Sonnet` API bill: `$2.52 -> $0.57`), and ships with **`185` passing workspace tests** and `0` clippy warnings (`-D warnings`).
+After shipping `v0.4.0`, we put Thaladex under real multi-turn coding and long-horizon memory workloads on a consumer `12 GB` RTX 3060 (`8K` context window). That testing exposed four concrete bottlenecks that directly shaped `v0.5.0`:
+
+1. **Context overflows on constrained consumer GPUs:** Long multi-turn coding sessions routinely overflowed `8K` windows or spent huge prompt budgets replaying full conversation history.
+2. **A retrieval-quality seesaw:** Tuning for short conversational QA (`LoCoMo` / `LongMemEval`) degraded long-horizon instruction-following (`CL-bench-Life`) because a static `length_penalty` penalized dense evidence tables and structured rules.
+3. **Redundant reranker calls:** External cross-encoder reranking ran on every query even when Stage-1 hybrid retrieval already had a decisive winner, adding unnecessary latency.
+4. **Split table headers & uncached repeat compiles:** Chunking large Markdown and TSV tables dropped column headers on continuation chunks, and repeated context compiles re-ran full scoring pipelines even when the store had not changed.
+
+Instead of adding LLM calls or shipping speculative heuristics, we executed a disciplined three-wave campaign:
+- **Subtractive engineering first (`A0`):** Audited the Rust codebase to fix filtered-ANN caps, duplicate `/v1/embeddings` URL joins, negative vault logit clamping, and redundant allocations, and dropped `serde_yaml`/`unsafe-libyaml` before adding new features.
+- **Controlled single-lever ablations (`A1`..`A8`):** Every change was tested individually and promoted only when it cleared a strict **Quality >= Speed** gate. Rejected hypotheses (`A3a`/`A3b` sticky epoch, `A4` working-state slots, `p2_chrono`, `p2_compact_md`, and bundled `proxy_v4`) are preserved openly in [BENCHMARKS.md](BENCHMARKS.md) and [CHANGELOG.md](CHANGELOG.md) rather than hidden or shipped.
+- **Held-out & production qualification:** Verified across 32 unseen `crud-bench` coding tasks on an RTX 3060, a 120-session longitudinal memory test (`A8`), `SIGKILL` WAL persistence chaos tests, and live `v0.4.0` rollback + `VACUUM INTO` backup/restore proofs.
+
+### Current Verified v0.5.0 Results
+
+- **Held-out coding on consumer hardware (`32` unseen `crud-bench` tasks, RTX 3060 `12 GB`, same model `Qwen3-Coder-30B-A3B-IQ2_M`, `-c 8192`):**
+  - Native context: **`59.4%`** (`19/32`)
+  - Thaladex `v0.4.0`: **`65.6%`** (`21/32`)
+  - **Thaladex `v0.5.0`:** **`75.0%`** (`24/32`, `6/8` on every held-out shard), **`0` context overflows and `0` GPU OOMs across `482` turns** (`67.74%` KV hit rate, `241.1 ms` `gpu_prompt_ms`, `3.57 Wh/pass`). *(Promising observed improvement; `n = 32` is too small to establish `p < 0.05` statistical significance: two-sided exact McNemar `p = 0.2266` vs native, `p = 0.5078` vs `v0.4.0`.)*
+- **120-session longitudinal memory (`A8`):** **`98.7%` fewer context tokens** compared with full-history replay, with `100.0%` deterministic recall, supersession, deletion, and restart checks (tracked separately from cold-start natural-language QA).
+- **3-benchmark QA average (`LoCoMo` + `LongMemEval` + `CL-bench-Life`):** **`66.98%`** (`+6.51 pp` over `v0.4.0`) on `Qwen3-30B-A3B` and **`63.17%`** (`+1.00 pp`) on `Gemma 4 12B`, while **selective Cadence NPU reranking** (`rerank_conditional_margin = 0.15`) skips **`23.5%`** (`36/153`) of external NPU HTTP calls on decisive queries and the upgraded **pure-Rust heuristic reranker** lifts `CL-bench-Life 27` by **`+4.26 pp`** (`16/0` paired flips, `p = 0.000031`).
+- **Schema v8, `0.224 ms` compile LRU cache & table-aware chunking:** Bounded compile LRU cache delivers **`0.224 ms` p50 cache hits** (`480x` to `1,113x` faster than uncached compile) with automatic invalidation via `store_gen` triggers and live-verified `v0.4.0` rollback compatibility. Structure-aware Markdown/TSV table chunking preserves headers across splits (`31/31` chunks retain full 18-column headers vs `1/32` baseline, `+4.26 pp` on vault-indexed `CL-bench-Life 27`, `p = 0.0226`).
+- **Packaged integrations & tests:** Ships `integrations/context-proxy/` (`14/14` unit tests), ready-to-run `configs/v05-recommended.toml` and `configs/v05-rust-only.toml`, CLI `--version`, and **`221` passing workspace tests** (`0` failed, `3` ignored heavy benchmarks/live smoke) with `0` clippy warnings (`-D warnings`).
+- **Honest limitations:** `opencode v2.3.2` exhibits an internal `compaction.failed` harness abort on MCP-attached constrained sessions (deferred to `v0.6.0`), and small-sample coding lifts are reported with exact McNemar p-values rather than overclaimed as statistically proven.
 
 ## What is Implemented
 
@@ -80,8 +97,12 @@ Thaladex targets recurring failure modes in local agent memory setups:
 
 All numbers are reproducible with the scripts in [`benchmarks/`](benchmarks/); full tables, protocols, and historical v0.3.3/v0.2 baselines live in [BENCHMARKS.md](BENCHMARKS.md).
 
-| Benchmark (v0.4.0) | Result |
+| Benchmark (v0.5.0 & v0.4.0) | Result |
 | :--- | :--- |
+| **v0.5.0 Held-out coding (`32` unseen tasks, RTX 3060 `12 GB`, `-c 8192`)** | **`75.0%` (`24/32`)** vs `65.6%` (`21/32`) v0.4.0 and `59.4%` (`19/32`) native, **`0` context overflows**, `0` GPU OOMs across `482` turns (`p = 0.2266` vs native; `n = 32`) |
+| **v0.5.0 Longitudinal memory (`A8`, `120` sessions)** | **`98.7%` fewer context tokens** vs full-history replay, `100.0%` deterministic recall/supersession/restart checks |
+| **v0.5.0 3-Bench QA Avg (`LoCoMo` + `LongMemEval` + `CL-bench-Life`)** | **`66.98%`** (`+6.51 pp` vs v0.4.0) on `Qwen3-30B-A3B`; **`63.17%`** (`+1.00 pp`) on `Gemma 4 12B`; selective Cadence NPU skips **`23.5%`** of external calls |
+| **v0.5.0 Compile LRU cache (Schema v8)** | **`0.224 ms`** p50 cache hit (`480x` to `1,113x` faster than uncached compile), live-verified `v0.4.0` rollback compatibility |
 | `Qwen4-35B-A3B` (4-bit) WITH vs WITHOUT (`153` QA, `96 GB` GPU) | Thaladex `v0.4.0` + `33M` NPU (`4K`, `22.7 GB` VRAM): **`63.0%`** (`0.36 s` TTFT, `-96.4%` tokens) vs Raw `128K` `47.9%` (`15.3 s`, `25.9 GB`) and Raw `32K` `41.0%` (`+15.1 pp` / `+22.0 pp`) |
 | Fixed `12 GB` GPU VRAM proof (`Qwen3-8B`, RTX 3060) | `Q8_0` + Thaladex `v0.4.0` (`4K`) fits in **`8.5 GB`** (`47.9%`, `1.35 s` TTFT); `Q8_0` + Raw `32K` OOM crashes; forced `Q4` + Raw `32K` scores `30.1%` (`23.5 s`) |
 | `Gemma 4 12B Q8_0` (`rerank_off` -> `Cadence v2.0` NPU) | LongMemEval `41.7%` -> **`55.0%`** (`+13.3 pp`), Behavioral Logs `48.9%` -> **`59.7%`** (`+10.8 pp`), CL-bench 27 **`71.3%`**, `4-bit + NPU (53.0%) > 8-bit solo (51.5%)` |
@@ -89,7 +110,7 @@ All numbers are reproducible with the scripts in [`benchmarks/`](benchmarks/); f
 | Cloud API savings (`Claude Sonnet`, `30`-QA canary) | **`83.1%`** fewer prompt tokens (`356,680` -> `60,244`), **`4.39x`** lower bill (`$2.52` -> `$0.57`), `100%` Cat 5 refusal |
 | Disk-backed `.tseg` ANN (`1M x 384d`, NVMe) | `2.34 ms` warm p50, `119.96 MiB` index RAM, `0.9967` Recall@10 |
 | Production chaos (`prod_stress.py`) | `4/4` PASS, `1,702.41 req/s`, `49/49` `SIGKILL` durability, `21.44 MiB` peak RSS |
-| Workspace tests | **`185 passed, 0 failed, 3 ignored`**, `0` clippy warnings (`-D warnings`) |
+| Workspace tests | **`221 passed, 0 failed, 3 ignored`**, `0` clippy warnings (`-D warnings`) |
 
 ### v0.4.0 Competitor Shootout, Upgrade Lift & Token Savings
 
@@ -309,6 +330,18 @@ See [BENCHMARKS.md](BENCHMARKS.md) and [`benchmarks/external/README.md`](benchma
 Thaladex enforces `#![forbid(unsafe_code)]` across the workspace, validates upstream embedding/rerank URLs against loopback/allowlist rules, blocks cloud metadata endpoints, enforces pre-write secret redaction, hash-chains every new audit record, and applies strict CSP/framing headers to embedded UI routes. GitHub Actions CI runs `cargo check`, `cargo clippy -D warnings`, `cargo test`, an unsafe-code guard, and an em/en dash style check, and benchmark script syntax checks on pushes to `main` and on pull requests.
 
 See [AUDIT.md](AUDIT.md) for the full Cloudflare Security Audit (CLEAN PASS, 0 confirmed, 0 open needs_validation). See [docs/SECURITY.md](docs/SECURITY.md) for vulnerability disclosure procedures.
+
+## Road to v1.0
+
+Thaladex follows a milestone-driven path to `v1.0.0`, keeping `0` default write-path LLM calls, safe Rust (`#![forbid(unsafe_code)]`), and transparent benchmark receipts at every step:
+
+| Version | Status | Delivered / Planned Scope |
+| :--- | :--- | :--- |
+| **`v0.3.3`** | Shipped | SQLite hybrid FTS5 + vector RRF, multi-hop PPR, bi-temporal facts, SHA-256 audit ledger, DiskANN `.tseg` 1M-vector scale |
+| **`v0.4.0`** | Shipped | Cadence v2.0 NPU 4-bucket reranking, fixed `12 GB` GPU VRAM proof, long-query recall hardening, zero-compile release packaging |
+| **`v0.5.0`** | **Shipped (2026-12-12)** | Subtractive audit, schema v8 + `0.224 ms` compile LRU cache, selective Cadence margin gating (`-23.5%` calls), upgraded pure-Rust reranker, table-aware chunking, packaged context proxy (`24/32` held-out RTX 3060 coding, `0` overflows), `98.7%` 120-session replay token reduction, persistence chaos + live-verified `v0.4.0` rollback |
+| **`v0.6.0`** | Next | Automatic live MCP version/runtime status handshake (`memory_status`), public HTTP/MCP/CLI `delete_fact` with ledger audit, `opencode v2.3.2` compaction compatibility, conversational vs. instruction-following seesaw refinement, and full GitHub visual refresh under the scientific-instrumentation theme |
+| **`v1.0.0`** | Target | Frozen API/schema/MCP compatibility contract, multi-client production hardening, and complete end-to-end reproducibility suite |
 
 ## License
 
