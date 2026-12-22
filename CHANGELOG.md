@@ -29,7 +29,7 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   - LoCoMo (`n = 93`): `56/93` (`60.22%`) -> `62/93` (`66.67%`, `+10.71%` relative)
   - LongMemEval (`n = 60`): `30/60` (`50.00%`) -> `36/60` (`60.00%`, `+20.00%` relative)
   - CL-Bench 27 (`n = 376`): `276/376` (`73.40%`) -> `288/376` (`76.60%`, `+4.35%` relative), reader tokens `125,123 -> 107,911` (`-13.76%`), strict solves `12/27 -> 12/27` (parity).
-- Qualified on live Echo coding agents (`16/16 VALID`, `0` overflows, `0` KV reuse, live withdrawal active): OpenCode Gemma-4-12B-Q5_K_XL (4K `4/4` `79.17s`, 8K `4/4` `114.60s`), OpenCode Qwen3-Coder-30B-A3B-IQ2_M (8K `4/4` `44.36s`), and LMX Devstral-Small-2-24B-IQ2_M (8K dual-GPU `4/4` `1159.57s`).
+- Qualified on live local RTX 3060 / dual-GPU coding agents (`16/16 VALID`, `0` overflows, `0` KV reuse, live withdrawal active): OpenCode Gemma-4-12B-Q5_K_XL (4K `4/4` `79.17s`, 8K `4/4` `114.60s`), OpenCode Qwen3-Coder-30B-A3B-IQ2_M (8K `4/4` `44.36s`), and LMX Devstral-Small-2-24B-IQ2_M (8K dual-GPU `4/4` `1159.57s`).
 - Fixed stale `v0.3.x` text in `.github/workflows/release.yml` Linux installer check.
 
 ### Artifact SHA-256 Manifest (Hardened RC `46d49e1`)
