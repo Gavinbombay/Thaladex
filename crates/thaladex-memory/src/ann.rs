@@ -528,6 +528,31 @@ impl AnnIndex {
         self.generation = self.generation.wrapping_add(1);
     }
 
+    /// Returns `true` iff this index stores vectors from the exact `(model, dim)` space.
+    pub fn is_compatible_space(&self, model: &str, dim: usize) -> bool {
+        let m = model.trim();
+        !m.is_empty() && self.dim == dim && self.model == m
+    }
+
+    /// Model-checked two-stage ANN search. Rejects cross-model or mismatched-dimension queries.
+    pub fn search_candidates_for_space(
+        &self,
+        model: &str,
+        query: &[f32],
+        top_k: usize,
+        oversample: usize,
+    ) -> anyhow::Result<Vec<(AnnKey, f32)>> {
+        anyhow::ensure!(
+            self.is_compatible_space(model, query.len()),
+            "RAM ANN vector space mismatch: index=({}, {}), query=({}, {})",
+            self.model,
+            self.dim,
+            model.trim(),
+            query.len()
+        );
+        Ok(self.search_candidates(query, top_k, oversample))
+    }
+
     /// Two-stage ANN search returning up to `max(top_k, oversample)` `(AnnKey, approx_cosine)`
     /// candidates sorted descending by Stage B Int8 cosine similarity.
     pub fn search_candidates(

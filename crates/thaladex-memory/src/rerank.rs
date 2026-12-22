@@ -43,30 +43,434 @@ pub fn effective_rerank_limit(config: &Config, pool_len: usize, default_cap: usi
 /// Remove episode metadata wrappers whenever at least one active non-empty child
 /// fact from the same episode is already present in Stage-1 hits so wrappers
 /// neither waste rerank slots nor consume per-episode packing budget.
-pub fn prune_episode_stubs_with_facts(mem_hits: &mut Vec<Value>, as_of: Option<&str>) {
-    let episodes_with_facts: HashSet<i64> = mem_hits
-        .iter()
-        .filter(|h| {
-            let is_fact = h.get("record_type").and_then(Value::as_str) == Some("fact");
-            let superseded = h.get("status").and_then(Value::as_str) == Some("superseded")
-                && as_of.is_none();
-            let non_empty = h
-                .get("excerpt")
-                .and_then(Value::as_str)
-                .is_some_and(|s| !s.trim().is_empty());
-            is_fact && !superseded && non_empty
-        })
-        .filter_map(|h| h.get("episode_id").and_then(Value::as_i64))
+fn clause_has_exception_cue(clause: &str) -> bool {
+    let lower = clause.to_ascii_lowercase();
+    const PHRASES: &[&str] = &[
+        "only if",
+        "only when",
+        "only for",
+        "do not",
+        "don't",
+        "does not",
+        "doesn't",
+        "carve-out",
+        "carve out",
+        "other than",
+        "apart from",
+        "subject to",
+    ];
+    if PHRASES.iter().any(|p| lower.contains(p)) {
+        return true;
+    }
+    const WORDS: &[&str] = &[
+        "except",
+        "unless",
+        "excluding",
+        "exclude",
+        "excluded",
+        "not",
+        "never",
+        "without",
+        "however",
+        "but",
+        "caveat",
+        "override",
+        "exempt", "exemption", "exemptions",
+        "prohibited",
+        "forbidden",
+        "cannot",
+        "cant",
+        "no",
+        "non",
+    ];
+    lower
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .any(|w| WORDS.contains(&w))
+}
+
+/// Strip a leading synthetic `[Chunk k/N]` framing marker if present.
+fn strip_chunk_framing(text: &str) -> (bool, &str) {
+    let trimmed = text.trim_start();
+    if let Some(rest) = trimmed.strip_prefix("[Chunk ") {
+        if let Some(end) = rest.find(']') {
+            let inner = &rest[..end];
+            if let Some((k, n)) = inner.split_once('/') {
+                if !k.is_empty()
+                    && !n.is_empty()
+                    && k.bytes().all(|b| b.is_ascii_digit())
+                    && n.bytes().all(|b| b.is_ascii_digit())
+                {
+                    return (true, rest[end + 1..].trim_start());
+                }
+            }
+        }
+    }
+    (false, text)
+}
+
+/// Guard speaker-prefix cue extraction against mid-sentence or metadata date fragments.
+fn extract_genuine_speaker_cue(body: &str) -> Option<String> {
+    let first_line = body.lines().next()?.trim();
+    let (raw_prefix, _) = first_line.split_once(": ")?;
+    let prefix = raw_prefix.trim();
+    if prefix.is_empty() || prefix.len() > 48 || prefix.contains('\n') {
+        return None;
+    }
+    // Reject obvious date/metadata fragments that end with a preposition.
+    let lower = prefix.to_ascii_lowercase();
+    const PREP_TAILS: &[&str] = &[
+        " on", " at", " by", " in", " to", " of", " for", " from", " with",
+    ];
+    if PREP_TAILS.iter().any(|p| lower.ends_with(p)) {
+        return None;
+    }
+    // Reject multi-word lowercase fragments produced by mid-word sliding-window cuts.
+    let starts_lower = prefix.chars().next().is_some_and(|c| c.is_ascii_lowercase());
+    if starts_lower && prefix.split_whitespace().count() >= 2 {
+        return None;
+    }
+    Some(lower)
+}
+
+fn token_jaccard_alnum(a: &str, b: &str) -> f64 {
+    let ta: HashSet<String> = a
+        .to_ascii_lowercase()
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .filter(|w| w.len() >= 2)
+        .map(str::to_string)
         .collect();
-    if !episodes_with_facts.is_empty() {
-        mem_hits.retain(|h| {
+    let tb: HashSet<String> = b
+        .to_ascii_lowercase()
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .filter(|w| w.len() >= 2)
+        .map(str::to_string)
+        .collect();
+    let union = ta.union(&tb).count();
+    if union == 0 {
+        return 1.0;
+    }
+    ta.intersection(&tb).count() as f64 / union as f64
+}
+
+fn extract_discriminators(text: &str) -> (HashSet<String>, HashSet<String>) {
+    let (_, body) = strip_chunk_framing(text);
+    let lower = body.to_ascii_lowercase();
+    let mut nums: HashSet<String> = HashSet::new();
+    let mut cues: HashSet<String> = HashSet::new();
+    const CUE_WORDS: &[&str] = &[
+        "except", "unless", "excluding", "exclude", "excluded", "not", "never",
+        "without", "only", "no", "non", "prohibited", "forbidden", "cannot",
+        "exempt", "however", "but", "before", "after", "until", "from",
+    ];
+    for tok in lower.split(|c: char| !c.is_ascii_alphanumeric()) {
+        if tok.is_empty() {
+            continue;
+        }
+        if tok.chars().any(|c| c.is_ascii_digit()) {
+            nums.insert(tok.to_string());
+        }
+        if CUE_WORDS.contains(&tok) {
+            cues.insert(tok.to_string());
+        }
+    }
+    // Preserve signs, units, single-letter identifiers, flags and explicit speakers.
+    let mut after_number = false;
+    for t in lower.split_whitespace() {
+        let token = t.trim_matches(['.',',',';',':']);
+        if token.chars().any(|c| c.is_ascii_digit()) {
+            nums.insert(token.to_string());
+            after_number = true;
+        } else {
+            if (after_number && matches!(token, "s"|"ms"|"us"|"h"|"g"|"kg"|"mb"|"mib"|"gb"|"gib"|"kb"|"kib"|"km"|"m"|"cm"))
+                || (token.len()==1 && token!="a" && token!="i") || token.starts_with("--") {
+                cues.insert(token.to_string());
+            }
+            after_number = false;
+        }
+    }
+    if let Some(speaker) = extract_genuine_speaker_cue(body) {
+        cues.insert(speaker);
+    }
+    (nums, cues)
+}
+
+/// D5: Return true when two non-identical texts carry distinct numeric, unit,
+/// or polarity/exception discriminators so Jaccard dedup will not collapse them.
+pub fn has_distinct_discriminator(a: &str, b: &str) -> bool {
+    let (is_chunk_a, body_a) = strip_chunk_framing(a);
+    let (is_chunk_b, body_b) = strip_chunk_framing(b);
+    let (na, ca) = extract_discriminators(body_a);
+    let (nb, cb) = extract_discriminators(body_b);
+    if na == nb && ca == cb {
+        return false;
+    }
+    // For pairs of sliding-window `[Chunk k/N]` segments with >= 3 non-empty lines,
+    // skip truncated first/last boundary lines ONLY when interior similarity >= 0.85.
+    if is_chunk_a && is_chunk_b {
+        let la: Vec<&str> = body_a.lines().filter(|l| !l.trim().is_empty()).collect();
+        let lb: Vec<&str> = body_b.lines().filter(|l| !l.trim().is_empty()).collect();
+        if la.len() >= 3 && lb.len() >= 3 {
+            let int_a = la[1..la.len() - 1].join("\n");
+            let int_b = lb[1..lb.len() - 1].join("\n");
+            if token_jaccard_alnum(&int_a, &int_b) >= 0.85 {
+                let (ina, ica) = extract_discriminators(&int_a);
+                let (inb, icb) = extract_discriminators(&int_b);
+                return ina != inb || ica != icb;
+            }
+        }
+    }
+    true
+}
+
+fn clause_has_header_or_digit_cue(clause: &str) -> bool {
+    let trimmed = clause.trim();
+    if (trimmed.starts_with('[') && trimmed.ends_with(']')) || trimmed.starts_with('#') {
+        return true;
+    }
+    trimmed
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .any(|tok| !tok.is_empty() && tok.chars().any(|c| c.is_ascii_digit()))
+}
+
+fn is_uuid_or_hex_id_token(raw: &str) -> bool {
+    let trimmed = raw.trim_matches(|c: char| !c.is_ascii_alphanumeric() && c != '-');
+    let parts: Vec<&str> = trimmed.split('-').collect();
+    if parts.len() == 5
+        && parts.iter().map(|s| s.len()).eq([8, 4, 4, 4, 12])
+        && parts
+            .iter()
+            .all(|s| s.bytes().all(|b| b.is_ascii_hexdigit()))
+        && trimmed.bytes().any(|b| b.is_ascii_digit())
+    {
+        return true;
+    }
+    trimmed.len() >= 8
+        && trimmed.bytes().all(|b| b.is_ascii_hexdigit())
+        && trimmed.bytes().any(|b| b.is_ascii_digit())
+        && trimmed.bytes().any(|b| b.is_ascii_alphabetic())
+}
+
+fn is_bare_index_range_or_fraction(tok: &str) -> bool {
+    if tok.is_empty() {
+        return false;
+    }
+    if tok.bytes().all(|b| b.is_ascii_digit()) {
+        return true;
+    }
+    if let Some((a, b)) = tok.split_once('-').or_else(|| tok.split_once('/')) {
+        return !a.is_empty()
+            && !b.is_empty()
+            && a.bytes().all(|c| c.is_ascii_digit())
+            && b.bytes().all(|c| c.is_ascii_digit());
+    }
+    false
+}
+
+/// Return true strictly for detached opaque-ID container wrapper clauses
+/// (e.g. "Context partition 1-3 for task <uuid>." or "Batch 1 for job <hex>.")
+/// so genuine numeric policy clauses, dates, decimals, durations, headers, and
+/// exception clauses are preserved with zero regression versus 079e58b.
+fn is_opaque_id_wrapper_clause(clause: &str) -> bool {
+    let trimmed = clause.trim();
+    if trimmed.is_empty()
+        || (trimmed.starts_with('[') && trimmed.ends_with(']'))
+        || trimmed.starts_with('#')
+    {
+        return false;
+    }
+    let mut saw_opaque_id = false;
+    let mut saw_label = false;
+    for raw in trimmed.split_whitespace() {
+        let tok = raw.trim_matches(|c: char| !c.is_ascii_alphanumeric() && c != '-' && c != '/');
+        if tok.is_empty() {
+            return false;
+        }
+        if is_uuid_or_hex_id_token(tok) {
+            saw_opaque_id = true;
+            continue;
+        }
+        if is_bare_index_range_or_fraction(tok) {
+            continue;
+        }
+        let lower = tok.to_ascii_lowercase();
+        if matches!(
+            lower.as_str(),
+            "context"
+                | "partition"
+                | "batch"
+                | "part"
+                | "shard"
+                | "chunk"
+                | "export"
+                | "record"
+                | "item"
+                | "doc"
+                | "document"
+                | "task"
+                | "job"
+                | "for"
+                | "of"
+                | "in"
+                | "to"
+                | "from"
+                | "the"
+                | "a"
+                | "an"
+                | "id"
+                | "ref"
+        ) {
+            saw_label = true;
+            continue;
+        }
+        // Any other token (date, unit, duration, currency, policy word, decimal, etc.)
+        // prevents wrapper classification so real parent clauses stay intact.
+        return false;
+    }
+    saw_opaque_id && saw_label
+}
+
+fn extract_uncovered_exception_clauses(parent_text: &str, child_texts: &[String]) -> Option<String> {
+    let child_union = child_texts.join(" ").to_ascii_lowercase();
+    let child_tokens: HashSet<String> = child_union
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .filter(|t| !t.is_empty() && (t.len() >= 2 || t.chars().any(|c| c.is_ascii_digit())) && !is_heuristic_stopword(t))
+        .map(str::to_string)
+        .collect();
+    let mut kept_clauses: Vec<String> = Vec::new();
+    let first_line_hdr = if parent_text.contains('\n') {
+        let fl = parent_text.lines().next().unwrap_or("").trim();
+        let lower = fl.to_ascii_lowercase();
+        if !fl.is_empty()
+            && fl.len() <= 120
+            && ((fl.starts_with('[') && fl.ends_with(']'))
+                || fl.starts_with('#')
+                || lower.starts_with("session ")
+                || lower.starts_with("date:")
+                || lower.starts_with("note "))
+        {
+            Some(fl)
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+    for raw_clause in parent_text.lines() {
+        if let Some(hdr) = first_line_hdr
+            && raw_clause.trim() == hdr
+        {
+            continue;
+        }
+        let clause = raw_clause.trim();
+        if clause.is_empty() {
+            continue;
+        }
+        let is_exc = clause_has_exception_cue(clause);
+        let is_hdr_or_num =
+            !is_opaque_id_wrapper_clause(clause) && clause_has_header_or_digit_cue(clause);
+        if !is_exc && !is_hdr_or_num {
+            continue;
+        }
+        let clause_lc = clause.to_ascii_lowercase();
+        if child_union.contains(&clause_lc) {
+            continue;
+        }
+        let clause_tokens: Vec<String> = clause_lc
+            .split(|c: char| !c.is_ascii_alphanumeric())
+            .filter(|t| !t.is_empty() && (t.len() >= 2 || t.chars().any(|c| c.is_ascii_digit())) && !is_heuristic_stopword(t))
+            .map(str::to_string)
+            .collect();
+        let has_uncovered_token = clause_tokens
+            .iter()
+            .any(|t| !child_tokens.contains(t));
+        if has_uncovered_token {
+            kept_clauses.push(clause.to_owned());
+        }
+    }
+    if kept_clauses.is_empty() {
+        None
+    } else {
+        Some(kept_clauses.join(" "))
+    }
+}
+
+pub fn prune_episode_stubs_with_facts(mem_hits: &mut Vec<Value>, as_of: Option<&str>) {
+    let blocked = mem_hits.iter().filter(|h| as_of.is_none()
+        && h["record_type"]=="fact" && h["status"]=="superseded")
+        .filter_map(|h| h["episode_id"].as_i64()).collect();
+    prune_episode_stubs_with_facts_and_exceptions(mem_hits, as_of, &blocked);
+}
+
+pub fn prune_episode_stubs_with_facts_and_exceptions(
+    mem_hits: &mut Vec<Value>,
+    as_of: Option<&str>,
+    blocked_episodes: &HashSet<i64>,
+) {
+    let mut episode_facts: std::collections::HashMap<i64, Vec<String>> =
+        std::collections::HashMap::new();
+    let mut max_child_score_by_ep: std::collections::HashMap<i64, f64> =
+        std::collections::HashMap::new();
+    for h in mem_hits.iter() {
+        let is_fact = h.get("record_type").and_then(Value::as_str) == Some("fact");
+        let superseded = h.get("status").and_then(Value::as_str) == Some("superseded")
+            && as_of.is_none();
+        if is_fact
+            && !superseded
+            && let Some(eid) = h.get("episode_id").and_then(Value::as_i64)
+            && let Some(excerpt) = h.get("excerpt").and_then(Value::as_str)
+            && !excerpt.trim().is_empty()
+        {
+            episode_facts
+                .entry(eid)
+                .or_default()
+                .push(excerpt.to_string());
+            if let Some(sc) = h.get("score").and_then(Value::as_f64) {
+                let entry = max_child_score_by_ep.entry(eid).or_insert(0.0);
+                if sc > *entry {
+                    *entry = sc;
+                }
+            }
+        }
+    }
+    if !episode_facts.is_empty() || !blocked_episodes.is_empty() {
+        let mut kept: Vec<Value> = Vec::with_capacity(mem_hits.len());
+        for mut h in mem_hits.drain(..) {
             if h.get("record_type").and_then(Value::as_str) == Some("episode")
                 && let Some(eid) = h.get("id").and_then(Value::as_i64)
             {
-                return !episodes_with_facts.contains(&eid);
+                // Never revive a superseded/retired/retracted child via its raw parent.
+                if blocked_episodes.contains(&eid) {
+                    continue;
+                }
+                if let Some(children) = episode_facts.get(&eid) {
+                    let parent_text = h
+                        .get("excerpt")
+                        .and_then(Value::as_str)
+                        .unwrap_or("");
+                    if children.len()==1 && let Some(rest) = parent_text.strip_prefix(&children[0])
+                        && rest.starts_with(char::is_whitespace) && !rest.trim().is_empty() {
+                        h["excerpt"]=json!(rest.trim());
+                        h["partial_parent_preserved"]=json!(true);
+                        kept.push(h);
+                    } else if let Some(exc_span) = extract_uncovered_exception_clauses(parent_text, children) {
+                        if let Some(obj) = h.as_object_mut() {
+                            obj.insert("excerpt".into(), Value::String(exc_span));
+                            obj.insert("exception_preserved".into(), Value::Bool(true));
+                            if let Some(&csc) = max_child_score_by_ep.get(&eid) {
+                                let cur = obj.get("score").and_then(Value::as_f64).unwrap_or(0.0);
+                                if cur < csc * 0.95 {
+                                    obj.insert("score".into(), serde_json::json!(csc * 0.95));
+                                }
+                            }
+                        }
+                        kept.push(h);
+                    }
+                    continue;
+                }
             }
-            true
-        });
+            kept.push(h);
+        }
+        *mem_hits = kept;
     }
 }
 
@@ -528,6 +932,11 @@ pub fn rerank_documents_with_mode(
     top_n: usize,
     mode_override: Option<RerankMode>,
 ) -> Option<Vec<RerankCandidate>> {
+    dispatch_traced(config,query,documents,top_n,mode_override,&mut "not_requested")
+}
+
+fn dispatch_traced(config:&Config,query:&str,documents:&[String],top_n:usize,
+    mode_override:Option<RerankMode>, external:&mut &'static str) -> Option<Vec<RerankCandidate>> {
     if query.trim().is_empty() || documents.is_empty() || top_n == 0 {
         return None;
     }
@@ -547,15 +956,18 @@ pub fn rerank_documents_with_mode(
             let ranked = rust_heuristic_rerank(query, documents, top_n);
             (!ranked.is_empty()).then_some(ranked)
         }
-        RerankMode::External => rerank_documents(
+        RerankMode::External => {
+            *external="attempted";
+            rerank_documents(
             config,
             config.rerank_endpoint.as_deref(),
             model,
             query,
             documents,
             top_n,
-        ),
+        )},
         RerankMode::Combined => {
+            *external="attempted";
             let mut rust_ranked = rust_heuristic_rerank(query, documents, documents.len());
             if rust_ranked.is_empty() {
                 return rerank_documents(
@@ -572,6 +984,7 @@ pub fn rerank_documents_with_mode(
             {
                 let observed = rust_ranked[0].score - rust_ranked[1].score;
                 if observed >= margin {
+                    *external="skipped_margin";
                     RERANK_CONDITIONAL_SKIPPED.fetch_add(1, Ordering::Relaxed);
                     crate::log::info(
                         "rerank",
@@ -603,6 +1016,7 @@ pub fn rerank_documents_with_mode(
                 let fused = fuse_rust_and_external(documents.len(), &rust_ranked, &ext_ranked, top_n);
                 (!fused.is_empty()).then_some(fused)
             } else {
+                *external="fallback";
                 // Fail open to RustHeuristic when external reranker is unconfigured or offline.
                 rust_ranked.truncate(top_n.min(documents.len()));
                 Some(rust_ranked)
@@ -629,6 +1043,11 @@ pub fn rerank_and_blend_memory_hits_with_mode(
     mem_hits: Vec<Value>,
     mode_override: Option<RerankMode>,
 ) -> (Vec<Value>, bool) {
+    blend_traced(config,query,mem_hits,mode_override,&mut "not_requested")
+}
+
+pub(crate) fn blend_traced(config:&Config,query:&str,mem_hits:Vec<Value>,
+    mode_override:Option<RerankMode>,external:&mut &'static str) -> (Vec<Value>,bool) {
     let mode = config.effective_rerank_mode(mode_override);
     if mode == RerankMode::Off || config.rerank_blend_weight() <= 0.0 || mem_hits.len() <= 1 {
         return (mem_hits, false);
@@ -655,12 +1074,14 @@ pub fn rerank_and_blend_memory_hits_with_mode(
         .collect();
     let doc_count = docs.len();
     if let Some(ranked) =
-        rerank_documents_with_mode(config, query, &docs, doc_count, mode_override)
+        dispatch_traced(config, query, &docs, doc_count, mode_override, external)
     {
+        if *external=="attempted" { *external="scored"; }
         let blended =
             crate::memory::blend_rerank_scores(mem_hits, &ranked, config.rerank_blend_weight());
         (blended, true)
     } else {
+        if *external=="attempted" { *external="fallback"; }
         (mem_hits, false)
     }
 }

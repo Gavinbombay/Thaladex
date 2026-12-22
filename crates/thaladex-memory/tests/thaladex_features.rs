@@ -1622,7 +1622,8 @@ fn v03_ui_observatory_and_folio_security_and_wiring() {
         .unwrap()
         .json()
         .unwrap();
-    assert_eq!(verify["ok"], true);
+    assert_eq!(verify["ok"], false);
+    assert_eq!(verify["status"], "empty");
 
     let ep = client
         .post(format!("{base}/v1/memory/episodes"))

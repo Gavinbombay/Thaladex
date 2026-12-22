@@ -1,0 +1,21 @@
+# Thaladex v0.6.0 Standalone Pure-Rust Systemd Configuration Template
+# Install to /etc/thaladex-memory/config.toml (mode 0640, root:thaladex-memory).
+# Uses pure-Rust Stage-2 heuristic reranking; no Cadence reranker sidecar required.
+# For the selected Combined release profile, use deploy/thaladex-memory.toml.example.
+
+vault_root = "/var/lib/thaladex-memory/vault"
+state_root = "/var/lib/thaladex-memory/state"
+endpoints = []
+# Optional local embeddings endpoint:
+# endpoints = ["http://127.0.0.1:18610/v1/embeddings"]
+# api_key_env = "NE_TOKEN"
+model = "bge-small-en-v1.5"
+rerank_mode = "rust_heuristic"
+rerank_candidates = 32
+rerank_blend_weight = 0.65
+length_penalty_mode = "legacy_v032"
+default_pack_format = "compact"
+compile_cache_entries = 64
+bind = "127.0.0.1:18640"
+timeout_ms = 30000
+hourly_seconds = 3600

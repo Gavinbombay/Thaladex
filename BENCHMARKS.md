@@ -19,6 +19,50 @@ This document publishes Thaladex's reproducible retrieval-quality, scale, end-to
 - **v0.4.0 Workspace Rust Tests**: **`185 passed, 0 failed, 3 ignored`** (up from `178` in v0.3), `0` clippy warnings (`-D warnings`), `#![forbid(unsafe_code)]` (the ignored tests are heavy opt-in release stress benchmarks such as the 1M x 384d disk ANN run)
 - **v0.2 baseline**: `124 passed, 0 failed, 2 ignored` (`51` unit + `60` integration + `5` production chaos + `8` feature tests)
 
+## 2.0-v0.6 v0.6.0 Release Benchmarks & Live Qualification
+
+All `v0.6.0` Combined-mode (`rerank_mode = "combined"`, `rerank_conditional_margin = 0.15`) comparisons run matched `Qwen3-30B-A3B` evaluations with strict zero KV-cache reuse against production `v0.5.1`. Hardened `v0.6.0` (`46d49e1`) verified **`182/182` byte-identical compiled-context parity** against frozen `b7c67480`, carrying forward the memory benchmark results without drift.
+
+![Thaladex v0.6.0 Combined recall across LoCoMo, LongMemEval, and CL-Bench 27](docs/assets/github-v06-memory-benchmarks.png)
+
+![Thaladex v0.6.0 CL-Bench 27 criteria passed, reader tokens, and full task solves](docs/assets/github-v06-clbench-efficiency.png)
+
+![Thaladex v0.6.0 hardened live coding-agent finalizers: 16 of 16 passed with zero overflows](docs/assets/github-v06-coding-finalizers.png)
+
+### Combined Mode Memory Benchmarks (`v0.5.1` vs `v0.6.0`, `Qwen3-30B-A3B`)
+
+| Benchmark | Sample | `v0.5.1` Combined | `v0.6.0` Combined | Relative Change |
+| :--- | ---: | ---: | ---: | ---: |
+| **LoCoMo** | `93` questions | `56/93` (`60.22%`) | **`62/93` (`66.67%`)** | **`+10.71%`** |
+| **LongMemEval** | `60` questions | `30/60` (`50.00%`) | **`36/60` (`60.00%`)** | **`+20.00%`** |
+| **CL-Bench 27** (rubrics) | `376` rubrics | `276/376` (`73.40%`) | **`288/376` (`76.60%`)** | **`+4.35%`** |
+| **CL-Bench 27** (strict solves) | `27` tasks | `12/27` (`44.44%`) | `12/27` (`44.44%`) | Parity |
+| **CL-Bench 27** (reader tokens) | `27` tasks | `125,123` | **`107,911`** | **`-13.76%`** |
+
+### Compiled-Context Parity Proof (`b7c67480` vs Hardened `46d49e1`)
+
+| Suite | Checked | Byte-Identical | Diffs | Notes |
+| :--- | ---: | ---: | ---: | :--- |
+| `qa153` Combined (`LoCoMo` + `LongMemEval`) | `153` | **`153`** | `0` | `mean_chars = 8736.9` vs `8736.9` |
+| `CL-Bench 27` Combined | `27` | **`27`** | `0` | Exact match against frozen baseline |
+| `P3 705d4f79` (`72` chunks, budget `3200`) | `1` | **`1`** | `0` | `len = 7195`, `agg_len = 1812` |
+| `P3 d7c2ba0e` (`99` chunks, budget `3200`) | `1` | **`1`** | `0` | `len = 11225`, `agg_len = 3811` |
+| **Total** | **`182`** | **`182`** | **`0`** | **`100.0%` byte-identical** |
+
+### Live Coding-Agent Finalizers on Hardened `v0.6.0` (`46d49e1`, Echo RTX 3060 / Dual 3060+2070)
+
+All four finalizers ran with `0` KV reuse, `0` context overflows, live withdrawal enforcement active (`oc_same_store_withdrawal` on all 3 OpenCode arms and `robust-concurrent-version` on Devstral), and zero relaxed HTTP protections:
+
+| Configuration | Runtime / GPU | Tasks Passed | Verdict | Elapsed (s) | Calls (Bad Cache / Erase) |
+| :--- | :--- | ---: | :--- | ---: | ---: |
+| `Gemma-4-12B-Q5_K_XL` (4K) | OpenCode / RTX 3060 | **`4/4`** | `VALID` | `79.17` | `8` (`0` / `0`) |
+| `Gemma-4-12B-Q5_K_XL` (8K) | OpenCode / RTX 3060 | **`4/4`** | `VALID` | `114.60` | `8` (`0` / `0`) |
+| `Qwen3-Coder-30B-A3B-IQ2_M` (8K) | OpenCode / RTX 3060 | **`4/4`** | `VALID` | `44.36` | `8` (`0` / `0`) |
+| `Devstral-Small-2-24B-IQ2_M` (8K) | LMX / Dual 3060+2070 | **`4/4`** | `VALID` | `1159.57` | `4` (`0` / `0`) |
+| **Total** | 4 arms | **`16/16`** | **`VALID`** | | **`28` (`0` / `0`)** |
+
+*Test suites & verification:* `364` passing Rust workspace tests (`0` failed, `3` ignored heavy/live-server tests), `39` passing exported context-proxy unit tests (`105` including full RC hardening suite), `10/10` proxy checkpoint `0700` layout tests, and `bwrap --unshare-net` security regression tests. Note: `n = 4` tasks per coding arm and carried-forward QA suites are reported honestly without overclaiming statistical significance on unseen domains.
+
 ## 2.0-v0.5 v0.5.0 Release Qualification Benchmarks
 
 All v0.5.0 end-to-end memory scores were evaluated under the exact same pinned judge (`Qwen3-30B-A3B-Instruct-2507-Q4_K_M`, FP16-KV) across LoCoMo (`93` QA), LongMemEval (`60` QA), and CL-bench-Life (`27` tasks, `376` rubrics) on the reference NUC + RTX 3060 12 GB rig. Workspace tests: **`221 passed, 0 failed, 3 ignored`** (`0` clippy warnings with `-D warnings`, `#![forbid(unsafe_code)]`).

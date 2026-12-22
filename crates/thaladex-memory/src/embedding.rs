@@ -198,6 +198,10 @@ impl Embedder {
         !self.config.endpoints.is_empty()
     }
 
+    pub fn model(&self) -> &str {
+        self.config.model.trim()
+    }
+
     /// Return the query vector cached from the most recent `embed_query` call on
     /// this instance if it matches `query`.
     pub fn cached_query_vector(&self, query: &str) -> Option<Vec<f32>> {

@@ -2798,6 +2798,7 @@ impl DeltaOverlay {
 pub struct DiskSegmentStore {
     max_ram_bytes: usize,
     dim: Option<u32>,
+    model: Option<String>,
     segments: Vec<DiskSegment>,
     delta: RwLock<Option<DeltaOverlay>>,
     last_search_ns: AtomicU64,
@@ -2811,12 +2812,86 @@ impl DiskSegmentStore {
         Self {
             max_ram_bytes,
             dim: None,
+            model: None,
             segments: Vec::new(),
             delta: RwLock::new(None),
             last_search_ns: AtomicU64::new(0),
             disk_reads_exact: AtomicU64::new(0),
             total_searches: AtomicU64::new(0),
         }
+    }
+
+    /// Bind this disk store to a specific embedding model. Rejects changing to a
+    /// different model once bound so segments and delta overlays never mix spaces.
+    pub fn set_model(&mut self, model: impl Into<String>) -> Result<()> {
+        let m = model.into();
+        let trimmed = m.trim();
+        if trimmed.is_empty() {
+            return Err(anyhow!("disk store model must not be empty"));
+        }
+        if let Some(existing) = self.model.as_deref()
+            && existing != trimmed
+        {
+            return Err(anyhow!(
+                "disk store model mismatch: bound to '{existing}', cannot rebind to '{trimmed}'"
+            ));
+        }
+        self.model = Some(trimmed.to_string());
+        Ok(())
+    }
+
+    pub fn model(&self) -> Option<&str> {
+        self.model.as_deref()
+    }
+
+    /// Model-checked delta upsert: guarantees delta vectors belong to the same
+    /// embedding model space as the disk segments.
+    pub fn upsert_delta_for_model(
+        &mut self,
+        model: &str,
+        record_id: i64,
+        vec: &[f32],
+        record_type: u8,
+    ) -> Result<()> {
+        let trimmed = model.trim();
+        if trimmed.is_empty() {
+            return Err(anyhow!("delta vector model must not be empty"));
+        }
+        if let Some(existing) = self.model.as_deref() {
+            if existing != trimmed {
+                return Err(anyhow!(
+                    "delta vector model '{trimmed}' does not match store model '{existing}'"
+                ));
+            }
+        } else {
+            self.model = Some(trimmed.to_string());
+        }
+        self.upsert_delta(record_id, vec, record_type)
+    }
+
+    /// Model-checked search across all loaded `.tseg` segments and delta overlay.
+    pub fn search_with_params_for_model(
+        &self,
+        model: &str,
+        query: &[f32],
+        top_k: usize,
+        params: DiskSearchParams,
+    ) -> Result<Vec<DiskSearchHit>> {
+        let trimmed = model.trim();
+        if trimmed.is_empty() {
+            return Err(anyhow!("query model must not be empty for disk ANN search"));
+        }
+        let Some(bound) = self.model.as_deref() else {
+            return Err(anyhow!(
+                "disk store has no bound model; refusing unverified search for '{trimmed}'"
+            ));
+        };
+        if bound != trimmed {
+            return Err(anyhow!(
+                "disk ANN model mismatch: store='{bound}', query='{trimmed}'"
+            ));
+        }
+        self.search_with_params(query, top_k, params)
     }
 
     /// Open all `*.tseg` segments in `dir` (sorted by filename), enforcing total `max_ram_bytes`.
@@ -2964,8 +3039,9 @@ impl DiskSegmentStore {
                 .delta
                 .write()
                 .map_err(|_| anyhow!("delta lock poisoned"))?;
+            let overlay_model = self.model.clone().unwrap_or_else(|| "delta".to_string());
             let overlay = guard.get_or_insert_with(|| DeltaOverlay {
-                index: AnnIndex::new(dim, "delta".to_string()),
+                index: AnnIndex::new(dim, overlay_model),
                 record_type,
                 exact_vecs: HashMap::new(),
                 tombstones: HashSet::new(),

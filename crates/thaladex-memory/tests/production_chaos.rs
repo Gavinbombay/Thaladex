@@ -423,7 +423,7 @@ fn concurrent_read_write_consolidate_hammer_zero_errors() {
         let corpus = format!("chaos_w{worker_id:02}");
         let body: Value = client
             .get(format!(
-                "{base}/v1/memory/facts?layer=agent_memory&corpus={corpus}&limit=500"
+                "{base}/v1/memory/facts?layer=agent_memory&corpus={corpus}&include_historical=true&limit=500"
             ))
             .send()
             .expect("list facts")

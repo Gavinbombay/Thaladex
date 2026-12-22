@@ -4,7 +4,7 @@ use crate::{
     embedding::{Embedder, QueryBusy},
     index, mcp,
     memory::{
-        BatchIngestRequest, MemoryStore, NewEpisode, NewFact, UpsertMemoryBlock,
+        BatchIngestRequest, MemoryStore, NewFact, UpsertMemoryBlock,
         is_redaction_blocked, is_version_conflict,
     },
     scenes::{self, NewForesightState, RecordTrajectoryRequest},
@@ -40,6 +40,86 @@ struct Limits {
 fn error(status: StatusCode) -> Response {
     (status, Json(json!({"error":"Unable to complete request"}))).into_response()
 }
+
+/// F14: consistent permanent (400/409) vs retryable (503) vs internal (500) HTTP error mapping.
+fn classify_store_error(err: &anyhow::Error) -> StatusCode {
+    if err.is::<index::BuildBusy>() || err.is::<QueryBusy>() {
+        return StatusCode::SERVICE_UNAVAILABLE;
+    }
+    if is_version_conflict(err).is_some() {
+        return StatusCode::CONFLICT;
+    }
+    if is_redaction_blocked(err).is_some() {
+        return StatusCode::BAD_REQUEST;
+    }
+    for cause in err.chain() {
+        if let Some(sql_err) = cause.downcast_ref::<rusqlite::Error>() {
+            match sql_err {
+                rusqlite::Error::SqliteFailure(ffi_err, _)
+                    if matches!(
+                        ffi_err.code,
+                        rusqlite::ErrorCode::DatabaseBusy
+                            | rusqlite::ErrorCode::DatabaseLocked
+                            | rusqlite::ErrorCode::SystemIoFailure
+                    ) =>
+                {
+                    return StatusCode::SERVICE_UNAVAILABLE;
+                }
+                _ => return StatusCode::INTERNAL_SERVER_ERROR,
+            }
+        }
+        if let Some(io_err) = cause.downcast_ref::<std::io::Error>() {
+            if io_err.raw_os_error() == Some(18) {
+                return StatusCode::BAD_REQUEST;
+            }
+            return match io_err.kind() {
+                std::io::ErrorKind::NotFound => StatusCode::NOT_FOUND,
+                std::io::ErrorKind::InvalidInput
+                | std::io::ErrorKind::InvalidData
+                | std::io::ErrorKind::PermissionDenied => StatusCode::BAD_REQUEST,
+                std::io::ErrorKind::WouldBlock
+                | std::io::ErrorKind::TimedOut
+                | std::io::ErrorKind::Interrupted => StatusCode::SERVICE_UNAVAILABLE,
+                _ => StatusCode::INTERNAL_SERVER_ERROR,
+            };
+        }
+    }
+    let msg = err.to_string();
+    let lower = msg.to_ascii_lowercase();
+    if lower.contains("redaction_blocked") {
+        return StatusCode::BAD_REQUEST;
+    }
+    if lower.contains("no such file") {
+        return StatusCode::NOT_FOUND;
+    }
+    if lower.contains("database is locked")
+        || lower.contains("database table is locked")
+        || lower.contains("busy")
+        || lower.contains("retry")
+    {
+        return StatusCode::SERVICE_UNAVAILABLE;
+    }
+    if lower.contains("invalid")
+        || lower.contains("must not be empty")
+        || lower.contains("provide a source reference")
+        || lower.contains("unsupported_")
+        || lower.contains("not found")
+        || lower.contains("conflict:")
+        || lower.contains("redaction_blocked")
+        || lower.contains("exceeds")
+        || lower.contains("required")
+        || lower.contains("expected ")
+        || lower.contains("escape")
+        || lower.contains("outside")
+        || lower.contains("must be")
+        || lower.contains("path ")
+        || lower.contains("markdown")
+        || lower.contains("relative")
+    {
+        return StatusCode::BAD_REQUEST;
+    }
+    StatusCode::INTERNAL_SERVER_ERROR
+}
 async fn run(config: Shared, permit: WorkPermit, name: &'static str, args: Value) -> Response {
     match tokio::task::spawn_blocking(move || {
         let _permit = permit;
@@ -48,12 +128,14 @@ async fn run(config: Shared, permit: WorkPermit, name: &'static str, args: Value
     .await
     {
         Ok(Ok(v)) => Json(v).into_response(),
-        Ok(Err(err)) if err.is::<index::BuildBusy>() || err.is::<QueryBusy>() => {
-            error(StatusCode::SERVICE_UNAVAILABLE)
+        Ok(Err(err)) => {
+            let status = classify_store_error(&err);
+            crate::log::error("http", format_args!("HTTP operation failed ({status}): {err:?}"));
+            error(status)
         }
-        outcome => {
-            crate::log::error("http", format_args!("HTTP operation failed: {outcome:?}"));
-            error(StatusCode::BAD_REQUEST)
+        Err(join_err) => {
+            crate::log::error("http", format_args!("HTTP operation join failed: {join_err:?}"));
+            error(StatusCode::INTERNAL_SERVER_ERROR)
         }
     }
 }
@@ -195,12 +277,14 @@ async fn search(
     .await
     {
         Ok(Ok(v)) => Json(v).into_response(),
-        Ok(Err(err)) if err.is::<index::BuildBusy>() || err.is::<QueryBusy>() => {
-            error(StatusCode::SERVICE_UNAVAILABLE)
+        Ok(Err(err)) => {
+            let status = classify_store_error(&err);
+            crate::log::error("http", format_args!("HTTP search failed ({status}): {err:?}"));
+            error(status)
         }
-        outcome => {
-            crate::log::error("http", format_args!("HTTP search failed: {outcome:?}"));
-            error(StatusCode::BAD_REQUEST)
+        Err(join_err) => {
+            crate::log::error("http", format_args!("HTTP search join failed: {join_err:?}"));
+            error(StatusCode::INTERNAL_SERVER_ERROR)
         }
     }
 }
@@ -256,11 +340,56 @@ async fn memory_list_episodes(
     let limit = q.get("limit").and_then(|s| s.parse().ok()).unwrap_or(50);
     match tokio::task::spawn_blocking(move || {
         let _permit = permit;
-        MemoryStore::open(&config.state_root)?.list_episodes(layer.as_deref(), corpus.as_deref(), limit)
+        let store = MemoryStore::open(&config.state_root)?;
+        let episodes = store.list_episodes(layer.as_deref(), corpus.as_deref(), limit)?;
+        let total_count = store.count_active_episodes(layer.as_deref(), corpus.as_deref())?;
+        Ok::<_, anyhow::Error>((episodes, total_count))
     }).await {
-        Ok(Ok(episodes)) => Json(json!({"episodes": episodes})).into_response(),
-        _ => error(StatusCode::INTERNAL_SERVER_ERROR),
+        Ok(Ok((episodes, total_count))) => {
+            let truncated = total_count > episodes.len();
+            Json(json!({
+                "episodes": episodes,
+                "total_count": total_count,
+                "truncated": truncated,
+                "server_cap": 200
+            })).into_response()
+        }
+        Ok(Err(err)) => error(classify_store_error(&err)),
+        Err(_) => error(StatusCode::INTERNAL_SERVER_ERROR),
     }
+}
+
+async fn memory_episode_status(
+    State(config): State<Shared>,
+    Extension(permit): Extension<WorkPermit>,
+    Query(q): Query<std::collections::HashMap<String, String>>,
+) -> Response {
+    let Some(title_prefix) = q.get("title_prefix").filter(|s| !s.trim().is_empty()).cloned() else {
+        return error(StatusCode::BAD_REQUEST);
+    };
+    let layer = q.get("layer").filter(|s| !s.is_empty()).cloned();
+    let corpus = q.get("corpus").filter(|s| !s.is_empty()).cloned();
+    match tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        MemoryStore::open(&config.state_root)?.episode_status_by_prefix(
+            &title_prefix,
+            layer.as_deref(),
+            corpus.as_deref(),
+        )
+    }).await {
+        Ok(Ok(report)) => Json(report).into_response(),
+        Ok(Err(err)) => error(classify_store_error(&err)),
+        Err(_) => error(StatusCode::INTERNAL_SERVER_ERROR),
+    }
+}
+
+async fn memory_withdraw_source(
+    State(config): State<Shared>,
+    Extension(permit): Extension<WorkPermit>,
+    request: Request,
+) -> Response {
+    let expected_nonce = std::env::var("THALADEX_MANAGED_WITHDRAW_NONCE").ok();
+    memory_withdraw_source_with_nonce(config, permit, expected_nonce.as_deref(), request).await
 }
 
 async fn memory_add_episode(
@@ -277,18 +406,17 @@ async fn memory_add_episode(
         Err(_) => return error(StatusCode::BAD_REQUEST),
     };
     let extract = raw.get("extract").and_then(Value::as_bool).unwrap_or(false);
-    let req: NewEpisode = match serde_json::from_value(raw) {
-        Ok(v) => v,
-        Err(_) => return error(StatusCode::BAD_REQUEST),
-    };
     match tokio::task::spawn_blocking(move || {
         let _permit = permit;
-        mcp::add_episode_with_optional_extract(&config, &req, extract)
+        mcp::write_episode(&config, raw, extract, false)
     }).await {
         Ok(Ok(ep)) => (StatusCode::CREATED, Json(ep)).into_response(),
         Ok(Err(err)) => {
+            let msg = err.to_string();
             if let Some(blocked) = is_redaction_blocked(&err) {
                 (StatusCode::UNPROCESSABLE_ENTITY, Json(json!({"error":"REDACTION_BLOCKED","code":"REDACTION_BLOCKED","rule":blocked.rule}))).into_response()
+            } else if msg.contains("source_ref_tombstoned") {
+                (StatusCode::CONFLICT, Json(json!({"error": msg, "code": "SOURCE_REF_TOMBSTONED"}))).into_response()
             } else {
                 error(StatusCode::BAD_REQUEST)
             }
@@ -306,13 +434,24 @@ async fn memory_list_facts(
     let corpus = q.get("corpus").filter(|s| !s.is_empty()).cloned();
     let episode_id = q.get("episode_id").and_then(|s| s.parse().ok());
     let as_of = q.get("as_of").filter(|s| !s.is_empty()).cloned();
+    let include_historical = q
+        .get("include_historical")
+        .is_some_and(|v| matches!(v.as_str(), "1" | "true" | "yes"));
     let limit = q.get("limit").and_then(|s| s.parse().ok()).unwrap_or(100);
     match tokio::task::spawn_blocking(move || {
         let _permit = permit;
-        MemoryStore::open(&config.state_root)?.list_facts(layer.as_deref(), corpus.as_deref(), episode_id, as_of.as_deref(), limit)
+        MemoryStore::open(&config.state_root)?.list_facts_with_options(
+            layer.as_deref(),
+            corpus.as_deref(),
+            episode_id,
+            as_of.as_deref(),
+            include_historical,
+            limit,
+        )
     }).await {
         Ok(Ok(facts)) => Json(json!({"facts": facts})).into_response(),
-        _ => error(StatusCode::INTERNAL_SERVER_ERROR),
+        Ok(Err(err)) => error(classify_store_error(&err)),
+        Err(_) => error(StatusCode::INTERNAL_SERVER_ERROR),
     }
 }
 
@@ -357,6 +496,26 @@ struct ConsolidateRequest {
     apply: bool,
     #[serde(default)]
     compact_disk_ann: bool,
+    #[serde(default)]
+    safe: bool,
+    #[serde(default)]
+    preview_only: bool,
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct WithdrawSourceRequest {
+    #[serde(default)]
+    source_ref: Option<String>,
+    #[serde(default)]
+    producer_id: Option<String>,
+    #[serde(default)]
+    event_id: Option<String>,
+    #[serde(default)]
+    reason: Option<String>,
+    #[serde(default)]
+    layer: Option<String>,
+    #[serde(default)]
+    corpus: Option<String>,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -395,7 +554,7 @@ async fn memory_consolidate(
     .await
     {
         Ok(Ok(report)) => Json(report).into_response(),
-        Ok(Err(_)) => error(StatusCode::BAD_REQUEST),
+        Ok(Err(err)) => error(classify_store_error(&err)),
         Err(_) => error(StatusCode::INTERNAL_SERVER_ERROR),
     }
 }
@@ -419,17 +578,22 @@ async fn memory_sleep(
     };
     let layer = req.layer.filter(|s| !s.is_empty());
     let corpus = req.corpus.filter(|s| !s.is_empty());
-    let compact_disk_ann = req.compact_disk_ann;
+    let compact_disk_ann = req.compact_disk_ann && !req.preview_only;
+    let sleep_policy = crate::memory::SleepPolicy {
+        safe: req.safe,
+        preview_only: req.preview_only,
+    };
     match tokio::task::spawn_blocking(move || {
         let _permit = permit;
         let store = MemoryStore::open(&config.state_root)?;
         let embedder = Embedder::new(&config).ok();
-        let mut report = store.sleep_consolidate(
+        let mut report = store.sleep_consolidate_with_policy(
             &config,
             embedder.as_ref(),
             layer.as_deref(),
             corpus.as_deref(),
             req.apply,
+            sleep_policy,
         )?;
         if compact_disk_ann
             && report.get("disk_ann_compacted").is_none_or(Value::is_null)
@@ -448,7 +612,7 @@ async fn memory_sleep(
     .await
     {
         Ok(Ok(report)) => Json(report).into_response(),
-        Ok(Err(_)) => error(StatusCode::BAD_REQUEST),
+        Ok(Err(err)) => error(classify_store_error(&err)),
         Err(_) => error(StatusCode::INTERNAL_SERVER_ERROR),
     }
 }
@@ -497,7 +661,7 @@ async fn memory_ann_compact(
     .await
     {
         Ok(Ok(report)) => Json(report).into_response(),
-        Ok(Err(_)) => error(StatusCode::BAD_REQUEST),
+        Ok(Err(err)) => error(classify_store_error(&err)),
         Err(_) => error(StatusCode::INTERNAL_SERVER_ERROR),
     }
 }
@@ -517,7 +681,7 @@ async fn memory_list_blocks(
     .await
     {
         Ok(Ok(blocks)) => Json(json!({"blocks": blocks})).into_response(),
-        Ok(Err(_)) => error(StatusCode::BAD_REQUEST),
+        Ok(Err(err)) => error(classify_store_error(&err)),
         Err(_) => error(StatusCode::INTERNAL_SERVER_ERROR),
     }
 }
@@ -593,16 +757,106 @@ async fn memory_ingest_batch(
     {
         Ok(Ok(report)) => (StatusCode::CREATED, Json(report)).into_response(),
         Ok(Err(err)) => {
+            let msg = err.to_string();
             if let Some(blocked) = is_redaction_blocked(&err) {
                 (
                     StatusCode::UNPROCESSABLE_ENTITY,
                     Json(json!({"error":"REDACTION_BLOCKED","code":"REDACTION_BLOCKED","rule":blocked.rule})),
                 )
                     .into_response()
+            } else if msg.contains("event_identity_conflict") {
+                (
+                    StatusCode::CONFLICT,
+                    Json(json!({"error": msg, "code": "EVENT_IDENTITY_CONFLICT"})),
+                )
+                    .into_response()
+            } else if msg.contains("event_tombstoned") {
+                (
+                    StatusCode::CONFLICT,
+                    Json(json!({"error": msg, "code": "EVENT_TOMBSTONED"})),
+                )
+                    .into_response()
+            } else if msg.contains("source_ref_tombstoned") {
+                (
+                    StatusCode::CONFLICT,
+                    Json(json!({"error": msg, "code": "SOURCE_REF_TOMBSTONED"})),
+                )
+                    .into_response()
             } else {
                 error(StatusCode::BAD_REQUEST)
             }
         }
+        Err(_) => error(StatusCode::INTERNAL_SERVER_ERROR),
+    }
+}
+
+fn constant_time_eq(a: &[u8], b: &[u8]) -> bool {
+    if a.len() != b.len() {
+        return false;
+    }
+    let mut diff: u8 = 0;
+    for (&x, &y) in a.iter().zip(b.iter()) {
+        diff |= x ^ y;
+    }
+    diff == 0
+}
+
+fn check_managed_withdraw_nonce(
+    headers: &axum::http::HeaderMap,
+    expected: Option<&str>,
+) -> bool {
+    let Some(expected_nonce) = expected.filter(|s| !s.is_empty()) else {
+        return true;
+    };
+    let mut vals = headers.get_all("x-thaladex-withdraw-nonce").iter();
+    let Some(header_val) = vals.next() else {
+        return false;
+    };
+    if vals.next().is_some() {
+        return false;
+    }
+    let Ok(provided) = header_val.to_str() else {
+        return false;
+    };
+    if !provided.is_ascii() {
+        return false;
+    }
+    constant_time_eq(provided.as_bytes(), expected_nonce.as_bytes())
+}
+
+async fn memory_withdraw_source_with_nonce(
+    config: Shared,
+    permit: WorkPermit,
+    expected_nonce: Option<&str>,
+    request: Request,
+) -> Response {
+    if !check_managed_withdraw_nonce(request.headers(), expected_nonce) {
+        return error(StatusCode::FORBIDDEN);
+    }
+    let bytes = match to_bytes(request.into_body(), BODY_LIMIT).await {
+        Ok(b) => b,
+        Err(_) => return error(StatusCode::PAYLOAD_TOO_LARGE),
+    };
+    let req: WithdrawSourceRequest = match serde_json::from_slice(&bytes) {
+        Ok(v) => v,
+        Err(_) => return error(StatusCode::BAD_REQUEST),
+    };
+    match tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        let store = MemoryStore::open(&config.state_root)?;
+        store.withdraw_source_scoped(
+            req.source_ref.as_deref(),
+            req.producer_id.as_deref(),
+            req.event_id.as_deref(),
+            req.reason.as_deref(),
+            req.layer.as_deref(),
+            req.corpus.as_deref(),
+        )
+    })
+    .await
+    {
+        Ok(Ok(report)) => Json(report).into_response(),
+        Ok(Err(err)) => error(classify_store_error(&err)),
         Err(_) => error(StatusCode::INTERNAL_SERVER_ERROR),
     }
 }
@@ -706,7 +960,7 @@ async fn memory_scenes_list(
     .await
     {
         Ok(Ok(val)) => Json(val).into_response(),
-        Ok(Err(_)) => error(StatusCode::BAD_REQUEST),
+        Ok(Err(err)) => error(classify_store_error(&err)),
         Err(_) => error(StatusCode::INTERNAL_SERVER_ERROR),
     }
 }
@@ -803,7 +1057,7 @@ async fn memory_foresight_list(
     .await
     {
         Ok(Ok(val)) => Json(val).into_response(),
-        Ok(Err(_)) => error(StatusCode::BAD_REQUEST),
+        Ok(Err(err)) => error(classify_store_error(&err)),
         Err(_) => error(StatusCode::INTERNAL_SERVER_ERROR),
     }
 }
@@ -846,7 +1100,7 @@ async fn memory_foresight_expire(
     .await
     {
         Ok(Ok(val)) => Json(val).into_response(),
-        Ok(Err(_)) => error(StatusCode::BAD_REQUEST),
+        Ok(Err(err)) => error(classify_store_error(&err)),
         Err(_) => error(StatusCode::INTERNAL_SERVER_ERROR),
     }
 }
@@ -976,7 +1230,7 @@ async fn memory_trajectories_list(
     .await
     {
         Ok(Ok(val)) => Json(val).into_response(),
-        Ok(Err(_)) => error(StatusCode::BAD_REQUEST),
+        Ok(Err(err)) => error(classify_store_error(&err)),
         Err(_) => error(StatusCode::INTERNAL_SERVER_ERROR),
     }
 }
@@ -1029,6 +1283,13 @@ async fn context_compile(
         Ok(Err(err)) if err.is::<index::BuildBusy>() || err.is::<QueryBusy>() => {
             error(StatusCode::SERVICE_UNAVAILABLE)
         }
+        Ok(Err(err)) if err.to_string().contains("unsupported_temporal_mode") => {
+            (
+                StatusCode::BAD_REQUEST,
+                Json(json!({"error": err.to_string(), "code": "UNSUPPORTED_TEMPORAL_MODE"})),
+            )
+                .into_response()
+        }
         Ok(Err(err)) => {
             crate::log::error("http", format_args!("HTTP context compile failed: {err:#}"));
             error(StatusCode::BAD_REQUEST)
@@ -1038,12 +1299,13 @@ async fn context_compile(
 }
 
 async fn ledger_verify(
+    Query(check): Query<crate::ledger::Checkpoint>,
     State(config): State<Shared>,
     Extension(permit): Extension<WorkPermit>,
 ) -> Response {
     match tokio::task::spawn_blocking(move || {
         let _permit = permit;
-        MemoryStore::open(&config.state_root)?.verify_ledger()
+        check.verify(&MemoryStore::open(&config.state_root)?)
     })
     .await
     {
@@ -1135,12 +1397,15 @@ pub fn router(config: Config) -> anyhow::Result<Router> {
         .route("/v1/sync", post(rebuild))
         .route("/v1/memory/layers", get(memory_layers))
         .route("/v1/memory/episodes", get(memory_list_episodes).post(memory_add_episode))
+        .route("/v1/memory/episodes/status", get(memory_episode_status))
         .route("/v1/memory/facts", get(memory_list_facts).post(memory_add_fact))
         .route("/v1/memory/consolidate", post(memory_consolidate))
         .route("/v1/memory/sleep", post(memory_sleep))
         .route("/v1/memory/ann/compact", post(memory_ann_compact))
         .route("/v1/memory/blocks", get(memory_list_blocks).put(memory_set_block))
         .route("/v1/memory/ingest/batch", post(memory_ingest_batch))
+        .route("/v1/memory/episodes/batch", post(memory_ingest_batch))
+        .route("/v1/memory/withdraw", post(memory_withdraw_source))
         .route("/v1/memory/graph", get(memory_graph))
         .route("/v1/memory/scenes/rebuild", post(memory_scenes_rebuild))
         .route("/v1/memory/scenes", get(memory_scenes_list))
@@ -1166,35 +1431,72 @@ async fn accept_connection(
     Ok((stream, permit))
 }
 
+async fn shutdown_signal() {
+    let ctrl_c = async {
+        let _ = tokio::signal::ctrl_c().await;
+    };
+    #[cfg(unix)]
+    let terminate = async {
+        if let Ok(mut sig) = tokio::signal::unix::signal(tokio::signal::unix::SignalKind::terminate()) {
+            sig.recv().await;
+        } else {
+            std::future::pending::<()>().await;
+        }
+    };
+    #[cfg(not(unix))]
+    let terminate = std::future::pending::<()>();
+    tokio::select! {
+        _ = ctrl_c => {},
+        _ = terminate => {},
+    }
+}
+
 pub fn serve(config: Config) -> anyhow::Result<()> {
     config.validate()?;
+    // Do not advertise readiness until the store can open and migrations have committed.
+    // A bad schema or failed recovery must fail startup, not the first agent request.
+    drop(MemoryStore::open(&config.state_root)?);
+    let state_root = config.state_root.clone();
     let address = config.bind;
     let connections = Arc::new(Semaphore::new(config.max_http_connections));
     let header_timeout = Duration::from_secs(config.http_request_timeout_secs);
     let router = router(config)?;
-    tokio::runtime::Runtime::new()?.block_on(async move {
+    let res: anyhow::Result<()> = tokio::runtime::Runtime::new()?.block_on(async move {
         let listener = tokio::net::TcpListener::bind(address).await?;
+        let shutdown = shutdown_signal();
+        tokio::pin!(shutdown);
         loop {
-            // Acquire before accept so even connections that have not sent a
-            // request are bounded. Excess connections wait in the OS backlog.
-            let (stream, permit) = match accept_connection(&listener, connections.clone()).await {
-                Ok(connection) => connection,
-                Err(_) => {
-                    tokio::time::sleep(Duration::from_millis(100)).await;
-                    continue;
+            tokio::select! {
+                _ = &mut shutdown => {
+                    crate::log::info("http", format_args!("shutdown signal received; checkpointing SQLite WAL"));
+                    break;
                 }
-            };
-            let service = TowerToHyperService::new(router.clone());
-            tokio::spawn(async move {
-                let _permit = permit;
-                let _ = http1::Builder::new()
-                    .timer(TokioTimer::new())
-                    .header_read_timeout(header_timeout)
-                    .serve_connection(TokioIo::new(stream), service)
-                    .await;
-            });
+                accepted = accept_connection(&listener, connections.clone()) => {
+                    let (stream, permit) = match accepted {
+                        Ok(connection) => connection,
+                        Err(_) => {
+                            tokio::time::sleep(Duration::from_millis(100)).await;
+                            continue;
+                        }
+                    };
+                    let service = TowerToHyperService::new(router.clone());
+                    tokio::spawn(async move {
+                        let _permit = permit;
+                        let _ = http1::Builder::new()
+                            .timer(TokioTimer::new())
+                            .header_read_timeout(header_timeout)
+                            .serve_connection(TokioIo::new(stream), service)
+                            .await;
+                    });
+                }
+            }
         }
-    })
+        Ok(())
+    });
+    if let Err(err) = MemoryStore::close_and_checkpoint_pool(&state_root) {
+        crate::log::warn("http", format_args!("shutdown WAL checkpoint warning: {err}"));
+    }
+    res
 }
 
 #[cfg(test)]
@@ -1224,5 +1526,212 @@ mod tests {
             .unwrap();
         assert_eq!(connections.available_permits(), 0);
         drop((stream, permit, client));
+    }
+
+    #[test]
+    fn managed_withdraw_nonce_header_checks() {
+        use axum::http::{HeaderMap, HeaderValue};
+
+        let empty = HeaderMap::new();
+        assert!(check_managed_withdraw_nonce(&empty, None));
+        assert!(check_managed_withdraw_nonce(&empty, Some("")));
+        assert!(!check_managed_withdraw_nonce(&empty, Some("secret-nonce-1")));
+
+        let mut wrong = HeaderMap::new();
+        wrong.insert("x-thaladex-withdraw-nonce", HeaderValue::from_static("wrong-nonce-12"));
+        assert!(!check_managed_withdraw_nonce(&wrong, Some("secret-nonce-1")));
+
+        let mut short = HeaderMap::new();
+        short.insert("x-thaladex-withdraw-nonce", HeaderValue::from_static("short"));
+        assert!(!check_managed_withdraw_nonce(&short, Some("secret-nonce-1")));
+
+        let mut dup = HeaderMap::new();
+        dup.append("x-thaladex-withdraw-nonce", HeaderValue::from_static("secret-nonce-1"));
+        dup.append("x-thaladex-withdraw-nonce", HeaderValue::from_static("secret-nonce-1"));
+        assert!(!check_managed_withdraw_nonce(&dup, Some("secret-nonce-1")));
+
+        let mut non_ascii = HeaderMap::new();
+        non_ascii.insert(
+            "x-thaladex-withdraw-nonce",
+            HeaderValue::from_bytes(b"secret-\xFF").unwrap(),
+        );
+        assert!(!check_managed_withdraw_nonce(&non_ascii, Some("secret-nonce-1")));
+
+        let mut valid = HeaderMap::new();
+        valid.insert("X-Thaladex-Withdraw-Nonce", HeaderValue::from_static("secret-nonce-1"));
+        assert!(check_managed_withdraw_nonce(&valid, Some("secret-nonce-1")));
+    }
+
+    #[tokio::test]
+    async fn managed_withdraw_nonce_enforced_over_http() {
+        let tmp = tempfile::tempdir().unwrap();
+        let vault_root = tmp.path().join("vault");
+        let state_root = tmp.path().join("state");
+        std::fs::create_dir_all(&vault_root).unwrap();
+        std::fs::create_dir_all(&state_root).unwrap();
+
+        let mut cfg = Config::default();
+        cfg.vault_root = vault_root;
+        cfg.state_root = state_root.clone();
+        cfg.bind = "127.0.0.1:0".parse().unwrap();
+
+        let ingest_req: BatchIngestRequest = serde_json::from_value(json!({
+            "episodes": [
+                {
+                    "corpus": "task",
+                    "layer": "agent_memory",
+                    "title": "ep-nonce-unmanaged",
+                    "content": "unmanaged nonce test payload",
+                    "source": "shell",
+                    "producer_id": "context_proxy",
+                    "event_id": "ev-nonce-unmanaged",
+                    "chunk_pos": 0,
+                    "event_order": 0,
+                    "role": "user"
+                },
+                {
+                    "corpus": "task",
+                    "layer": "agent_memory",
+                    "title": "ep-nonce-managed",
+                    "content": "managed nonce test payload",
+                    "source": "shell",
+                    "producer_id": "context_proxy",
+                    "event_id": "ev-nonce-managed",
+                    "chunk_pos": 0,
+                    "event_order": 1,
+                    "role": "user"
+                }
+            ]
+        }))
+        .unwrap();
+        {
+            let store = MemoryStore::open(&state_root).unwrap();
+            store.ingest_batch(&ingest_req, None, &cfg.model).unwrap();
+        }
+
+        // 1. Standalone router (env unset): succeeds without header.
+        let app_unmanaged = router(cfg.clone()).unwrap();
+        let listener1 = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr1 = listener1.local_addr().unwrap();
+        let srv1 = tokio::spawn(async move {
+            loop {
+                let Ok((stream, _)) = listener1.accept().await else {
+                    break;
+                };
+                let svc = TowerToHyperService::new(app_unmanaged.clone());
+                tokio::spawn(async move {
+                    let _ = http1::Builder::new()
+                        .serve_connection(TokioIo::new(stream), svc)
+                        .await;
+                });
+            }
+        });
+
+        let client = reqwest::Client::new();
+        let resp_unset = client
+            .post(format!("http://{addr1}/v1/memory/withdraw"))
+            .json(&json!({
+                "producer_id": "context_proxy",
+                "event_id": "ev-nonce-unmanaged",
+                "layer": "agent_memory",
+                "corpus": "task"
+            }))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp_unset.status(), reqwest::StatusCode::OK);
+        srv1.abort();
+
+        // 2. Managed nonce active: missing -> 403, wrong -> 403, valid -> 200.
+        let nonce = "a1b2c3d4e5f60718293a4b5c6d7e8f90";
+        let limits = Limits {
+            semaphore: Arc::new(Semaphore::new(cfg.max_concurrent_http_requests)),
+            timeout: Duration::from_secs(cfg.http_request_timeout_secs),
+        };
+        let app_managed = Router::new()
+            .route(
+                "/v1/memory/withdraw",
+                post(
+                    move |State(c): State<Shared>, Extension(p): Extension<WorkPermit>, req: Request| async move {
+                        memory_withdraw_source_with_nonce(c, p, Some(nonce), req).await
+                    },
+                ),
+            )
+            .route("/v1/memory/episodes/status", get(memory_episode_status))
+            .layer(axum::middleware::from_fn_with_state(limits, limited))
+            .with_state(Arc::new(cfg));
+
+        let listener2 = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let addr2 = listener2.local_addr().unwrap();
+        let srv2 = tokio::spawn(async move {
+            loop {
+                let Ok((stream, _)) = listener2.accept().await else {
+                    break;
+                };
+                let svc = TowerToHyperService::new(app_managed.clone());
+                tokio::spawn(async move {
+                    let _ = http1::Builder::new()
+                        .serve_connection(TokioIo::new(stream), svc)
+                        .await;
+                });
+            }
+        });
+
+        let managed_url = format!("http://{addr2}/v1/memory/withdraw");
+        let managed_body = json!({
+            "producer_id": "context_proxy",
+            "event_id": "ev-nonce-managed",
+            "layer": "agent_memory",
+            "corpus": "task"
+        });
+
+        let resp_missing = client.post(&managed_url).json(&managed_body).send().await.unwrap();
+        assert_eq!(resp_missing.status(), reqwest::StatusCode::FORBIDDEN);
+        let missing_json: Value = resp_missing.json().await.unwrap();
+        assert_eq!(missing_json["error"], "Unable to complete request");
+
+        let resp_wrong = client
+            .post(&managed_url)
+            .header("X-Thaladex-Withdraw-Nonce", "wrong-nonce-value")
+            .json(&managed_body)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp_wrong.status(), reqwest::StatusCode::FORBIDDEN);
+
+        let status_before: Value = client
+            .get(format!(
+                "http://{addr2}/v1/memory/episodes/status?corpus=task&layer=agent_memory&title_prefix=ep-nonce-managed"
+            ))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(status_before["status"], "active");
+
+        let resp_valid = client
+            .post(&managed_url)
+            .header("X-Thaladex-Withdraw-Nonce", nonce)
+            .json(&managed_body)
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(resp_valid.status(), reqwest::StatusCode::OK);
+
+        let status_after: Value = client
+            .get(format!(
+                "http://{addr2}/v1/memory/episodes/status?corpus=task&layer=agent_memory&title_prefix=ep-nonce-managed"
+            ))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(status_after["status"], "withdrawn");
+
+        srv2.abort();
     }
 }

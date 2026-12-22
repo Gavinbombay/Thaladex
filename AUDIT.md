@@ -1,5 +1,42 @@
 # Security Audit Summary (Thaladex)
 
+## v0.6.0 Security Hardening & 4-Wave Cloudflare Security Audit (2026-12-22, RC `46d49e1`)
+
+- **Base -> Hardened RC:** `b7c6748047a00e354c4085fbf60e908219b93b6a` -> `46d49e1bc09426d45d34b2cee65160bb5637f4fa` (`8 files changed, 1117 insertions(+), 24 deletions(-)`).
+- **Binary SHA-256:** `4daa4f851c17467eacf4feec84e71c17d4c31161ce25498045bc3b937ebaab24`.
+- **Methodology:** 4 bounded read-only source-audit waves following the Cloudflare Security Audit Skill (`gpt-6-luna`, `reasoning_effort = high` verified in each log header), independently validated with both Cloudflare Node validators (`validate-findings.cjs` and `validate-coverage-ledger.cjs`, `8/8` checks exit `0`), plus OS-enforced `bwrap --unshare-net --clearenv` security regression tests.
+
+### Patched Security Findings (`7` Fixed, `1` Confirmed Non-Bug)
+
+| ID | File(s) | Remediation | Regression Test | Status |
+| :--- | :--- | :--- | :--- | :--- |
+| `CAND-001` | `src/structured_agg.rs` | Windowed `longest_suffix_prefix_overlap_chars` to `MAX_OVERLAP_CHARS` (`512`) chars (`O(N^2)` -> `O(N)`, UTF-8 safe). | `cand001_overlap_windowing_parity_and_linear_perf` | Fixed |
+| `CAND-003` | `src/memory.rs`, `src/http.rs` | Added `source_ref_tombstones` table returning HTTP `409 SOURCE_REF_TOMBSTONED` across restarts on batch and single ingestion routes without poisoning empty stores. | `cand003_unkeyed_source_ref_withdrawal_blocks_resurrection_and_preserves_scope` | Fixed |
+| `CAND-004` | `src/memory.rs` | Enforced `layer` and `corpus` predicates on `compile_parent` fast path. | `cand004_compile_parent_enforces_layer_and_corpus_on_fast_path` | Fixed |
+| `CAND-005` | `integrations/context-proxy/thaladex_proxy.py` | Added loopback `Host`, `Origin`, `Sec-Fetch-Site` (`403`), `Transfer-Encoding`/`Content-Length` (`400`), `64 MiB` cap (`413`), JSON `Content-Type` (`415`), method allowlist (`405`), and optional constant-time `--auth-token` (`401`). | `test_proxy_sec_hardening.py` (`5/5`) | Fixed |
+| `CAND-008` | `src/compiler.rs` | Zero-copy-on-clean helpers strip CR/LF in header fields and escape forged `## [` and `[digits]` provenance starts. | `cand008_neutralizes_markdown_and_compact_provenance_forgery` | Fixed |
+| `CAND-009` | `src/redaction.rs` | Added Stripe prefixes (`sk_live_`, `rk_live_`, `sk_test_`, `rk_test_`) and 9 left-bounded secret keys; explicitly preserved benign `Thread-Token` header. | `cand009_redaction_blocks_stripe_and_password_keys_and_allows_thread_token` | Fixed |
+| `CAND-010` | `src/memory.rs` | `embed_missing` skips retracted facts and facts linked to withdrawn `v06_sources`. | `cand010_embed_missing_skips_retracted_and_withdrawn_records` | Fixed |
+| `CAND-007` | `src/ann_disk.rs`, `src/memory.rs` | Confirmed `DiskSegmentStore` stores facts only and re-verifies against SQLite `facts JOIN memory_vectors`. | Confirmed clean in `w1-patches` | Non-bug |
+
+### 4-Wave Audit Summary
+
+| Wave | Surface | Units | Status | Findings (Conf / NV / Rej) | Verdict |
+| :--- | :--- | ---: | :--- | :--- | :--- |
+| `w1-patches` | All 7 patches + `CAND-007` | `8` (`8 covered`) | Complete | `0 / 0 / 0` | `no_confirmed_findings` |
+| `w2-http-ui` | `http.rs`, `ui.rs` | `5` (`5 covered`) | Complete | `0 / 0 / 0` | `no_confirmed_findings` |
+| `w3-mcp-sidecars` | `mcp.rs`, `rerank.rs`, `embedding.rs` | `3` (`3 covered`) | Complete | `0 / 0 / 0` | `no_confirmed_findings` |
+| `w4-proxy-packaging` | `thaladex_proxy.py`, `config/main/ledger/log.rs`, `deploy/`, `Cargo.lock` | `1` (`1 candidate`) | Source review complete (original `incomplete` tag preserved: single ledger row / no separate verifier pass) | `0 / 1 / 0` | `0 confirmed`, `1 needs_validation` |
+| **Total** | 4 waves | **`17`** (`16 covered`, `1 candidate`, `0 blocked`) | All 8 validator checks exit `0` | **`0 / 1 / 0`** | **No confirmed vulnerabilities** |
+
+### Deployment-Dependent `needs_validation` Note & Residual Observations
+- **`thaladex:proxy-checkpoint-path-race` (`w4-proxy-packaging`, `needs_validation`, mitigated operationally):** `thaladex_proxy.py` opens the `--withdrawal-state` sidecar lock without `O_NOFOLLOW`. **Mitigation verified (`10/10` tests):** keep the `--withdrawal-state` directory owned solely by the proxy service account with `0700` directory and `0600` file permissions and clean parent-chain permissions. Optional post-`v0.6.0` hardening: `dirfd` + `O_NOFOLLOW` lock/checkpoint handling.
+- **Duplicate-header residual note (`w1-patches`, non-confirmed):** `thaladex_proxy.py` uses `HTTPMessage.get(...)` instead of `get_all(...)` for security headers; explicit duplicate rejection is queued post-`v0.6.0`.
+- **Rollback boundary:** Empirical systemd drill confirmed in-place downgrade from `v0.6.0` to `v0.5.1` ignores `source_ref_tombstones` (HTTP `201`); restore a full pre-upgrade snapshot instead.
+- **Verification note:** `bwrap --unshare-net --clearenv` security suite PASS (`5/5` Python + `3/3` integration + `3/3` lib); `182/182` byte-identical compiled-context parity verified against `b7c67480`.
+
+---
+
 ## Verdict: CLEAN PASS
 
 - **Audit Framework**: Cloudflare Security Audit Skill (`cloudflare/security-audit-skill`, vendored Node validators + isolated `bwrap --unshare-net` offline test execution)
@@ -32,7 +69,8 @@
   - **Context Compiler Packing (`src/compiler.rs`)**: `PackFormat::Compact` outputs lean `[n] text` lines while `PackFormat::Xml` preserves `xml_escape` and `PackFormat::Json` uses `serde_json`; `expand_neighbors` is capped at `MAX_NEIGHBOR_EXPANSIONS = 4` active facts; `max_per_episode` soft-defers over-cap items within bounded candidate/token limits (`<= 200` candidates, `64..=65536` tokens); audit logs retain `check_secrets` query masking.
   - **Batched Embeddings & SSRF Containment (`src/embedding.rs`, `src/index.rs`)**: `embed_batch` chunks at `16`, validates every endpoint via `validate_endpoint`, disables proxies and HTTP redirects (`Policy::none()`), enforces an `8,000,000`-byte response read cap, validates finite/non-zero/uniform vector dimensions, and falls back with a 3-failure circuit breaker.
   - **Health Endpoint, Loopback Guards & MCP Surface (`src/http.rs`, `src/embedding.rs`, `src/mcp.rs`)**: `GET /health` performs zero network I/O, reads a `64`-entry bounded `SIDECAR_HEALTH` map, returns only static status strings (`"unconfigured"`, `"configured"`, `"healthy"`, `"degraded"`) plus package version (no URLs, paths, or secrets), and stays behind `validate_loopback_headers`; MCP `attach_memory_search` clamps `fetch_limit <= 60`, passes `layer`/`corpus`/`as_of` to `episode_neighbor_facts`, and masks secret queries in `folio_audit`.
-  - **Structured Stderr Logging (`src/log.rs` and converted `eprintln!` sites)**: Zero-new-crate UTC ISO-8601 stderr logger replaces `` and `
+  - **Structured Stderr Logging (`src/log.rs` and converted `eprintln!` sites)**: Zero-new-crate UTC ISO-8601 stderr logger replaces `
+` and `
 ` with spaces in both `component` and `message` fields to prevent log-line forging while keeping CLI/MCP `stdout` clean.
 
 ## v0.3 UX, CLI & Live Disk ANN Delta Audit (2026-11-29, Commit `a764b24`)

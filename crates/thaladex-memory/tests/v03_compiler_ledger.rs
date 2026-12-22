@@ -371,7 +371,8 @@ fn ledger_valid_chain_legacy_migration_and_tamper_detection() {
         .unwrap();
         // Calling verify_ledger before migration handles missing columns cleanly.
         let pre = verify_ledger(&conn).unwrap();
-        assert!(pre.ok);
+        assert!(!pre.ok);
+        assert_eq!(pre.status, "unchained");
         assert_eq!(pre.total_entries, 2);
         assert_eq!(pre.legacy_unchained_entries, 2);
         assert_eq!(pre.chained_entries, 0);
@@ -403,13 +404,14 @@ fn ledger_valid_chain_legacy_migration_and_tamper_detection() {
         .unwrap();
 
     let v_ok = store.verify_ledger().unwrap();
-    assert!(v_ok.ok, "expected valid chain: {v_ok:?}");
+    assert!(v_ok.first_broken_seq.is_none(), "expected intact chain links: {v_ok:?}");
+    assert_eq!(v_ok.status, "partial");
     assert_eq!(v_ok.legacy_unchained_entries, 2);
     assert_eq!(v_ok.chained_entries, 3);
     assert_eq!(v_ok.total_entries, 5);
     assert!(v_ok.head_hash.as_ref().is_some_and(|h| h.len() == 64));
     assert_eq!(v_ok.first_broken_seq, None);
-    assert_eq!(v_ok.reason, None);
+    assert!(v_ok.reason.as_deref().unwrap_or("").contains("legacy unchained prefix"));
 
     // Check genesis marker on first chained row (seq 3).
     {
@@ -442,7 +444,7 @@ fn ledger_valid_chain_legacy_migration_and_tamper_detection() {
             params![orig_summary],
         )
         .unwrap();
-        assert!(verify_ledger(&conn).unwrap().ok);
+        assert!(verify_ledger(&conn).unwrap().first_broken_seq.is_none());
 
         // 4. Tamper detection (b): tampering entry_hash on row 3 -> first_broken_seq == Some(3).
         let orig_hash3: String = conn
@@ -461,7 +463,7 @@ fn ledger_valid_chain_legacy_migration_and_tamper_detection() {
             params![orig_hash3],
         )
         .unwrap();
-        assert!(verify_ledger(&conn).unwrap().ok);
+        assert!(verify_ledger(&conn).unwrap().first_broken_seq.is_none());
 
         // 5. Tamper detection (c): DELETE middle chained row (id = 4) -> breaks linkage at id = 5!
         conn.execute("DELETE FROM folio_audit WHERE id = 4", [])

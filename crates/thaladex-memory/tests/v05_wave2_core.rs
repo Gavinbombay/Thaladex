@@ -65,6 +65,7 @@ fn w1_stack_omitted_valid_from_uses_inline_date_and_never_stamps_wall_clock() {
                     auto_supersede: false,
                 },
             ],
+            ..Default::default()
         }],
         facts: Vec::new(),
     };

@@ -73,7 +73,7 @@ fn scene_clustering_groups_threads_respects_time_window_and_replaces_stale() {
     let tmp = TempDir::new().unwrap();
     let store = MemoryStore::open(tmp.path()).unwrap();
 
-    // Thread A: Echo GPU tuning across 2 days (Oct 1 - Oct 2, 2026)
+    // Thread A: Echo GPU tuning across 2 days (Oct 1 - Oct 2, 2023)
     let ep_a1 = store
         .add_episode(&NewEpisode {
             layer: "episodic".into(),
@@ -87,7 +87,7 @@ fn scene_clustering_groups_threads_respects_time_window_and_replaces_stale() {
         .add_fact(&NewFact {
             episode_id: ep_a1.id,
             statement: "Echo power cap is 130W.".into(),
-            valid_from: Some("2026-10-01T10:00:00Z".into()),
+            valid_from: Some("2023-10-01T10:00:00Z".into()),
             subject: Some("Echo".into()),
             predicate: Some("power_cap".into()),
             object: Some("130W".into()),
@@ -108,7 +108,7 @@ fn scene_clustering_groups_threads_respects_time_window_and_replaces_stale() {
         .add_fact(&NewFact {
             episode_id: ep_a2.id,
             statement: "Echo fan floor is 44 percent.".into(),
-            valid_from: Some("2026-10-02T15:30:00Z".into()),
+            valid_from: Some("2023-10-02T15:30:00Z".into()),
             subject: Some("Echo".into()),
             predicate: Some("fan_floor".into()),
             object: Some("44 percent".into()),
@@ -122,12 +122,12 @@ fn scene_clustering_groups_threads_respects_time_window_and_replaces_stale() {
             episode_id: ep_a1.id,
             statement: "Echo fan floor was 20 percent.".into(),
             status: "superseded".into(),
-            valid_from: Some("2026-09-01T00:00:00Z".into()),
+            valid_from: Some("2023-09-01T00:00:00Z".into()),
             ..Default::default()
         })
         .unwrap();
 
-    // Thread B: Beacon TLS setup across 3 days (Oct 1 - Oct 3, 2026)
+    // Thread B: Beacon TLS setup across 3 days (Oct 1 - Oct 3, 2023)
     let ep_b1 = store
         .add_episode(&NewEpisode {
             layer: "episodic".into(),
@@ -141,7 +141,7 @@ fn scene_clustering_groups_threads_respects_time_window_and_replaces_stale() {
         .add_fact(&NewFact {
             episode_id: ep_b1.id,
             statement: "Beacon serves TLS on port 443 for thaladex.app.".into(),
-            valid_from: Some("2026-10-01T12:00:00Z".into()),
+            valid_from: Some("2023-10-01T12:00:00Z".into()),
             subject: Some("Beacon".into()),
             predicate: Some("serves_tls".into()),
             object: Some("thaladex.app".into()),
@@ -162,7 +162,7 @@ fn scene_clustering_groups_threads_respects_time_window_and_replaces_stale() {
         .add_fact(&NewFact {
             episode_id: ep_b2.id,
             statement: "Beacon renews thaladex.app certificates automatically.".into(),
-            valid_from: Some("2026-10-03T09:00:00Z".into()),
+            valid_from: Some("2023-10-03T09:00:00Z".into()),
             subject: Some("Beacon".into()),
             predicate: Some("renews".into()),
             object: Some("thaladex.app".into()),
@@ -184,7 +184,7 @@ fn scene_clustering_groups_threads_respects_time_window_and_replaces_stale() {
         .add_fact(&NewFact {
             episode_id: ep_c1.id,
             statement: "Echo runs CUDA driver 595.".into(),
-            valid_from: Some("2027-01-15T08:00:00Z".into()),
+            valid_from: Some("2024-01-15T08:00:00Z".into()),
             subject: Some("Echo".into()),
             predicate: Some("cuda_driver".into()),
             object: Some("595".into()),
@@ -200,19 +200,20 @@ fn scene_clustering_groups_threads_respects_time_window_and_replaces_stale() {
     .unwrap();
     assert_eq!(report.corpora_processed, 1);
     assert_eq!(report.scenes_rebuilt, 3);
-    assert_eq!(report.total_members, 10); // 5 episodes + 5 active facts
+    assert_eq!(report.total_members, 9); // 4 eligible parents + 5 active facts
 
-    // Verify Echo Oct scene has 4 members (ep_a1, ep_a2, f_a1, f_a2) and exact time span
+    // Verify Echo Oct scene omits the raw parent with a superseded child and exact time span
     let echo_oct = report
         .scenes
         .iter()
         .find(|s| {
             s.centroid_entities.iter().any(|e| e == "echo")
-                && s.start_at.starts_with("2026-10-01T10:00:00")
+                && s.start_at.starts_with("2023-10-01T10:00:00")
         })
         .expect("Echo October scene");
-    assert_eq!(echo_oct.member_count, 4);
-    assert!(echo_oct.end_at.starts_with("2026-10-02T15:30:00"));
+    assert_eq!(echo_oct.member_count, 3);
+    assert!(!echo_oct.members.iter().any(|m| m.record_kind=="episode" && m.record_id==ep_a1.id));
+    assert!(echo_oct.end_at.starts_with("2023-10-02T15:30:00"));
     assert!(echo_oct
         .members
         .iter()
@@ -229,8 +230,8 @@ fn scene_clustering_groups_threads_respects_time_window_and_replaces_stale() {
         .find(|s| s.centroid_entities.iter().any(|e| e == "beacon"))
         .expect("Beacon October scene");
     assert_eq!(beacon_oct.member_count, 4);
-    assert!(beacon_oct.start_at.starts_with("2026-10-01T12:00:00"));
-    assert!(beacon_oct.end_at.starts_with("2026-10-03T09:00:00"));
+    assert!(beacon_oct.start_at.starts_with("2023-10-01T12:00:00"));
+    assert!(beacon_oct.end_at.starts_with("2023-10-03T09:00:00"));
     assert!(beacon_oct
         .members
         .iter()
@@ -240,11 +241,11 @@ fn scene_clustering_groups_threads_respects_time_window_and_replaces_stale() {
         .iter()
         .any(|m| m.record_kind == "fact" && m.record_id == f_b2.id));
 
-    // Verify Echo Jan 2027 scene is separate with 2 members
+    // Verify Echo Jan 2024 scene is separate with 2 members
     let echo_jan = report
         .scenes
         .iter()
-        .find(|s| s.start_at.starts_with("2027-01-15T08:00:00"))
+        .find(|s| s.start_at.starts_with("2024-01-15T08:00:00"))
         .expect("Echo January scene");
     assert_eq!(echo_jan.member_count, 2);
 

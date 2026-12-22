@@ -99,7 +99,7 @@ fn a6_modes_control_long_vs_concise_packing_and_preserve_v04_default_parity() {
                 id: "fact:verbose".into(),
                 kind: "fact".into(),
                 citation: "episode:1#fact:1".into(),
-                text: unique_words("verb", 260),
+                text: unique_words("verb", 120),
                 raw_score: 1.0,
                 source_group: "memory",
                 pinned: false,
@@ -145,7 +145,7 @@ fn a6_modes_control_long_vs_concise_packing_and_preserve_v04_default_parity() {
     let resp_default = compiler::compile_candidates_with_options(
         factual_q,
         build_cands(),
-        620,
+        1600,
         0.72,
         PackFormat::Compact,
         &PackOptions::default(),
@@ -153,7 +153,7 @@ fn a6_modes_control_long_vs_concise_packing_and_preserve_v04_default_parity() {
     let resp_v04 = compiler::compile_candidates_with_options(
         factual_q,
         build_cands(),
-        620,
+        1600,
         0.72,
         PackFormat::Compact,
         &PackOptions {
@@ -168,7 +168,7 @@ fn a6_modes_control_long_vs_concise_packing_and_preserve_v04_default_parity() {
     let resp_v032 = compiler::compile_candidates_with_options(
         factual_q,
         build_cands(),
-        620,
+        1600,
         0.72,
         PackFormat::Compact,
         &PackOptions {
@@ -184,7 +184,7 @@ fn a6_modes_control_long_vs_concise_packing_and_preserve_v04_default_parity() {
     let resp_intent_factual = compiler::compile_candidates_with_options(
         factual_q,
         build_cands(),
-        620,
+        1600,
         0.72,
         PackFormat::Compact,
         &PackOptions {
@@ -197,7 +197,7 @@ fn a6_modes_control_long_vs_concise_packing_and_preserve_v04_default_parity() {
     let resp_intent_list = compiler::compile_candidates_with_options(
         list_q,
         build_cands(),
-        620,
+        1600,
         0.72,
         PackFormat::Compact,
         &PackOptions {

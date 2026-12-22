@@ -37,6 +37,7 @@ fn main() -> Result<()> {
     let config = Config::load(&config_path)?;
     if mode == "index" {
         let index = index::build(&config)?;
+        let _ = thaladex_memory::memory::MemoryStore::close_and_checkpoint_pool(&config.state_root);
         println!(
             "{}",
             serde_json::json!({"pages":index.pages.len(),"model":index.model,"dimension":index.dimension,"built_at":index.built_at})
@@ -81,6 +82,7 @@ fn main() -> Result<()> {
         let mut line = String::new();
         let count = input.by_ref().take(1_048_577).read_line(&mut line)?;
         if count == 0 {
+            let _ = thaladex_memory::memory::MemoryStore::close_and_checkpoint_pool(&config.state_root);
             break;
         }
         if count > 1_048_576 {

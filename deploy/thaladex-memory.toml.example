@@ -1,0 +1,27 @@
+# Thaladex v0.6.0 Combined Release Systemd Configuration Template
+# Install to /etc/thaladex-memory/config.toml (mode 0640, root:thaladex-memory).
+# Requires local embedding service (127.0.0.1:18610) and Cadence v2.0 reranker
+# service (127.0.0.1:18629). Provide NE_TOKEN via /etc/thaladex-memory/env (mode 0600)
+# if your local sidecars require bearer auth.
+# For standalone pure-Rust reranking with no reranker sidecar, use
+# deploy/thaladex-memory-rust-only.toml.example instead.
+# Explicit absolute paths ensure both systemd services and standalone CLI commands
+# (such as verify-ledger) resolve the same state and vault directories from any cwd.
+
+vault_root = "/var/lib/thaladex-memory/vault"
+state_root = "/var/lib/thaladex-memory/state"
+endpoints = ["http://127.0.0.1:18610/v1/embeddings"]
+model = "bge-small-en-v1.5"
+api_key_env = "NE_TOKEN"
+rerank_mode = "combined"
+rerank_endpoint = "http://127.0.0.1:18629/v1/rerank"
+rerank_model = "cadence-v2-s512-minilm-bge-ov"
+rerank_conditional_margin = 0.15
+rerank_candidates = 32
+rerank_blend_weight = 0.65
+length_penalty_mode = "legacy_v032"
+default_pack_format = "compact"
+compile_cache_entries = 64
+bind = "127.0.0.1:18640"
+timeout_ms = 30000
+hourly_seconds = 3600

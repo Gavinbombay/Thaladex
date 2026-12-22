@@ -1,6 +1,6 @@
 # How Thaladex Works
 
-Thaladex Memory v0.4.0 is a single Rust binary, `thaladex-memory`, with `forbid(unsafe_code)` on the whole crate. It is a local memory engine for an AI agent: a Markdown and code vault, plus episodic and bi-temporal facts, in SQLite. Search fuses lexical and vector hits, can expand a graph, and can ask an optional reranker for a second opinion. A context compiler then packs a cited subset that fits a token budget. Every accepted write and every refusal can be checked later on a hash-chained audit ledger.
+Thaladex Memory v0.6.0 is a single Rust binary, `thaladex-memory`, with `forbid(unsafe_code)` on the whole crate. It is a local memory engine for an AI agent: a Markdown and code vault, plus episodic and bi-temporal facts, in SQLite. Search fuses lexical and vector hits, can expand a graph, and can ask an optional reranker for a second opinion. A context compiler then packs a cited subset that fits a token budget. Every accepted write and every refusal can be checked later on a hash-chained audit ledger.
 
 If the embedding service, reranker, or optional chat sidecar is down, Thaladex keeps serving with SQLite full-text search and the deterministic extractors. Accelerators are helpful. They are not required.
 
@@ -197,3 +197,9 @@ Published timings and quality numbers, including the disk segment measurements a
 - **Expanded query limit (`MAX_QUERY_CHARS = 8192`):** Accepts multi-paragraph agent prompts cleanly while bounding FTS5 terms.
 - **Built-in token and session savings telemetry:** Every `/v1/context/compile` and MCP `memory_compile_context` response reports `sessions_used`, `sessions_total`, `corpus_tokens_est`, and `tokens_saved_pct`.
 - **MCP & rerank hardening:** Tolerant float-form integer parsing (`limit: 5.0`), whitespace-only reranker fail-open guard, and Intel NPU 3720 4-bucket (`128,256,384,512`) Cadence v2.0 reranking.
+
+## v0.6.0 Additions
+
+- **Combined selective reranking default (`configs/v06-recommended.toml`):** Pairs local `bge-small-en-v1.5` embeddings with conditional Cadence v2.0 Stage-2 reranking (`rerank_mode = "combined"`, `rerank_conditional_margin = 0.15`), skipping unnecessary external reranker calls on decisive queries while keeping a standalone `configs/v06-rust-only.toml` option.
+- **Durable tombstones & admission layer (`src/memory.rs`, `src/reader_state.rs`, `integrations/context-proxy/reader_state.py`):** Persistent `source_ref_tombstones` enforce HTTP `409 SOURCE_REF_TOMBSTONED` across restarts on both batch and single ingestion routes. The context proxy enforces one immutable permitted view, `0700`/`0600` withdrawal checkpoints (`--withdrawal-state`, `--init-withdrawal-state`), and strict loopback header/size/content-type guards.
+- **Structured record continuity (`src/kv_records.rs`, `src/structured_agg.rs`):** Preserves complete structured outcomes and numeric/categorical aggregates without cross-table bleed, with overlap computation bounded to `MAX_OVERLAP_CHARS = 512` (`O(N)`).

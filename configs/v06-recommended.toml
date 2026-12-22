@@ -1,0 +1,25 @@
+# Thaladex v0.6.0 Combined Release Profile (cand_margin015)
+# Selected release candidate profile: pairs local bge-small-en-v1.5 embeddings
+# with selective Cadence v2.0 Stage-2 reranking (conditional margin 0.15 skips
+# unnecessary external rerank calls on decisive Stage-1 queries).
+# For standalone zero-sidecar operation, use configs/v06-rust-only.toml instead.
+# Note: relative vault_root/state_root resolve against the process cwd.
+# Under systemd, WorkingDirectory=/var/lib/thaladex-memory resolves them cleanly.
+
+vault_root = "./vault"
+state_root = "./state"
+endpoints = ["http://127.0.0.1:18610/v1/embeddings"]
+model = "bge-small-en-v1.5"
+api_key_env = "NE_TOKEN"
+rerank_mode = "combined"
+rerank_endpoint = "http://127.0.0.1:18629/v1/rerank"
+rerank_model = "cadence-v2-s512-minilm-bge-ov"
+rerank_conditional_margin = 0.15
+rerank_candidates = 32
+rerank_blend_weight = 0.65
+length_penalty_mode = "legacy_v032"
+default_pack_format = "compact"
+compile_cache_entries = 64
+bind = "127.0.0.1:18640"
+timeout_ms = 30000
+hourly_seconds = 3600

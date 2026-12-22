@@ -26,8 +26,12 @@ pub fn check_secrets(text: &str) -> Result<(), RedactionBlocked> {
         });
     }
 
-    let prefixes: [(&str, &'static str, usize); 11] = [
+    let prefixes: [(&str, &'static str, usize); 15] = [
         ("sk-", "openai_or_stripe_key", 20),
+        ("sk_live_", "stripe_live_key", 16),
+        ("rk_live_", "stripe_restricted_key", 16),
+        ("sk_test_", "stripe_test_key", 16),
+        ("rk_test_", "stripe_restricted_test_key", 16),
         ("ghp_", "github_pat", 20),
         ("gho_", "github_oauth", 20),
         ("github_pat_", "github_fine_grained_pat", 20),
@@ -102,10 +106,32 @@ pub fn check_secrets(text: &str) -> Result<(), RedactionBlocked> {
         "private_token",
         "client_secret",
     ];
+    const BOUNDED_SECRET_KEY_NAMES: [&str; 9] = [
+        "password",
+        "passwd",
+        "api_secret",
+        "auth_token",
+        "refresh_token",
+        "bearer_token",
+        "aws_secret_access_key",
+        "signing_secret",
+        "webhook_secret",
+    ];
     {
         let l = text.to_ascii_lowercase();
-        for key in SECRET_KEY_NAMES {
+        for (key, check_left_boundary) in SECRET_KEY_NAMES
+            .iter()
+            .copied()
+            .map(|k| (k, false))
+            .chain(BOUNDED_SECRET_KEY_NAMES.iter().copied().map(|k| (k, true)))
+        {
             for (key_idx, _) in l.match_indices(key) {
+                if check_left_boundary && key_idx > 0 {
+                    let prev = text.as_bytes()[key_idx - 1];
+                    if prev.is_ascii_alphanumeric() || prev == b'-' {
+                        continue;
+                    }
+                }
                 let after_key = &text[key_idx + key.len()..];
                 let trimmed_after = after_key.trim_start_matches(|c: char| {
                     c.is_whitespace() || matches!(c, '"' | '\'' | '`')

@@ -4,11 +4,11 @@
 
 [![License: Apache License 2.0](docs/badges/license.svg)](LICENSE)
 [![Build: Rust forbid(unsafe_code)](docs/badges/build.svg)](#quickstart)
-[![Security audit: PASS, zero open findings](docs/badges/security-audit.svg)](AUDIT.md)
+[![Security audit: 0 confirmed, 4-wave v0.6.0](docs/badges/security-audit.svg)](AUDIT.md)
 
-![Thaladex v0.5.0: Your context window is not your memory](docs/assets/thaladex-v05-release.png)
+![Thaladex v0.6.0: Your context window is not your memory](docs/assets/thaladex-v06-release.png)
 
-**Thaladex is a portable, single-binary, `#![forbid(unsafe_code)]` Rust memory engine (`v0.5.0`) built to make the AI resources you already have go further, without demanding bigger context windows, bigger GPUs, or extra LLM calls.** Its core memory engine requires `0 B` GPU VRAM (running locally on CPU or Intel NPU/iGPU; optional inference backends vary), delivers `0.224 ms` p50 compiled-context cache hits (`2.34 ms` warm p50 ANN at `1M` vectors), and works with both local models and MCP clients including Claude, Gemini, Codex, Cursor, and OpenCode. It combines Markdown/code vault indexing with SQLite-backed episodic and bi-temporal factual memory, hybrid lexical/vector retrieval with selective Stage-2 reranking (upgraded pure-Rust heuristic + companion [Cadence v2.0](https://github.com/Gavinbombay/Cadence)), multi-hop graph expansion, a token-budget context compiler, a tamper-evident SHA-256 audit ledger, and an embedded zero-CDN web explorer.
+**Thaladex is a portable, single-binary, `#![forbid(unsafe_code)]` Rust memory engine (`v0.6.0`) built to make the AI resources you already have go further, without demanding bigger context windows, bigger GPUs, or extra LLM calls.** Its core memory engine requires `0 B` GPU VRAM (running locally on CPU or Intel NPU/iGPU; optional inference backends vary), delivers `0.224 ms` p50 compiled-context cache hits (`2.34 ms` warm p50 ANN at `1M` vectors), and works with both local models and MCP clients including Claude, Gemini, Codex, Cursor, and OpenCode. It combines Markdown/code vault indexing with SQLite-backed episodic and bi-temporal factual memory, hybrid lexical/vector retrieval with selective Stage-2 reranking (upgraded pure-Rust heuristic + companion [Cadence v2.0](https://github.com/Gavinbombay/Cadence)), multi-hop graph expansion, a token-budget context compiler, a tamper-evident SHA-256 audit ledger, and an embedded zero-CDN web explorer.
 
 ### 3-Command Quickstart
 
@@ -37,7 +37,7 @@ Add to Claude Code, Cursor, Codex, or OpenCode MCP config:
 
 Thaladex is **NPU-first and zero-GPU-VRAM by design**: its reference memory path runs both embeddings and [Cadence v2.0](https://github.com/Gavinbombay/Cadence) cross-encoder reranking on an Intel NPU 3720, so 100% of your discrete GPU VRAM stays free for the LLM. Don't have an NPU? It remains hardware-agnostic: point it at any OpenAI-compatible `/v1/embeddings` and `/v1/rerank` endpoint on your iGPU or CPU (Diffuser, Ollama, llama.cpp, vLLM, OpenVINO, or cloud providers), and it degrades gracefully to built-in SQLite FTS5 BM25 lexical search when those backends are offline or unconfigured.
 
-[For AI agents](#for-ai-agents) · [What's new in v0.5.0](#whats-new-in-v050) · [Road to v1.0](#road-to-v10) · [Capabilities & limitations](#capabilities-and-current-limitations) · [Architecture](#architecture) · [Benchmarks](BENCHMARKS.md) · [Quickstart](#quickstart) · [Design](DESIGN.md) · [Security notes](docs/SECURITY.md) · [Security audit](AUDIT.md)
+[For AI agents](#for-ai-agents) · [What's new in v0.6.0](#whats-new-in-v060) · [Road to v1.0](#road-to-v10) · [Capabilities & limitations](#capabilities-and-current-limitations) · [Architecture](#architecture) · [Benchmarks](BENCHMARKS.md) · [Quickstart](#quickstart) · [Design](DESIGN.md) · [Security notes](docs/SECURITY.md) · [Security audit](AUDIT.md)
 
 ## Why Thaladex exists
 
@@ -47,33 +47,32 @@ Thaladex targets recurring failure modes in local agent memory setups:
 3. **Lexical Erasure**: Pure vector pipelines with hard cosine cutoffs frequently drop exact identifiers such as UUIDs, commit SHAs, kernel flags, and error codes. Thaladex fuses SQLite FTS5 BM25 and cosine similarity via Reciprocal Rank Fusion (`k=60`) with no hard cosine floor.
 4. **VRAM Contention**: Memory stacks that run embedders and rerankers on the same discrete GPU as the LLM shrink the context and model size you can afford. Thaladex keeps its accelerated path on the NPU and iGPU.
 
-## What's new in v0.5.0
+## What's new in v0.6.0
 
-### Why we built v0.5.0 (Testing & Research Story)
+`v0.6.0` is a quality, durability, and security release built around real local coding agents and long-horizon memory workloads. The default release profile (`configs/v06-recommended.toml` and `deploy/thaladex-memory.toml.example`) selects **Combined mode** (`rerank_mode = "combined"`, `rerank_conditional_margin = 0.15`, local Cadence v2.0 Stage-2 reranking with selective skip on decisive queries). A standalone zero-sidecar profile remains available at `configs/v06-rust-only.toml`.
 
-After shipping `v0.4.0`, we put Thaladex under real multi-turn coding and long-horizon memory workloads on a consumer `12 GB` RTX 3060 (`8K` context window). That testing exposed four concrete bottlenecks that directly shaped `v0.5.0`:
+### Highlights in `v0.6.0`
 
-1. **Context overflows on constrained consumer GPUs:** Long multi-turn coding sessions routinely overflowed `8K` windows or spent huge prompt budgets replaying full conversation history.
-2. **A retrieval-quality seesaw:** Tuning for short conversational QA (`LoCoMo` / `LongMemEval`) degraded long-horizon instruction-following (`CL-bench-Life`) because a static `length_penalty` penalized dense evidence tables and structured rules.
-3. **Redundant reranker calls:** External cross-encoder reranking ran on every query even when Stage-1 hybrid retrieval already had a decisive winner, adding unnecessary latency.
-4. **Split table headers & uncached repeat compiles:** Chunking large Markdown and TSV tables dropped column headers on continuation chunks, and repeated context compiles re-ran full scoring pipelines even when the store had not changed.
+1. **Higher recall across all three memory benchmarks (Combined vs `v0.5.1`, Qwen3-30B-A3B):**
+   - **LoCoMo (`n = 93`):** `56/93` (`60.22%`) -> **`62/93` (`66.67%`, `+10.71%` relative)**
+   - **LongMemEval (`n = 60`):** `30/60` (`50.00%`) -> **`36/60` (`60.00%`, `+20.00%` relative)**
+   - **CL-Bench 27 (`n = 376` rubrics):** `276/376` (`73.40%`) -> **`288/376` (`76.60%`, `+4.35%` relative)**, strict solves **`12/27 -> 12/27`** (parity), reader prompt tokens **`125,123 -> 107,911` (`-13.76%`)**
+   - *Carry-forward note:* Hardened `v0.6.0` (`46d49e1`) carries forward these `b7c67480` benchmark results via **`182/182` byte-identical compiled-context parity** (`qa153` `153/153`, `CL-Bench 27` `27/27`, and both large structured-aggregate fixtures).
+2. **`16/16` live coding-agent finalizers passed with `0` overflows:** Hardened `v0.6.0` passed all 4 pinned Echo GPU configurations (`n = 4` tasks per arm, `0` KV reuse, live withdrawal active, `0` errors): OpenCode on `Gemma-4-12B-Q5_K_XL` (4K: `4/4` in `79.17s`; 8K: `4/4` in `114.60s`), OpenCode on `Qwen3-Coder-30B-A3B-IQ2_M` (8K: `4/4` in `44.36s`), and LMX on `Devstral-Small-2-24B-IQ2_M` (8K dual-GPU: `4/4` in `1159.57s`).
+3. **Durable withdrawal, tombstoning & admission-layer safety:** Added persistent `source_ref_tombstones` and `v06_sources` enforcement so withdrawn unkeyed `source_ref` retries return HTTP `409 SOURCE_REF_TOMBSTONED` across restarts on both batch and single ingestion routes (`CAND-003`). The context proxy (`integrations/context-proxy/thaladex_proxy.py`) maintains a single immutable permitted view, atomic withdrawal checkpoints (`--withdrawal-state`, `--init-withdrawal-state`, `0700`/`0600` layout), and exact reader-state propagation (`reader_state.py`).
+4. **7 security hardening patches & 4-wave Cloudflare audit:** Resolved `CAND-001` (bounded `O(N)` overlap windowing), `CAND-003` (persistent tombstones), `CAND-004` (fast-path layer/corpus scoping), `CAND-005` (proxy loopback/header/size/optional bearer-token enforcement), `CAND-008` (compiler provenance forgery escaping), `CAND-009` (Stripe & password/secret redaction preserving benign `Thread-Token`), and `CAND-010` (`embed_missing` skips retracted/withdrawn facts). A 4-wave Codex Luna (`gpt-6-luna`, `effort = high`) Cloudflare Security Audit across `17` coverage units returned **`0` confirmed vulnerabilities** and `1` deployment-dependent `needs_validation` note (`thaladex:proxy-checkpoint-path-race`, mitigated by `0700`/`0600` checkpoint layout verified `10/10`).
+5. **Structured record continuity & safe rollback packaging:** Complete structured record retrieval preserves outcomes and numeric/categorical aggregates without cross-table bleed, alongside explicit single-event date extraction. Ships hardened systemd units (`deploy/thaladex-memory-{http,index}.service`, `deploy/thaladex-memory.sysusers`, `deploy/thaladex-context-proxy.service`) and [docs/UPGRADE-AND-ROLLBACK.md](docs/UPGRADE-AND-ROLLBACK.md) (**important:** in-place downgrade from `v0.6.0` to `v0.5.1` is unsafe; restore your pre-upgrade snapshot instead).
+6. **Test coverage:** **`364` passing Rust workspace tests** (`0` failed, `3` ignored heavy/live-server tests), **`39` passing exported context-proxy tests** (`105` including full RC hardening suite), and OS-enforced `bwrap --unshare-net` security regression tests.
 
-Instead of adding LLM calls or shipping speculative heuristics, we executed a disciplined three-wave campaign:
-- **Subtractive engineering first (`A0`):** Audited the Rust codebase to fix filtered-ANN caps, duplicate `/v1/embeddings` URL joins, negative vault logit clamping, and redundant allocations, and dropped `serde_yaml`/`unsafe-libyaml` before adding new features.
-- **Controlled single-lever ablations (`A1`..`A8`):** Every change was tested individually and promoted only when it cleared a strict **Quality >= Speed** gate. Rejected hypotheses (`A3a`/`A3b` sticky epoch, `A4` working-state slots, `p2_chrono`, `p2_compact_md`, and bundled `proxy_v4`) are preserved openly in [BENCHMARKS.md](BENCHMARKS.md) and [CHANGELOG.md](CHANGELOG.md) rather than hidden or shipped.
-- **Held-out & production qualification:** Verified across 32 unseen `crud-bench` coding tasks on an RTX 3060, a 120-session longitudinal memory test (`A8`), `SIGKILL` WAL persistence chaos tests, and live `v0.4.0` rollback + `VACUUM INTO` backup/restore proofs.
+### `v0.6.0` Benchmark Snapshot
 
-### Current Verified v0.5.0 Results
+![Thaladex v0.6.0 Combined recall across LoCoMo, LongMemEval, and CL-Bench 27](docs/assets/github-v06-memory-benchmarks.png)
 
-- **Held-out coding on consumer hardware (`32` unseen `crud-bench` tasks, RTX 3060 `12 GB`, same model `Qwen3-Coder-30B-A3B-IQ2_M`, `-c 8192`):**
-  - Native context: **`59.4%`** (`19/32`)
-  - Thaladex `v0.4.0`: **`65.6%`** (`21/32`)
-  - **Thaladex `v0.5.0`:** **`75.0%`** (`24/32`, `6/8` on every held-out shard), **`0` context overflows and `0` GPU OOMs across `482` turns** (`67.74%` KV hit rate, `241.1 ms` `gpu_prompt_ms`, `3.57 Wh/pass`). *(Promising observed improvement; `n = 32` is too small to establish `p < 0.05` statistical significance: two-sided exact McNemar `p = 0.2266` vs native, `p = 0.5078` vs `v0.4.0`.)*
-- **120-session longitudinal memory (`A8`):** **`98.7%` fewer context tokens** compared with full-history replay, with `100.0%` deterministic recall, supersession, deletion, and restart checks (tracked separately from cold-start natural-language QA).
-- **3-benchmark QA average (`LoCoMo` + `LongMemEval` + `CL-bench-Life`):** **`66.98%`** (`+6.51 pp` over `v0.4.0`) on `Qwen3-30B-A3B` and **`63.17%`** (`+1.00 pp`) on `Gemma 4 12B`, while **selective Cadence NPU reranking** (`rerank_conditional_margin = 0.15`) skips **`23.5%`** (`36/153`) of external NPU HTTP calls on decisive queries and the upgraded **pure-Rust heuristic reranker** lifts `CL-bench-Life 27` by **`+4.26 pp`** (`16/0` paired flips, `p = 0.000031`).
-- **Schema v8, `0.224 ms` compile LRU cache & table-aware chunking:** Bounded compile LRU cache delivers **`0.224 ms` p50 cache hits** (`480x` to `1,113x` faster than uncached compile) with automatic invalidation via `store_gen` triggers and live-verified `v0.4.0` rollback compatibility. Structure-aware Markdown/TSV table chunking preserves headers across splits (`31/31` chunks retain full 18-column headers vs `1/32` baseline, `+4.26 pp` on vault-indexed `CL-bench-Life 27`, `p = 0.0226`).
-- **Packaged integrations & tests:** Ships `integrations/context-proxy/` (`14/14` unit tests), ready-to-run `configs/v05-recommended.toml` and `configs/v05-rust-only.toml`, CLI `--version`, and **`221` passing workspace tests** (`0` failed, `3` ignored heavy benchmarks/live smoke) with `0` clippy warnings (`-D warnings`).
-- **Honest limitations:** `opencode v2.3.2` exhibits an internal `compaction.failed` harness abort on MCP-attached constrained sessions (deferred to `v0.6.0`), and small-sample coding lifts are reported with exact McNemar p-values rather than overclaimed as statistically proven.
+![Thaladex v0.6.0 CL-Bench 27 criteria passed, reader tokens, and full task solves](docs/assets/github-v06-clbench-efficiency.png)
+
+![Thaladex v0.6.0 hardened live coding-agent finalizers: 16 of 16 passed with zero overflows](docs/assets/github-v06-coding-finalizers.png)
+
+*Earlier `v0.5.0` highlights preserved in [CHANGELOG.md](CHANGELOG.md) and [BENCHMARKS.md](BENCHMARKS.md): schema v8 + `0.224 ms` p50 compile LRU cache, `98.7%` fewer context tokens vs full-history replay over 120 sessions (`A8`), and table-header-preserving vault chunking.*
 
 ## What is Implemented
 
@@ -139,13 +138,13 @@ Thaladex is engineered for transparency. Before adopting it, review its current 
 | Area | Current Implementation | Known Limitation |
 | :--- | :--- | :--- |
 | **Vector Indexing** | In-RAM two-stage quantized ANN (`src/ann.rs`) plus live disk-backed `.tseg` segments (`src/ann_disk.rs`, `POST /v1/memory/ann/compact`, auto-compacted above `500,000` vectors in `/v1/memory/sleep`) benchmarked at `1,000,000` x 384d (`2.34 ms` warm p50, `0.9967` R@10) | In-RAM ANN is capped at `1,000,000` vectors per DB and `16` cached DBs. The `1M`-vector `.tseg` scale benchmark uses synthetic clustered vectors. |
-| **Answer Quality** | Reproducible E2E LLM-as-Judge harness with per-question traces and SHA-256 manifests (`LoCoMo 93 QA`, `LongMemEval 60 QA`, `CL-bench-Life 27`) | v0.4.0 scores use a pinned local `Qwen3-30B-A3B-Instruct` judge across `8B` to `35B` local readers plus `30`-QA cloud frontier canaries; absolute scores vary by reader model and judge. |
+| **Answer Quality** | Reproducible E2E LLM-as-Judge harness with per-question traces and SHA-256 manifests (`LoCoMo 93 QA`, `LongMemEval 60 QA`, `CL-Bench 27`) | v0.6.0 scores carry forward from `b7c67480` via `182/182` byte-identical context parity. Independent unseen confirmation on long-horizon QA remains limited; multi-message chronological date resolution is deferred beyond v0.6.0. |
 | **Context Compiler** | Deterministic submodular MMR selection with a calibrated pure-Rust token estimator | Token counts are a conservative estimate, not a model-specific tokenizer; leave headroom for tight provider limits. |
 | **Entity & Triple Extraction** | Deterministic zero-LLM pattern matching, canonicalization, and explicit triple fields | Not an LLM-driven open-IE pipeline unless the opt-in `llm_endpoint` sidecar is configured. |
 | **Temporal Decay** | Adaptive exponential retention heuristic (`exp(-t / S)`) with `procedural` exemption | A practical scoring heuristic for recency and reinforcement, not a clinically validated cognitive model. |
 | **Audit Ledger** | SHA-256 hash chain over `folio_audit` with full-chain verification | Tamper-evident, not tamper-proof: a party with write access can rewrite the whole chain, so export the `head_hash` externally if you need anchoring. Rows written before v0.3 are reported as `legacy_unchained_entries`. |
 | **Deployment Topology** | Single-node local SQLite (WAL mode), loopback-only HTTP + MCP stdio | Not a distributed multi-node cluster or multi-tenant cloud service. |
-| **Security Review** | Cloudflare Security Audit Skill (`cloudflare/security-audit-skill`, 6-phase standard profile) run by Codex Luna with vendored Node validators, plus automated Rust regression tests | Agent-driven review using a published audit methodology, not a third-party penetration test or compliance certification (see [AUDIT.md](AUDIT.md)). |
+| **Security Review** | 4-wave Cloudflare Security Audit Skill (`gpt-6-luna`, `effort = high`, `17` coverage units, `8/8` Node validator checks) plus `bwrap --unshare-net` regression tests | Agent-driven source review, not a third-party penetration test. Reports `0` confirmed vulnerabilities and `1` deployment-dependent `needs_validation` note (`thaladex:proxy-checkpoint-path-race`, mitigated via `0700`/`0600` layout; Wave 4 original `incomplete` tag preserved in [AUDIT.md](AUDIT.md)). |
 
 ## For AI agents
 
@@ -207,7 +206,7 @@ cargo test --workspace --locked
 
 ```sh
 mkdir -p ./vault ./state
-./target/release/thaladex-memory examples/sample-settings.toml.example serve-http
+./target/release/thaladex-memory configs/v06-recommended.toml serve-http
 ```
 
 The sample configuration binds to `127.0.0.1:15830` (`Config::default()` binds to `127.0.0.1:5890`). Non-loopback bind addresses are rejected at startup.
@@ -329,7 +328,7 @@ See [BENCHMARKS.md](BENCHMARKS.md) and [`benchmarks/external/README.md`](benchma
 
 Thaladex enforces `#![forbid(unsafe_code)]` across the workspace, validates upstream embedding/rerank URLs against loopback/allowlist rules, blocks cloud metadata endpoints, enforces pre-write secret redaction, hash-chains every new audit record, and applies strict CSP/framing headers to embedded UI routes. GitHub Actions CI runs `cargo check`, `cargo clippy -D warnings`, `cargo test`, an unsafe-code guard, and an em/en dash style check, and benchmark script syntax checks on pushes to `main` and on pull requests.
 
-See [AUDIT.md](AUDIT.md) for the full Cloudflare Security Audit (CLEAN PASS, 0 confirmed, 0 open needs_validation). See [docs/SECURITY.md](docs/SECURITY.md) for vulnerability disclosure procedures.
+See [AUDIT.md](AUDIT.md) for the v0.6.0 4-wave Cloudflare Security Audit (0 confirmed vulnerabilities, 1 deployment-mitigated `needs_validation` note) and prior release audit trail. See [docs/SECURITY.md](docs/SECURITY.md) for vulnerability disclosure procedures.
 
 ## Road to v1.0
 
@@ -340,7 +339,8 @@ Thaladex follows a milestone-driven path to `v1.0.0`, keeping `0` default write-
 | **`v0.3.3`** | Shipped | SQLite hybrid FTS5 + vector RRF, multi-hop PPR, bi-temporal facts, SHA-256 audit ledger, DiskANN `.tseg` 1M-vector scale |
 | **`v0.4.0`** | Shipped | Cadence v2.0 NPU 4-bucket reranking, fixed `12 GB` GPU VRAM proof, long-query recall hardening, zero-compile release packaging |
 | **`v0.5.0`** | **Shipped (2026-12-12)** | Subtractive audit, schema v8 + `0.224 ms` compile LRU cache, selective Cadence margin gating (`-23.5%` calls), upgraded pure-Rust reranker, table-aware chunking, packaged context proxy (`24/32` held-out RTX 3060 coding, `0` overflows), `98.7%` 120-session replay token reduction, persistence chaos + live-verified `v0.4.0` rollback |
-| **`v0.6.0`** | Next | Automatic live MCP version/runtime status handshake (`memory_status`), public HTTP/MCP/CLI `delete_fact` with ledger audit, `opencode v2.3.2` compaction compatibility, conversational vs. instruction-following seesaw refinement, and full GitHub visual refresh under the scientific-instrumentation theme |
+| **`v0.6.0`** | **Shipped (2026-12-22)** | Combined default (`cand_margin015`), `+10.71%` LoCoMo / `+20.00%` LongMemEval / `+4.35%` CL-Bench 27 (`-13.76%` tokens vs `v0.5.1`), `16/16` live Echo OpenCode/LMX finalizers (`0` overflows), durable `source_ref_tombstones` (`409`), 7 security patches, 4-wave Cloudflare audit (`0` confirmed), hardened systemd packaging, and refreshed scientific-instrumentation release visuals |
+| **`v0.7.0`** | Next | Multi-message chronological event-date resolution, broader unseen generalization evaluation, `dirfd` + `O_NOFOLLOW` checkpoint locking, and duplicate-header rejection in `thaladex_proxy.py` |
 | **`v1.0.0`** | Target | Frozen API/schema/MCP compatibility contract, multi-client production hardening, and complete end-to-end reproducibility suite |
 
 ## License

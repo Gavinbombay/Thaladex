@@ -821,10 +821,12 @@ pub fn rebuild_scenes(
                 "SELECT id, episode_id, statement, valid_from
                  FROM facts
                  WHERE corpus = ?1 AND status = 'active'
+                   AND valid_from <= ?3 AND (valid_until IS NULL OR valid_until > ?3)
+                   AND NOT EXISTS(SELECT 1 FROM episodes e WHERE e.id=facts.episode_id AND e.event_time > ?3)
                  ORDER BY valid_from ASC, id ASC
                  LIMIT ?2",
             )?;
-            stmt.query_map(params![target_corpus, MAX_SCENE_ITEMS_PER_CORPUS], |r| {
+            stmt.query_map(params![target_corpus, MAX_SCENE_ITEMS_PER_CORPUS, now], |r| {
                 Ok(FactRow {
                     id: r.get(0)?,
                     episode_id: r.get(1)?,
@@ -865,12 +867,14 @@ pub fn rebuild_scenes(
         let episodes: Vec<EpRow> = {
             let mut stmt = conn.prepare(
                 "SELECT id, title, content, created_at
-                 FROM episodes
-                 WHERE corpus = ?1
+                 FROM v06_parents e
+                 WHERE corpus = ?1 AND (event_time IS NULL OR event_time <= ?3)
+                   AND NOT EXISTS(SELECT 1 FROM facts f WHERE f.episode_id=e.id
+                      AND (f.valid_from > ?3 OR f.valid_until <= ?3))
                  ORDER BY created_at ASC, id ASC
                  LIMIT ?2",
             )?;
-            stmt.query_map(params![target_corpus, MAX_SCENE_ITEMS_PER_CORPUS], |r| {
+            stmt.query_map(params![target_corpus, MAX_SCENE_ITEMS_PER_CORPUS, now], |r| {
                 Ok(EpRow {
                     id: r.get(0)?,
                     title: r.get(1)?,
@@ -1227,11 +1231,22 @@ pub fn list_scenes(
                 start_at, end_at, member_count, updated_at
          FROM mem_scenes
          WHERE (?1 IS NULL OR corpus = ?1)
+           AND NOT EXISTS (
+             SELECT 1 FROM scene_members m
+             LEFT JOIN facts f ON m.record_kind='fact' AND f.id=m.record_id
+             LEFT JOIN v06_parents p ON m.record_kind='episode' AND p.id=m.record_id
+             WHERE m.scene_id=mem_scenes.id AND (
+                (m.record_kind='fact' AND (f.id IS NULL OR f.status!='active' OR f.valid_from>?3 OR f.valid_until<=?3
+                  OR EXISTS(SELECT 1 FROM episodes e WHERE e.id=f.episode_id AND e.event_time>?3)))
+                OR (m.record_kind='episode' AND (p.id IS NULL OR p.event_time>?3
+                  OR EXISTS(SELECT 1 FROM facts c WHERE c.episode_id=p.id AND (c.valid_from>?3 OR c.valid_until<=?3))))
+             )
+           )
          ORDER BY end_at DESC, updated_at DESC, id DESC
          LIMIT ?2",
     )?;
     let mut scenes = stmt
-        .query_map(params![corpus, capped], row_to_scene)?
+        .query_map(params![corpus, capped,canonical_utc_rfc3339(Utc::now())], row_to_scene)?
         .collect::<std::result::Result<Vec<_>, _>>()?;
     for sc in &mut scenes {
         sc.members = load_scene_members(conn, sc.id)?;
@@ -1301,11 +1316,22 @@ pub fn match_scenes(
                 start_at, end_at, member_count, updated_at
          FROM mem_scenes
          WHERE (?1 IS NULL OR corpus = ?1)
+           AND NOT EXISTS (
+             SELECT 1 FROM scene_members m
+             LEFT JOIN facts f ON m.record_kind='fact' AND f.id=m.record_id
+             LEFT JOIN v06_parents p ON m.record_kind='episode' AND p.id=m.record_id
+             WHERE m.scene_id=mem_scenes.id AND (
+                (m.record_kind='fact' AND (f.id IS NULL OR f.status!='active' OR f.valid_from>?2 OR f.valid_until<=?2
+                  OR EXISTS(SELECT 1 FROM episodes e WHERE e.id=f.episode_id AND e.event_time>?2)))
+                OR (m.record_kind='episode' AND (p.id IS NULL OR p.event_time>?2
+                  OR EXISTS(SELECT 1 FROM facts c WHERE c.episode_id=p.id AND (c.valid_from>?2 OR c.valid_until<=?2))))
+             )
+           )
          ORDER BY end_at DESC, id DESC
          LIMIT 500",
     )?;
     let candidates = stmt
-        .query_map(params![corpus], row_to_scene)?
+        .query_map(params![corpus,canonical_utc_rfc3339(Utc::now())], row_to_scene)?
         .collect::<std::result::Result<Vec<_>, _>>()?;
 
     let mut scored = Vec::new();
@@ -1481,6 +1507,7 @@ pub fn list_foresight(
          FROM foresight_states
          WHERE (?1 IS NULL OR corpus = ?1)
            AND (?2 IS NULL OR status = ?2)
+           AND NOT EXISTS(SELECT 1 FROM v06_sources s WHERE s.episode_id=source_episode_id)
          ORDER BY priority DESC,
                   COALESCE(due_at, '9999-12-31T23:59:59.999999999Z') ASC,
                   updated_at DESC,
@@ -1660,11 +1687,15 @@ pub fn query_active_foresight_with_options(
          FROM foresight_states
          WHERE status = 'open'
            AND (?1 IS NULL OR corpus = ?1)
+           AND (source_episode_id IS NULL OR EXISTS(
+              SELECT 1 FROM v06_parents e WHERE e.id=source_episode_id
+                AND (e.event_time IS NULL OR e.event_time<=?2)
+                AND NOT EXISTS(SELECT 1 FROM facts f WHERE f.episode_id=e.id AND (f.valid_from>?2 OR f.valid_until<=?2))))
          ORDER BY priority DESC, updated_at DESC, id DESC
          LIMIT 500",
     )?;
     let candidates = stmt
-        .query_map(params![corpus], row_to_foresight)?
+        .query_map(params![corpus,as_of_canon], row_to_foresight)?
         .collect::<std::result::Result<Vec<_>, _>>()?;
 
     let mut matches = Vec::new();

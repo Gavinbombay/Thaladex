@@ -107,3 +107,10 @@ v0.3 adds four subsystems. All remain pure Rust under `#![forbid(unsafe_code)]`,
 ### 4.5 Zero-GPU-VRAM Accelerator Placement
 
 The reference deployment keeps the memory engine off the discrete GPU entirely: Stage-1 embeddings run on the Intel NPU (`bge-small-en-v1.5`), and Stage-2 cross-encoder reranking runs on the Arc iGPU through OpenVINO (`bge-reranker-v2-m3` FP16, served over loopback `/v1/rerank` by `benchmarks/external/bench_npu_reranker.py --serve-ov-model`). Thaladex itself only speaks OpenAI-compatible HTTP, so any other placement (discrete GPU, CPU, or cloud) works without code changes, and every accelerator remains fail-open.
+
+## v0.6.0 Architecture Updates
+
+- **Default Profile:** `configs/v06-recommended.toml` and `deploy/thaladex-memory.toml.example` default to Combined mode (`rerank_mode = "combined"`, `rerank_conditional_margin = 0.15`). Pure-Rust standalone operation remains in `configs/v06-rust-only.toml`.
+- **Durability & Withdrawal Contract:** Scoped `source_ref_tombstones` and `v06_sources` persist withdrawals across restarts (HTTP `409 SOURCE_REF_TOMBSTONED` on unkeyed retry). In-place downgrade to `v0.5.x` is unsafe because older binaries ignore `source_ref_tombstones`; rollback requires restoring a full pre-upgrade snapshot.
+- **Security Hardening:** Adds `src/compiler.rs` provenance marker escaping (`CAND-008`), expanded `src/redaction.rs` patterns preserving benign `Thread-Token` (`CAND-009`), fast-path `layer`/`corpus` checks (`CAND-004`), `embed_missing` withdrawal filtering (`CAND-010`), bounded `O(N)` overlap (`CAND-001`), and hardened loopback/auth/size checks in `thaladex_proxy.py` (`CAND-005`).
+- **Context Continuity:** `src/reader_state.rs`, `src/kv_records.rs`, and `src/structured_agg.rs` handle reader-state propagation and table-safe structured aggregation.

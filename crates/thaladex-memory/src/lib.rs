@@ -1,3 +1,4 @@
+#![recursion_limit = "256"]
 #![forbid(unsafe_code)]
 pub mod ann;
 pub mod ann_disk;
@@ -10,14 +11,17 @@ pub mod demo;
 pub mod embedding;
 pub mod http;
 pub mod index;
+pub mod kv_records;
 pub mod ledger;
 pub mod log;
 pub mod mcp;
 pub mod memory;
 pub mod ppr;
+pub mod reader_state;
 pub mod redaction;
 pub mod rerank;
 pub mod scenes;
 pub mod search;
 pub mod store;
+pub mod structured_agg;
 pub mod ui;

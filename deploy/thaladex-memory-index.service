@@ -2,13 +2,30 @@
 [Unit]
 Description=Thaladex Memory Indexer
 After=network-online.target
+Wants=network-online.target
 
 [Service]
 Type=oneshot
 User=thaladex-memory
 Group=thaladex-memory
-ExecStart=/usr/local/bin/thaladex-memory --config /etc/thaladex-memory/config.toml index
+StateDirectory=thaladex-memory thaladex-memory/state thaladex-memory/vault
+StateDirectoryMode=0750
+WorkingDirectory=/var/lib/thaladex-memory
+ConfigurationDirectory=thaladex-memory
+ConfigurationDirectoryMode=0750
+EnvironmentFile=-/etc/thaladex-memory/env
+ExecStart=/usr/local/bin/thaladex-memory /etc/thaladex-memory/config.toml index
 NoNewPrivileges=yes
 PrivateTmp=yes
+PrivateDevices=yes
 ProtectSystem=strict
 ProtectHome=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+CapabilityBoundingSet=
+ReadWritePaths=/var/lib/thaladex-memory
+
+[Install]
+WantedBy=multi-user.target

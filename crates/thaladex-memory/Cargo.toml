@@ -1,6 +1,6 @@
 [package]
 name = "thaladex-memory"
-version = "0.5.0"
+version = "0.6.0"
 edition = "2024"
 license = "Apache-2.0"
 description = "Local-first, auditable memory engine for AI agents with SQLite WAL, hybrid lexical/vector retrieval, Stage-2 reranking, and token-budget context compilation."
@@ -30,7 +30,7 @@ rusqlite = { version = "0.38", features = ["bundled"] }
 axum = "0.8"
 hyper = { version = "1", features = ["server", "http1"] }
 hyper-util = { version = "0.1", features = ["tokio", "service"] }
-tokio = { version = "1", features = ["rt-multi-thread", "net", "macros", "sync", "time"] }
+tokio = { version = "1", features = ["rt-multi-thread", "net", "macros", "sync", "time", "signal"] }
 
 [dev-dependencies]
 

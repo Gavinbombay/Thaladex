@@ -10,6 +10,7 @@ pub const GENESIS_PREV_HASH: &str = "GENESIS";
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct LedgerVerification {
     pub ok: bool,
+    pub status: String,
     pub total_entries: usize,
     pub chained_entries: usize,
     pub legacy_unchained_entries: usize,
@@ -169,26 +170,34 @@ pub fn verify_ledger(conn: &Connection) -> Result<LedgerVerification> {
     let cols = folio_audit_columns(conn)?;
     if cols.is_empty() {
         return Ok(LedgerVerification {
-            ok: true,
+            ok: false,
+            status: "empty".to_string(),
             total_entries: 0,
             chained_entries: 0,
             legacy_unchained_entries: 0,
             head_hash: None,
             first_broken_seq: None,
-            reason: None,
+            reason: Some("folio_audit table is absent; no hash chain to verify".to_string()),
         });
     }
     if !cols.contains("prev_hash") || !cols.contains("entry_hash") {
         let count: i64 = conn.query_row("SELECT COUNT(*) FROM folio_audit", [], |r| r.get(0))?;
         let total = usize::try_from(count).unwrap_or(0);
+        let status = if total == 0 { "empty" } else { "unchained" };
+        let reason = if total == 0 {
+            "ledger has no entries to verify"
+        } else {
+            "ledger schema lacks prev_hash/entry_hash columns (unchained legacy entries)"
+        };
         return Ok(LedgerVerification {
-            ok: true,
+            ok: false,
+            status: status.to_string(),
             total_entries: total,
             chained_entries: 0,
             legacy_unchained_entries: total,
             head_hash: None,
             first_broken_seq: None,
-            reason: None,
+            reason: Some(reason.to_string()),
         });
     }
 
@@ -277,13 +286,91 @@ pub fn verify_ledger(conn: &Connection) -> Result<LedgerVerification> {
         head_hash = Some(entry_hash);
     }
 
+    let (status, ok, final_reason) = if first_broken_seq.is_some() {
+        ("failed".to_string(), false, reason)
+    } else if total_entries == 0 {
+        (
+            "empty".to_string(),
+            false,
+            Some("ledger has no entries to verify".to_string()),
+        )
+    } else if chained_entries == 0 {
+        (
+            "unchained".to_string(),
+            false,
+            Some("ledger contains only legacy unchained entries".to_string()),
+        )
+    } else if legacy_unchained_entries > 0 {
+        (
+            "partial".to_string(),
+            false,
+            Some("ledger has legacy unchained prefix before hash-chained entries".to_string()),
+        )
+    } else {
+        ("verified".to_string(), true, None)
+    };
     Ok(LedgerVerification {
-        ok: first_broken_seq.is_none(),
+        ok,
+        status,
         total_entries,
         chained_entries,
         legacy_unchained_entries,
         head_hash,
         first_broken_seq,
-        reason,
+        reason: final_reason,
     })
+}
+
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct TrustedLedgerVerification {
+    pub report: LedgerVerification,
+    pub expected_head_hash: Option<String>,
+    pub expected_min_count: Option<usize>,
+    pub head_matches: bool,
+    pub rollback_detected: bool,
+    pub trusted_valid: bool,
+}
+
+pub fn verify_ledger_with_trusted_head(
+    conn: &Connection,
+    expected_head_hash: Option<&str>,
+    expected_min_count: Option<usize>,
+) -> Result<TrustedLedgerVerification> {
+    let report = verify_ledger(conn)?;
+    let head_matches = expected_head_hash
+        .map(|eh| report.head_hash.as_deref() == Some(eh))
+        .unwrap_or(true);
+    let count_ok = expected_min_count
+        .map(|min_c| report.total_entries >= min_c)
+        .unwrap_or(true);
+    let rollback_detected = report.ok && (!head_matches || !count_ok);
+    let trusted_valid = report.ok && head_matches && count_ok;
+    Ok(TrustedLedgerVerification {
+        report,
+        expected_head_hash: expected_head_hash.map(ToString::to_string),
+        expected_min_count,
+        head_matches,
+        rollback_detected,
+        trusted_valid,
+    })
+}
+
+/// Preserve the legacy response for unanchored validation.
+#[derive(Default, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct Checkpoint {
+    pub expected_head_hash: Option<String>,
+    pub expected_min_count: Option<usize>,
+}
+
+impl Checkpoint {
+    pub fn verify(&self, store: &crate::memory::MemoryStore) -> Result<serde_json::Value> {
+        if self.expected_head_hash.is_none() && self.expected_min_count.is_none() {
+            return Ok(serde_json::to_value(store.verify_ledger()?)?);
+        }
+        Ok(serde_json::to_value(verify_ledger_with_trusted_head(
+            store.connection(), self.expected_head_hash.as_deref(), self.expected_min_count,
+        )?)?)
+    }
 }

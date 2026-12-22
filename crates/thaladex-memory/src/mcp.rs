@@ -49,6 +49,10 @@ pub fn tools() -> Value {
                     "title": {"type": "string", "maxLength": 256},
                     "content": {"type": "string", "maxLength": memory::MAX_CONTENT_CHARS},
                     "source": {"type": "string", "maxLength": memory::MAX_LABEL_CHARS, "default": "mcp"},
+                    "producer_id":{"type":"string"}, "event_id":{"type":"string"},
+                    "event_time":{"type":"string"}, "event_order":{"type":"integer"},
+                    "revision":{"type":"integer","minimum":0}, "chunk_pos":{"type":"integer","minimum":0},
+                    "source_ref":{"type":"string"}, "role":{"type":"string"}, "source_time_basis":{"type":"string"},
                     "extract": {"type": "boolean", "default": false}
                 },
                 "required": ["title", "content"],
@@ -183,7 +187,14 @@ pub fn tools() -> Value {
                     "length_penalty_mode": {"type": "string", "enum": ["current_v04", "legacy_v032", "intent_gated"], "default": "current_v04"},
                     "exclude_hashes": {"type": "array", "maxItems": compiler::MAX_EXCLUDE_ITEMS, "items": {"type": "string", "minLength": compiler::MIN_EXCLUDE_HASH_PREFIX_LEN, "maxLength": 64}},
                     "exclude_texts": {"type": "array", "maxItems": compiler::MAX_EXCLUDE_ITEMS, "items": {"type": "string", "maxLength": compiler::MAX_EXCLUDE_TEXT_CHARS}},
-                    "max_core_block_tokens": {"type": "integer", "minimum": 0, "maximum": compiler::MAX_TOKEN_BUDGET}
+                    "max_core_block_tokens": {"type": "integer", "minimum": 0, "maximum": compiler::MAX_TOKEN_BUDGET},
+                    "temporal_mode": {"type": "string", "enum": ["current", "strict_valid_time", "known_at", "mixed_legacy"]},
+                    "reinforcement_policy": {"type": "string", "enum": ["emitted_once", "no_implicit", "legacy_on_retrieve"]},
+                    "speculative": {"type": "boolean"},
+                    "occurrence_predicate": {"type": "string", "maxLength": 256},
+                    "delivery_envelope":{"type":"boolean","default":false},"max_reader_tokens":{"type":"integer","minimum":1},"reserved_output_tokens":{"type":"integer","minimum":0},"item_token_counts":{"type":"object","additionalProperties":{"type":"integer","minimum":0}},
+                    "max_envelope_bytes":{"type":"integer","minimum":1},
+                    "nth_occurrence": {"type": "integer", "minimum": 1, "maximum": 1000}
                 },
                 "required": ["query"],
                 "additionalProperties": false
@@ -206,10 +217,13 @@ pub fn tools() -> Value {
         }),
         json!({
             "name": "memory_verify_ledger",
-            "description": "Verify the tamper-evident SHA-256 hash chain over folio_audit entries",
+            "description": "Verify the audit chain, optionally against an external checkpoint",
             "inputSchema": {
                 "type": "object",
-                "properties": {},
+                "properties": {
+                    "expected_head_hash":{"type":"string","minLength":64,"maxLength":64},
+                    "expected_min_count":{"type":"integer","minimum":0}
+                },
                 "additionalProperties": false
             }
         }),
@@ -334,6 +348,24 @@ fn string<'a>(args: &'a Value, key: &str) -> Result<&'a str> {
         .with_context(|| format!("missing string {key}"))
 }
 
+// Metadata must be validated and committed with the row. Reuse the batch
+// transaction and its identity checks, preserving the legacy single-row shape.
+pub(crate) fn write_episode(config: &Config, mut raw: Value, extract: bool, mcp: bool) -> Result<Value> {
+    if mcp && raw.get("source").is_none() { raw["source"] = json!("mcp"); }
+    if ["event_time","event_order","event_id","producer_id","revision","chunk_pos",
+        "role","source_ref","source_time_basis","facts"].iter().any(|k| raw.get(*k).is_some()) {
+        ensure!(!extract && raw.get("facts").is_none(), "use batch for nested facts");
+        let episode = serde_json::from_value(raw).context("invalid episode")?;
+        let store = MemoryStore::open(&config.state_root)?;
+        let emb = Embedder::new(config)?;
+        let mut result = store.ingest_batch(&BatchIngestRequest{
+            episodes:vec![episode], facts:vec![]
+        },Some(&emb),&config.model)?;
+        return Ok(result["episodes"][0].take());
+    }
+    add_episode_with_optional_extract(config, &serde_json::from_value(raw)?, extract)
+}
+
 pub(crate) fn add_episode_with_optional_extract(
     config: &Config,
     req: &NewEpisode,
@@ -448,9 +480,11 @@ fn attach_memory_search(
         limit
     };
 
-    let mut mem_hits = store.search_records_hybrid(
+    let query_model = query_vector.as_ref().map(|_| embedder.model());
+    let mut mem_hits = store.search_records_hybrid_with_model(
         query,
         query_vector.as_deref(),
+        query_model,
         layer,
         corpus,
         as_of,
@@ -631,12 +665,7 @@ pub(crate) fn call_with_build(
                 .get("extract")
                 .and_then(Value::as_bool)
                 .unwrap_or(false);
-            let mut req: NewEpisode =
-                serde_json::from_value(args.clone()).context("invalid episode arguments")?;
-            if args.get("source").is_none() {
-                req.source = "mcp".to_string();
-            }
-            add_episode_with_optional_extract(config, &req, extract)
+            write_episode(config, args.clone(), extract, true)
         }
         "memory_add_fact" => {
             let req: NewFact =
@@ -669,9 +698,18 @@ pub(crate) fn call_with_build(
                 .and_then(Value::as_str)
                 .filter(|s| !s.is_empty());
             let apply = args.get("apply").and_then(Value::as_bool).unwrap_or(false);
+            let safe = args.get("safe").and_then(Value::as_bool).unwrap_or(false);
+            let preview_only = args.get("preview_only").and_then(Value::as_bool).unwrap_or(false);
             let store = MemoryStore::open(&config.state_root)?;
             let embedder = Embedder::new(config).ok();
-            store.sleep_consolidate(config, embedder.as_ref(), layer, corpus, apply)
+            store.sleep_consolidate_with_policy(
+                config,
+                embedder.as_ref(),
+                layer,
+                corpus,
+                apply,
+                crate::memory::SleepPolicy { safe, preview_only },
+            )
         }
         "memory_block_get" => {
             let namespace = args
@@ -714,13 +752,26 @@ pub(crate) fn call_with_build(
             {
                 req.pack_format = fmt;
             }
+            ensure!(args.get("strict_envelope_budget").is_none(),"use max_envelope_bytes for a serialized payload limit");
+            let envelope = args.get("delivery_envelope").map(|v| v.as_bool().context("expected boolean")).transpose()?.unwrap_or(false);
+            let cap = args.get("max_envelope_bytes").map(|v| v.as_u64().context("expected byte limit")).transpose()?;
+            ensure!(envelope || cap.is_none(),"byte limit requires delivery_envelope");
+            // Bounded probes are read-only. Never credit an undeliverable result.
+            if envelope { req.speculative = true; req.pack_format=compiler::PackFormat::Compact; }
             let resp = compiler::compile_context_with_build(config, &req, build)?;
-            Ok(serde_json::to_value(resp)?)
+            if !envelope { return Ok(serde_json::to_value(resp)?); }
+            let value=json!({"compiled_text":resp.compiled_text,"citation_map":resp.citation_map,
+                "omitted_support":resp.omitted_support,"tokens_used":resp.tokens_used,"token_budget":resp.token_budget,
+                "degraded":resp.retrieval["degraded"],"why_empty":resp.why_empty});
+            if let Some(max)=cap {
+                ensure!(serde_json::to_vec(&value)?.len() as u64<=max,"ENVELOPE_TOO_LARGE");
+            }
+            Ok(value)
         }
         "memory_verify_ledger" => {
             let store = MemoryStore::open(&config.state_root)?;
-            let report = store.verify_ledger()?;
-            Ok(serde_json::to_value(report)?)
+            let check: crate::ledger::Checkpoint = serde_json::from_value(args.clone())?;
+            check.verify(&store)
         }
         "memory_scenes" => {
             let action = args
@@ -960,7 +1011,9 @@ pub fn dispatch(config: &Config, request: &Value) -> Option<Value> {
                 }
                 Err(error) => {
                     crate::log::error("mcp", format_args!("MCP tool failed: {error:#}"));
-                    let msg = if memory::is_redaction_blocked(&error).is_some() {
+                    let msg = if error.to_string()=="ENVELOPE_TOO_LARGE" {
+                        "ENVELOPE_TOO_LARGE"
+                    } else if memory::is_redaction_blocked(&error).is_some() {
                         "REDACTION_BLOCKED: Content blocked by secret redaction policy."
                     } else if memory::is_version_conflict(&error).is_some() {
                         "VERSION_CONFLICT: Memory block version mismatch."

@@ -1,0 +1,39 @@
+# Staged example only. No unit has been installed or enabled.
+# Stores durable withdrawal checkpoints in /var/lib/thaladex-context-proxy (mode 0700).
+[Unit]
+Description=Thaladex Hardened Context Proxy (Loopback)
+After=network-online.target thaladex-memory-http.service
+Wants=network-online.target
+
+[Service]
+Type=simple
+User=thaladex-memory
+Group=thaladex-memory
+StateDirectory=thaladex-context-proxy
+StateDirectoryMode=0700
+WorkingDirectory=/var/lib/thaladex-context-proxy
+EnvironmentFile=-/etc/thaladex-memory/proxy.env
+ExecStart=/usr/bin/python3 /usr/local/lib/thaladex-context-proxy/thaladex_proxy.py \
+  --listen-port 18641 \
+  --upstream-port 18080 \
+  --binary /usr/local/bin/thaladex-memory \
+  --rerank-mode combined \
+  --withdrawal-state /var/lib/thaladex-context-proxy/withdrawal_state.json
+Restart=on-failure
+RestartSec=3
+TimeoutStopSec=15
+UMask=0077
+NoNewPrivileges=yes
+PrivateTmp=yes
+PrivateDevices=yes
+ProtectSystem=strict
+ProtectHome=yes
+ProtectKernelTunables=yes
+ProtectKernelModules=yes
+ProtectControlGroups=yes
+RestrictAddressFamilies=AF_INET AF_INET6 AF_UNIX
+CapabilityBoundingSet=
+ReadWritePaths=/var/lib/thaladex-context-proxy
+
+[Install]
+WantedBy=multi-user.target

@@ -613,6 +613,46 @@ fn format_readable_date(d: NaiveDate) -> String {
     format!("{} {}, {}", month_full_name(d.month()), d.day(), d.year())
 }
 
+/// Saturday starting the most recent completed Saturday-Sunday weekend strictly before `anchor`.
+fn most_recent_completed_weekend_start(anchor: NaiveDate) -> NaiveDate {
+    let wd = anchor.weekday().num_days_from_monday() as i64;
+    let days_since_sat = match wd {
+        5 => 7, // Saturday -> previous weekend
+        6 => 8, // Sunday -> previous weekend
+        d => d + 2, // Mon..Fri -> most recent completed Sat-Sun
+    };
+    anchor - Duration::days(days_since_sat)
+}
+
+/// Human-readable Saturday-Sunday range starting at `sat`.
+fn format_weekend_readable(sat: NaiveDate) -> String {
+    let sun = sat + Duration::days(1);
+    if sat.year() != sun.year() {
+        format!(
+            "weekend of {} to {}",
+            format_readable_date(sat),
+            format_readable_date(sun)
+        )
+    } else if sat.month() != sun.month() {
+        format!(
+            "weekend of {} {} to {} {}, {}",
+            month_full_name(sat.month()),
+            sat.day(),
+            month_full_name(sun.month()),
+            sun.day(),
+            sun.year()
+        )
+    } else {
+        format!(
+            "weekend of {} {}-{}, {}",
+            month_full_name(sat.month()),
+            sat.day(),
+            sun.day(),
+            sat.year()
+        )
+    }
+}
+
 fn parse_weekday_name(tok: &str) -> Option<Weekday> {
     match tok {
         "monday" | "mon" => Some(Weekday::Mon),
@@ -878,25 +918,36 @@ fn resolve_relative_dates_from_naive(statement: &str, anchor: NaiveDate) -> Vec<
             i += 2;
             continue;
         }
-        // "this past <weekday>"
-        if t0 == "this" && t1 == Some("past")
-            && let Some(wd) = t2.and_then(parse_weekday_name)
-        {
-            let cur = anchor.weekday().num_days_from_monday() as i64;
-            let tgt = wd.num_days_from_monday() as i64;
-            let mut back = (cur - tgt).rem_euclid(7);
-            if back == 0 {
-                back = 7;
+        // "this past <weekday|weekend>"
+        if t0 == "this" && t1 == Some("past") {
+            if let Some(wd) = t2.and_then(parse_weekday_name) {
+                let cur = anchor.weekday().num_days_from_monday() as i64;
+                let tgt = wd.num_days_from_monday() as i64;
+                let mut back = (cur - tgt).rem_euclid(7);
+                if back == 0 {
+                    back = 7;
+                }
+                let d = anchor - Duration::days(back);
+                push_unique_date(
+                    &mut out,
+                    format!("this past {}", t2.unwrap_or("")),
+                    d.format("%Y-%m-%d").to_string(),
+                    format_readable_date(d),
+                );
+                i += 3;
+                continue;
             }
-            let d = anchor - Duration::days(back);
-            push_unique_date(
-                &mut out,
-                format!("this past {}", t2.unwrap_or("")),
-                d.format("%Y-%m-%d").to_string(),
-                format_readable_date(d),
-            );
-            i += 3;
-            continue;
+            if t2 == Some("weekend") {
+                let sat = most_recent_completed_weekend_start(anchor);
+                push_unique_date(
+                    &mut out,
+                    "this past weekend".into(),
+                    sat.format("%Y-%m-%d").to_string(),
+                    format_weekend_readable(sat),
+                );
+                i += 3;
+                continue;
+            }
         }
         // "last <unit|weekday>" / "past <weekday>"
         if t0 == "last" || t0 == "past" {
@@ -913,6 +964,17 @@ fn resolve_relative_dates_from_naive(statement: &str, anchor: NaiveDate) -> Vec<
                     format!("{t0} {}", t1.unwrap_or("")),
                     d.format("%Y-%m-%d").to_string(),
                     format_readable_date(d),
+                );
+                i += 2;
+                continue;
+            }
+            if (t0 == "last" || t0 == "past") && t1 == Some("weekend") {
+                let sat = most_recent_completed_weekend_start(anchor);
+                push_unique_date(
+                    &mut out,
+                    format!("{t0} weekend"),
+                    sat.format("%Y-%m-%d").to_string(),
+                    format_weekend_readable(sat),
                 );
                 i += 2;
                 continue;
@@ -1032,6 +1094,17 @@ fn resolve_relative_dates_from_naive(statement: &str, anchor: NaiveDate) -> Vec<
                     i += 4;
                     continue;
                 }
+                Some("weekends") => {
+                    let sat = most_recent_completed_weekend_start(anchor) - Duration::days(7);
+                    push_unique_date(
+                        &mut out,
+                        "couple of weekends ago".into(),
+                        sat.format("%Y-%m-%d").to_string(),
+                        format_weekend_readable(sat),
+                    );
+                    i += 4;
+                    continue;
+                }
                 Some("weeks") => {
                     let d = anchor - Duration::days(14);
                     push_unique_date(
@@ -1083,6 +1156,17 @@ fn resolve_relative_dates_from_naive(statement: &str, anchor: NaiveDate) -> Vec<
                         format!("{t0} {} ago", t1.unwrap_or("")),
                         d.format("%Y-%m-%d").to_string(),
                         format_readable_date(d),
+                    );
+                    i += 3;
+                    continue;
+                }
+                Some("weekend" | "weekends") => {
+                    let sat = most_recent_completed_weekend_start(anchor) - Duration::days((n - 1) * 7);
+                    push_unique_date(
+                        &mut out,
+                        format!("{t0} {} ago", t1.unwrap_or("")),
+                        sat.format("%Y-%m-%d").to_string(),
+                        format_weekend_readable(sat),
                     );
                     i += 3;
                     continue;
@@ -1236,6 +1320,13 @@ pub fn fts_date_enrichment_opt(statement: &str, anchor_rfc3339: Option<&str>) ->
     for r in resolved {
         enriched.push(' ');
         enriched.push_str(&r.iso_date);
+        if r.readable.starts_with("weekend of ")
+            && let Some(sat) = parse_iso_date(&r.iso_date)
+        {
+            let sun = sat + Duration::days(1);
+            enriched.push(' ');
+            enriched.push_str(&sun.format("%Y-%m-%d").to_string());
+        }
         if r.readable != r.iso_date {
             enriched.push(' ');
             enriched.push_str(&r.readable);

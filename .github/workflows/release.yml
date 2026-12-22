@@ -108,7 +108,7 @@ jobs:
           OS="$(uname -s)"
           ARCH="$(uname -m)"
           if [ "$OS" != "Linux" ]; then
-            echo "Error: thaladex-memory v0.3.x prebuilt binaries currently support Linux only." >&2
+            echo "Error: thaladex-memory prebuilt binaries currently support Linux only." >&2
             exit 1
           fi
           case "$ARCH" in

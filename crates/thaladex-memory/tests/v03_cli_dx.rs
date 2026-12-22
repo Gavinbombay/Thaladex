@@ -119,12 +119,12 @@ fn cli_init_creates_secure_workspace_refuses_overwrite_and_builds_index_and_ledg
         .output()
         .expect("run CLI verify-ledger");
     assert!(
-        ledger_out.status.success(),
-        "CLI verify-ledger failed: {}",
-        String::from_utf8_lossy(&ledger_out.stderr)
+        !ledger_out.status.success(),
+        "empty ledger must fail closed on CLI verify-ledger"
     );
     let ledger_json: Value = serde_json::from_slice(&ledger_out.stdout).expect("parse ledger JSON");
-    assert_eq!(ledger_json["ok"], Value::Bool(true));
+    assert_eq!(ledger_json["ok"], Value::Bool(false));
+    assert_eq!(ledger_json["status"], Value::String("empty".to_string()));
 
     // 6. Default directory when DIR is omitted (`./thaladex-workspace`)
     let default_cwd = TempDir::new().expect("default cwd");

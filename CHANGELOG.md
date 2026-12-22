@@ -5,6 +5,84 @@ All notable changes to Thaladex are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.6.0] - 2026-12-22
+
+### Added
+- **Combined release profile as default (`configs/v06-recommended.toml`, `deploy/thaladex-memory.toml.example`)**: Pairs local `bge-small-en-v1.5` embeddings with selective Cadence v2.0 Stage-2 reranking (`rerank_mode = "combined"`, `rerank_conditional_margin = 0.15`). Standalone pure-Rust profiles remain at `configs/v06-rust-only.toml` and `deploy/thaladex-memory-rust-only.toml.example`.
+- **Reader-state propagation & structured record continuity**: Added `src/reader_state.rs`, `src/kv_records.rs`, `src/structured_agg.rs`, and `integrations/context-proxy/reader_state.py` to preserve complete structured record outcomes, avoid cross-table aggregate bleed, propagate reader thinking/model state to the compiler, and extract explicit single-event dates.
+- **Persistent `source_ref_tombstones` & durable proxy checkpointing**: Added `source_ref_tombstones` (`CAND-003`) returning HTTP `409 SOURCE_REF_TOMBSTONED` across restarts on both batch and single ingestion routes while preserving corpus boundaries. Added `deploy/thaladex-context-proxy.service` and `0700`/`0600` `--withdrawal-state` checkpoint guidance.
+- **Refreshed v0.6.0 release documentation & visuals**: Updated `README.md`, `BENCHMARKS.md`, `AUDIT.md`, `SECURITY.md`, `docs/SECURITY.md`, `HOW-IT-WORKS.md`, `DESIGN.md`, and `docs/badges/security-audit.svg` with `docs/assets/thaladex-v06-release.png` and three true-zero proportional `github-v06-*.png` charts.
+
+### Security
+- **7 verified hardening patches** (base `b7c67480` -> `46d49e1`, `CAND-007` confirmed non-bug in `MemoryStore`):
+  - `CAND-001` (`src/structured_agg.rs`): Windowed overlap computation to `MAX_OVERLAP_CHARS` (`512`) chars (`O(N^2)` -> `O(N)`, UTF-8 safe).
+  - `CAND-003` (`src/memory.rs`, `src/http.rs`): Persistent `source_ref_tombstones` blocking resurrection of withdrawn unkeyed `source_ref` writes with HTTP `409 SOURCE_REF_TOMBSTONED`.
+  - `CAND-004` (`src/memory.rs`): Enforced `layer` and `corpus` predicates on `compile_parent` fast path.
+  - `CAND-005` (`integrations/context-proxy/thaladex_proxy.py`): Loopback `Host`, `Origin`, `Sec-Fetch-Site`, `Transfer-Encoding`, `Content-Length`, body size (`64 MiB`), JSON `Content-Type`, HTTP method allowlist, and optional constant-time `--auth-token` / `THALADEX_PROXY_AUTH_TOKEN`.
+  - `CAND-008` (`src/compiler.rs`): Header CR/LF stripping and escaping of forged `## [` and `[digits]` provenance markers.
+  - `CAND-009` (`src/redaction.rs`): Stripe prefixes (`sk_live_`, `rk_live_`, `sk_test_`, `rk_test_`) and 9 left-bounded secret keys while preserving benign `Thread-Token`.
+  - `CAND-010` (`src/memory.rs`): `embed_missing` skips retracted facts and facts attached to withdrawn `v06_sources`.
+- **4-wave Codex Luna (`gpt-6-luna`, `effort = high`) Cloudflare Security Audit**: `17` coverage units (`16 covered`, `1 candidate`, `0 blocked`), `8/8` Node validator checks passing, **`0` confirmed vulnerabilities**, `1` deployment-dependent `needs_validation` note (`thaladex:proxy-checkpoint-path-race`, mitigated by `0700`/`0600` checkpoint layout verified `10/10`; Wave 4 original `incomplete` status preserved in `AUDIT.md`).
+
+### Changed
+- Improved `v0.6.0` Combined (`cand_margin015`) vs `v0.5.1` on Qwen3-30B-A3B (carried forward from `b7c67480` via `182/182` byte-identical compiled-context parity):
+  - LoCoMo (`n = 93`): `56/93` (`60.22%`) -> `62/93` (`66.67%`, `+10.71%` relative)
+  - LongMemEval (`n = 60`): `30/60` (`50.00%`) -> `36/60` (`60.00%`, `+20.00%` relative)
+  - CL-Bench 27 (`n = 376`): `276/376` (`73.40%`) -> `288/376` (`76.60%`, `+4.35%` relative), reader tokens `125,123 -> 107,911` (`-13.76%`), strict solves `12/27 -> 12/27` (parity).
+- Qualified on live Echo coding agents (`16/16 VALID`, `0` overflows, `0` KV reuse, live withdrawal active): OpenCode Gemma-4-12B-Q5_K_XL (4K `4/4` `79.17s`, 8K `4/4` `114.60s`), OpenCode Qwen3-Coder-30B-A3B-IQ2_M (8K `4/4` `44.36s`), and LMX Devstral-Small-2-24B-IQ2_M (8K dual-GPU `4/4` `1159.57s`).
+- Fixed stale `v0.3.x` text in `.github/workflows/release.yml` Linux installer check.
+
+### Artifact SHA-256 Manifest (Hardened RC `46d49e1`)
+- `thaladex-memory` (`0.6.0`): `4daa4f851c17467eacf4feec84e71c17d4c31161ce25498045bc3b937ebaab24`
+- `integrations/context-proxy/thaladex_proxy.py`: `c0d1f4c7c77d5e4d98ea14009d9f48ba35e521a282354e46c0d487f6a9a23907`
+- `integrations/context-proxy/reader_state.py`: `3c9cc1e2a1370861d01f3ceecfc51466fbae2d307b16229f616f9d669e02b2e0`
+
+### Upgrade & Known Limitations
+- **Rollback boundary**: In-place downgrade from `v0.6.0` to `v0.5.1` is unsafe because `v0.5.1` ignores `source_ref_tombstones` (empirically returns HTTP `201` on a tombstoned retry). Always restore a complete pre-upgrade state snapshot when rolling back.
+- **Residual items (deferred to post-`v0.6.0`)**: Multi-message chronological date resolution, broader unseen QA confirmation, `dirfd` + `O_NOFOLLOW` checkpoint locking, and explicit duplicate-header rejection via `get_all(...)` in `thaladex_proxy.py`.
+
+## [0.6.0-rc.6] - 2026-12-16
+
+### Fixed
+- **Production withdrawal persistence (P0-A, F12)**: Corrected withdrawal replay ordering after deferred ingestion (`reset_task(..., defer_init=True)` -> `archive_positions` in `plan_exact`) and direct `IsolatedThaladex.ingest_episodes_batch` calls via post-ingest hook; covered both batch and legacy `add_episode` branches; surfaced replay failures fail-closed via `WithdrawalReplayError` instead of swallowing exceptions; preserved corpus boundaries and legitimate subsequent writes.
+- **Systemd installation, service startup, upgrade & rollback (P0-B, F07)**: Added `deploy/thaladex-memory.sysusers`, `deploy/thaladex-memory.toml.example`, `WorkingDirectory=/var/lib/thaladex-memory`, `ConfigurationDirectory=thaladex-memory`, and full least-privilege hardening to `deploy/thaladex-memory-{http,index}.service`; reconciled `docs/UPGRADE-AND-ROLLBACK.md` and `README.md`; verified real isolated systemd startup, health, ingestion, retrieval, vault indexing, graceful WAL=0 shutdown/restart, and populated-fixture v0.5.1 upgrade/rollback.
+- **Benchmark validity & evidence integrity (P0-C)**: Added authoritative `benchmarks/qualification/verified_runners.py` validity gate rejecting timeouts, non-zero exit codes, incomplete grading, missing digests, failed cache isolation, and malformed accounting while keeping validity separate from task pass/fail; added explicit cache-isolation and withdrawal fields to OpenCode summary receipts and fixed isolated store teardown; added 11 adversarial/control tests (`test_validity_gates.py`) and additive `docs/RC5-EVIDENCE-ERRATUM.md` withdrawing the unsupported RC5 14/14 claim.
+- **F15 regression coverage (P1-D)**: Replaced byte-identical F15 test fixture with realistic varied mandatory restatements, unique specifications, and redundant boilerplate across tight/medium/generous budgets without modifying compiler ranking code; verified full-suite release mutation kills against M1, M2 (exact RC4 pre-damping), M3, and M4 alongside separate end-to-end HTTP pipeline measurement.
+
+## [0.6.0-rc.5] - 2026-12-16
+
+### Fixed
+- **Compiler ranking & regression integrity (N1, F15, F16)**: Implemented representative-first cross-episode cluster damping so restated mandatory requirements retain their first representative while subsequent near-duplicate copies are damped; scoped same-episode superset domination to same-episode candidate groups; replaced vacuous compiler tests with mutation-verified regression tests (both mutations killed).
+- **Long-session continuity beyond 200 episodes (F01, F02, F05, F22)**: Added indexed `GET /v1/memory/episodes/status` endpoint and `total_count`/`truncated`/`server_cap` metadata on `GET /v1/memory/episodes`; upgraded context-proxy opening verification to distinguish `active`, `withdrawn`, `missing`, and `unverifiable` fail-closed states beyond 200 and 500+ archived episodes.
+- **Oversized tool output recovery (N3)**: Added bounded lossless multi-chunk archival for oversized tool messages (`--max-tool-archive-chars`) using line-aligned chunking and per-chunk server acknowledgment before history discard, with explicit fail-closed refusal (`oversized_tool_output_exceeds_archive_ceiling`) above the hard safety ceiling.
+- **Conservative instruction supersession (F03, F04, N4)**: Fixed colon-delimited replacement cues, excluded superseded openings from retrieval queries, and guarded against negated clauses, quoted text, code spans, and blockquotes.
+- **Evidence, audit, lifecycle & isolation (N2, N5, N6, N7, N8, N9, N11, N12, F12, F13)**: Fixed `plan_exact` to populate `omitted_source_ids` from `omitted_support.omitted_ids`; made `verify-ledger` distinguish `empty`, `unchained`, `partial`, `verified`, and `failed` (failing closed when not `verified`); filtered `list_facts` to current active facts by default (`?include_historical=true` for historical rows); enforced secret redaction and optional `layer`/`corpus` scoping on `withdraw_source`; removed retained `memory_vectors` on withdrawal and excluded withdrawn episodes from `embed_missing`; included DB inode in compile cache keys and re-verified `(db_inode, store_gen)` on cache hits; persisted proxy withdrawals across task rebuilds; added `delete_fact_scoped` and `supersedes_fact_id` foreign key on fresh schemas.
+- **Operational reliability & durability (F14, F18, N10)**: Standardized HTTP error classification (`400`/`404`/`409`/`503`/`500`) across routes; guarded proxy `do_POST` against malformed JSON (returning HTTP 400); added graceful `SIGINT`/`SIGTERM` `PRAGMA wal_checkpoint(TRUNCATE)` shutdown handling.
+- **Packaging, deployment & docs (F06, F07, F08, F09, F19, F20, N13)**: Fixed systemd unit positional config arguments, `StateDirectory`, `ReadWritePaths`, and `[Install]`; added `configs/v06-*.toml`, exact-mode quickstart, local trust boundary, upgrade/rollback guide, binary-independent proxy tests, and pinned `rustfmt.toml`.
+
+### Verified Test Baselines (RC5)
+- Rust workspace: 267 passed, 0 failed, 3 ignored across 27 test targets (`cargo test --release`).
+- Context proxy: 78 passed, 0 failed (`unittest`).
+
+## [0.5.1] - 2026-12-13
+
+### Fixed
+- **Deterministic Triple Parser & Memory Integrity (Fix 1):** Hardened `extract_triple` against pronoun/generic subjects and numbered-list prefixes (`146. ...`) without mutating verbatim source statements; preserved multi-word proper-noun subjects before copula relations; enforced conservative single-valued predicate eligibility in both `auto_supersede` and `consolidate` so unknown or multi-valued predicates default to preserving both facts. Reduced false-positive supersessions on `mab_test_time_learning_1` (`786 -> 1`, `-99.87%`) and `LongMemEval-S` (`19 -> 0`) while restoring legitimate conflict supersessions on `CR0` (`0 -> 106`) and `CR1` (`0 -> 537`).
+- **Context-Compile Budget Validation (Fix 2):** Added `budget_tokens` alias alongside canonical `token_budget` on `POST /v1/context/compile` with strict HTTP `400` rejection for zero/negative values, invalid types, and duplicate/conflicting parameters (zero silent fallbacks).
+- **Proxy Transactional Batch Ingestion (Fix 4):** Upgraded `integrations/context-proxy/thaladex_proxy.py` from sequential episode-only `POST /v1/memory/episodes` to transactional `POST /v1/memory/ingest/batch` (`<= 160` items/request) with deterministic zero-LLM-call fact extraction, `user`/`assistant` message-role filtering (`system`/`tool` persist as episodes with `facts: []`), RFC3339 source timestamps (`valid_from`), explicit `auto_supersede: false` (automatic consolidation strictly disabled), per-episode `422 REDACTION_BLOCKED` fallback isolation, and in-process SHA-256 retry deduplication.
+
+### Added
+- **Proxy Compatibility & Telemetry:** Added `--clamp-max-tokens` for strict OpenAI-compatible downstream backends and multi-engine TensorFold native/`vulkan-tf` usage telemetry extraction in `integrations/context-proxy/thaladex_proxy.py`.
+
+### Known Limitations & Deferred Candidates
+- **Known Correctness Defect (Passive-Voice Copula Supersession):** 1 remaining false-positive supersession in the 5,897-fact `mab_test_time_learning_1` banking corpus (`old:3571` `"The wrong exchange rate was used for my cash withdrawal"` -> `new:3814` `"The wrong exchange rate was used when I purchased an item."`). Tracked as a known correctness defect, not benign behavior.
+- **v0.5.x Hardening Candidate (Persistent Ingestion Idempotency):** Proxy retry deduplication is in-process only; cross-restart replay or commit-then-drop transport failures against a shared persistent DB can duplicate episodes/facts until server-side `Idempotency-Key` / persistent content-hash dedup is added to `POST /v1/memory/ingest/batch`.
+- **v0.6 Architectural Review Item (Saturated-Pool Multi-Hop PPR):** Experimental Fix 3 modifications are excluded from `v0.5.1`; multi-hop PPR ranking under saturated Stage-1 pools is archived for independent `v0.6` architectural review.
+
+### Artifact SHA-256 Manifest
+- `target/release/thaladex-memory` (`0.5.1`): `e758c75d1ea8c386f98d02ec2c1fa6ab0228932fc09285a0fa7e04bb5799e866`
+- `integrations/context-proxy/thaladex_proxy.py`: `7b2d3902e3f2726e4d4edb0c89545c14ba2fcd3ab3768fdb58106b039ae187a2`
+
 ## [0.5.0] - 2026-12-12
 
 ### Added
