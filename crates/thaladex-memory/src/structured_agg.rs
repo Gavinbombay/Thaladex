@@ -900,10 +900,7 @@ pub(crate) fn cell_matches_term(cell: &str, term: &str) -> bool {
         return true;
     }
     let term_sing_comp = compact_alnum(&term_sing);
-    if term_sing_comp.len() >= 4 && cell_comp.contains(&term_sing_comp) {
-        return true;
-    }
-    false
+    term_sing_comp.len() >= 4 && cell_comp.contains(&term_sing_comp)
 }
 
 fn phrase_in_words(haystack_norm: &str, needle_norm: &str) -> bool {
