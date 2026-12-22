@@ -1570,10 +1570,12 @@ mod tests {
         std::fs::create_dir_all(&vault_root).unwrap();
         std::fs::create_dir_all(&state_root).unwrap();
 
-        let mut cfg = Config::default();
-        cfg.vault_root = vault_root;
-        cfg.state_root = state_root.clone();
-        cfg.bind = "127.0.0.1:0".parse().unwrap();
+        let cfg = Config {
+            vault_root,
+            state_root: state_root.clone(),
+            bind: "127.0.0.1:0".parse().unwrap(),
+            ..Default::default()
+        };
 
         let ingest_req: BatchIngestRequest = serde_json::from_value(json!({
             "episodes": [

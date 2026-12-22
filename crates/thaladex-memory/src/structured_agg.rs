@@ -190,11 +190,10 @@ fn try_build_tabular_aggregate(input: &AggregateInput<'_>) -> Option<StructuredA
     // If query lacked a quoted slash-group, ratio, and time-of-day breakdown,
     // require an explicit strong statistical operator AND a matched metric column
     // so prose questions over logs with numbers never hijack packing.
-    if group_stats.is_none() && ratio_spec.is_none() && tod_stats.is_none() {
-        if !intent.has_strong_stat_op || relevant_num_cols.is_empty() {
+    if group_stats.is_none() && ratio_spec.is_none() && tod_stats.is_none()
+        && (!intent.has_strong_stat_op || relevant_num_cols.is_empty()) {
             return None;
         }
-    }
 
     // 13. Build provenance citation string.
     let citation = build_citation(&assembled.contributing_facts);
@@ -276,8 +275,8 @@ fn try_build_tabular_aggregate(input: &AggregateInput<'_>) -> Option<StructuredA
                 parts.push(m);
             }
             core_lines.push(format!("- {} [{}]: {}", g.label, g.display_terms, parts.join("; ")));
-            if let Some(rs) = &ratio_spec {
-                if let Some(rc) = compute_ratio(&assembled.rows, &g.indices, rs.num_col, rs.den_col) {
+            if let Some(rs) = &ratio_spec
+                && let Some(rc) = compute_ratio(&assembled.rows, &g.indices, rs.num_col, rs.den_col) {
                     emitted_metric_cols.insert(rs.num_col);
                     emitted_metric_cols.insert(rs.den_col);
                     let r_note = if !emitted_ratio_legend {
@@ -294,7 +293,6 @@ fn try_build_tabular_aggregate(input: &AggregateInput<'_>) -> Option<StructuredA
                         rc.n
                     ));
                 }
-            }
         }
         if gs.groups.len() == 2 {
             let g0 = &gs.groups[0];
@@ -341,8 +339,8 @@ fn try_build_tabular_aggregate(input: &AggregateInput<'_>) -> Option<StructuredA
                     delta_parts.join("; ")
                 ));
             }
-            if let Some(rs) = &ratio_spec {
-                if let (Some(r0), Some(r1)) = (
+            if let Some(rs) = &ratio_spec
+                && let (Some(r0), Some(r1)) = (
                     compute_ratio(&assembled.rows, &g0.indices, rs.num_col, rs.den_col),
                     compute_ratio(&assembled.rows, &g1.indices, rs.num_col, rs.den_col),
                 ) {
@@ -360,10 +358,9 @@ fn try_build_tabular_aggregate(input: &AggregateInput<'_>) -> Option<StructuredA
                         ));
                     }
                 }
-            }
         }
-    } else if let Some(rs) = &ratio_spec {
-        if let Some(rc) = compute_ratio(&assembled.rows, &scoped_indices, rs.num_col, rs.den_col) {
+    } else if let Some(rs) = &ratio_spec
+        && let Some(rc) = compute_ratio(&assembled.rows, &scoped_indices, rs.num_col, rs.den_col) {
             emitted_metric_cols.insert(rs.num_col);
             emitted_metric_cols.insert(rs.den_col);
             core_lines.push(format!(
@@ -375,7 +372,6 @@ fn try_build_tabular_aggregate(input: &AggregateInput<'_>) -> Option<StructuredA
                 rc.n
             ));
         }
-    }
 
     // Overall scoped metric summary (when no group comparison covers them, or for
     // explicit total/average queries without groups).
@@ -844,8 +840,7 @@ pub(crate) fn extract_exclusion_terms(query: &str) -> Vec<String> {
                     .replace(" or ", "\x1f")
                     .replace(" AND ", "\x1f")
                     .replace(" OR ", "\x1f")
-                    .replace(',', "\x1f")
-                    .replace('/', "\x1f");
+                    .replace([',', '/'], "\x1f");
                 for raw_item in replaced.split('\x1f') {
                     let mut item = raw_item
                         .trim()
@@ -965,11 +960,10 @@ pub(crate) fn fetch_authorized_facts(input: &AggregateInput<'_>) -> Option<(Vec<
             if let Some(eid) = h.get("episode_id").and_then(Value::as_i64) {
                 ep_ids.insert(eid);
             }
-        } else if rtype == "episode" {
-            if let Some(eid) = h.get("id").and_then(Value::as_i64) {
+        } else if rtype == "episode"
+            && let Some(eid) = h.get("id").and_then(Value::as_i64) {
                 ep_ids.insert(eid);
             }
-        }
     }
     if ep_ids.is_empty() {
         return None;
@@ -1262,11 +1256,10 @@ fn compute_col_profiles(
         if row.len() != ncols {
             continue;
         }
-        if let Some(hn) = skip_header {
-            if is_exact_header_match(row, hn) {
+        if let Some(hn) = skip_header
+            && is_exact_header_match(row, hn) {
                 continue;
             }
-        }
         for ci in 0..ncols {
             let val = row[ci].trim();
             if val.is_empty() {
@@ -1328,13 +1321,11 @@ fn headed_group_matches(group: &TableGroup, ep: &EpisodeTable, ep_headers: &[Str
         if g_num != e_num && gp.non_empty >= 2 && ep_p.non_empty >= 2 {
             return false;
         }
-        if g_num && e_num {
-            if let (Some(gu), Some(eu)) = (&gp.dominant_unit, &ep_p.dominant_unit) {
-                if gu != eu {
+        if g_num && e_num
+            && let (Some(gu), Some(eu)) = (&gp.dominant_unit, &ep_p.dominant_unit)
+                && gu != eu {
                     return false;
                 }
-            }
-        }
     }
     true
 }
@@ -1364,11 +1355,10 @@ fn headerless_ep_compatible(
         }
         let g_num = gp.num_ok * 10 >= gp.non_empty * 6;
         if g_num {
-            if let (Some(gu), Some(uu)) = (&gp.dominant_unit, &up.dominant_unit) {
-                if gu != uu {
+            if let (Some(gu), Some(uu)) = (&gp.dominant_unit, &up.dominant_unit)
+                && gu != uu {
                     return false;
                 }
-            }
             num_checked += 1;
             if up.num_ok * 10 >= up.non_empty * 6 {
                 num_matched += 1;
@@ -1474,13 +1464,12 @@ fn score_group_for_query(
         if let Some(u) = hdr_unit_raw {
             for w in split_words_lower(&u) {
                 let cw = singularize_word(&w);
-                if cw.len() >= 2 && !is_short_unit_stopword(&cw) && !is_generic_stopword(&cw) {
-                    if unit_canon.insert(cw.clone())
+                if cw.len() >= 2 && !is_short_unit_stopword(&cw) && !is_generic_stopword(&cw)
+                    && unit_canon.insert(cw.clone())
                         && (q_all_words.contains(&cw) || q_all_words.contains(&w))
                     {
                         score += 3;
                     }
-                }
             }
         }
 
@@ -1541,6 +1530,7 @@ fn assemble_table(facts: &[Fact], delim: char, query: &str) -> Option<AssembledT
             continue;
         }
 
+        #[allow(clippy::type_complexity)]
         let mut parsed: Vec<(Option<(usize, usize)>, &Fact, &str)> = ep_facts
             .iter()
             .map(|&f| {
@@ -1897,8 +1887,8 @@ struct ColInfo {
 fn infer_schema(headers: &[String], rows: &[Vec<String>]) -> Vec<ColInfo> {
     let ncols = headers.len();
     let mut out = Vec::with_capacity(ncols);
-    for col_idx in 0..ncols {
-        let name = headers[col_idx].trim().to_string();
+    for (col_idx, header) in headers.iter().enumerate() {
+        let name = header.trim().to_string();
         let non_empty: Vec<&str> = rows
             .iter()
             .filter_map(|r| {
@@ -2141,11 +2131,7 @@ fn parse_timestamp_cell(raw: &str) -> Option<ParsedTimestamp> {
         let d: u32 = s[3..5].parse().ok()?;
         let y: i32 = s[6..10].parse().ok()?;
         (NaiveDate::from_ymd_opt(y, m, d)?, &s[10..])
-    } else if let Some(parsed_dmy) = parse_dmy_short_month(s) {
-        parsed_dmy
-    } else {
-        return None;
-    };
+    } else { parse_dmy_short_month(s)? };
 
     let mut r = rest_after_date.trim_start();
     if let Some(stripped) = r.strip_prefix(',') {
@@ -2452,6 +2438,7 @@ fn apply_categorical_scope(
     (indices, filters)
 }
 
+#[allow(clippy::type_complexity)]
 fn apply_row_exclusions(
     indices: &[usize],
     excl_terms: &[String],
@@ -3310,13 +3297,11 @@ fn parse_query_combo_size(query: &str) -> Option<usize> {
             "of" if i > 0 && matches!(toks[i - 1].as_str(), "combination" | "combo" | "set" | "group") => true,
             _ => false,
         };
-        if matched {
-            if let Ok(k) = toks[i + 1].parse::<usize>() {
-                if (2..=4).contains(&k) {
+        if matched
+            && let Ok(k) = toks[i + 1].parse::<usize>()
+                && (2..=4).contains(&k) {
                     return Some(k);
                 }
-            }
-        }
     }
     None
 }
@@ -3422,6 +3407,7 @@ fn has_feasible_subset_in_picks(
         return false;
     }
     let mut chosen = Vec::with_capacity(k);
+    #[allow(clippy::too_many_arguments)]
     fn dfs(
         rows: &[Vec<String>],
         picks: &[usize],
@@ -3452,6 +3438,7 @@ fn has_feasible_subset_in_picks(
     dfs(rows, picks, 0, k, entity_col, duration_col, order_col, cap, &mut chosen)
 }
 
+#[allow(clippy::too_many_arguments)]
 fn find_best_feasible_subset(
     rows: &[Vec<String>],
     unique_rows: &[usize],
@@ -3471,11 +3458,10 @@ fn find_best_feasible_subset(
         if ent.is_empty() {
             continue;
         }
-        if let Some(allowed) = allowed_entities {
-            if !allowed.contains(&ent) {
+        if let Some(allowed) = allowed_entities
+            && !allowed.contains(&ent) {
                 continue;
             }
-        }
         let Some((pv, _)) = parse_numeric_cell(&rows[ri][primary_col]) else {
             continue;
         };
@@ -3485,11 +3471,10 @@ fn find_best_feasible_subset(
         if dv <= 0.0 || dv > cap + 1e-9 || !pv.is_finite() || !dv.is_finite() {
             continue;
         }
-        if let Some(oc) = order_col {
-            if parse_numeric_cell(&rows[ri][oc]).is_none() {
+        if let Some(oc) = order_col
+            && parse_numeric_cell(&rows[ri][oc]).is_none() {
                 continue;
             }
-        }
         by_ent.entry(ent).or_default().push((pv, dv, ri));
     }
 
@@ -3526,6 +3511,7 @@ fn find_best_feasible_subset(
     let mut best: Option<Vec<usize>> = None;
     let mut chosen: Vec<usize> = Vec::with_capacity(k);
 
+    #[allow(clippy::too_many_arguments)]
     fn search(
         rows: &[Vec<String>],
         pool: &[(f64, usize)],
@@ -3721,11 +3707,10 @@ fn build_detail_preservation_lines(
                 }
             }
         }
-        if let Some(dc) = duration_col {
-            if !companions.contains(&dc) {
+        if let Some(dc) = duration_col
+            && !companions.contains(&dc) {
                 companions.insert(0, dc);
             }
-        }
         for ci in select_relevant_numeric_cols(query, schema, numeric_cols, 4) {
             if companions.len() >= 2 {
                 break;
@@ -3847,11 +3832,10 @@ fn build_detail_preservation_lines(
                 }
                 if let Some(&(_, _, ri)) = short_cands.iter().find(|&&(_, _, ri)| {
                     !picked_set.contains(&ri) && normalize_phrase(&rows[ri][ec]) == ent
-                }) {
-                    if used_short_ent.insert(ent) && picked_set.insert(ri) {
+                })
+                    && used_short_ent.insert(ent) && picked_set.insert(ri) {
                         picks.push(ri);
                     }
-                }
             }
         }
 
@@ -3870,8 +3854,7 @@ fn build_detail_preservation_lines(
         // cap and distinct-entity selection count.
         if let (Some(ec), Some(dc), Some(cap), Some(k)) =
             (entity_col, duration_col, cap_limit, target_k)
-        {
-            if !has_feasible_subset_in_picks(rows, &picks, k, ec, dc, order_col, cap) {
+            && !has_feasible_subset_in_picks(rows, &picks, k, ec, dc, order_col, cap) {
                 let fav_allowed: HashSet<String> = entity_rank
                     .iter()
                     .take(4)
@@ -3911,7 +3894,7 @@ fn build_detail_preservation_lines(
                         if picked_set.insert(ri) {
                             if picks.len() >= MENU_LIMIT {
                                 let protected = picks.len().min(3);
-                                if let Some(evict_pos) = (protected..picks.len()).rev().next() {
+                                if let Some(evict_pos) = (protected..picks.len()).next_back() {
                                     let old = picks.remove(evict_pos);
                                     picked_set.remove(&old);
                                 }
@@ -3921,7 +3904,6 @@ fn build_detail_preservation_lines(
                     }
                 }
             }
-        }
 
         if !picks.is_empty() {
             lines.push(format!(
@@ -4197,8 +4179,8 @@ fn try_build_period_entity_delta(
 
     let mut deltas: Vec<(String, usize, f64, usize, f64, f64)> = Vec::new();
     for (ent, pvals) in &prev_map {
-        if let Some(cvals) = curr_map.get(ent) {
-            if pvals.len() >= 2 && cvals.len() >= 2 {
+        if let Some(cvals) = curr_map.get(ent)
+            && pvals.len() >= 2 && cvals.len() >= 2 {
                 let pm = pvals.iter().sum::<f64>() / pvals.len() as f64;
                 let cm = cvals.iter().sum::<f64>() / cvals.len() as f64;
                 let d = cm - pm;
@@ -4206,7 +4188,6 @@ fn try_build_period_entity_delta(
                     deltas.push((ent.clone(), pvals.len(), pm, cvals.len(), cm, d));
                 }
             }
-        }
     }
     if deltas.len() < 3 {
         return None;
@@ -4236,8 +4217,7 @@ fn try_build_period_entity_delta(
 
     // Largest drops first.
     deltas.sort_by(|a, b| a.5.total_cmp(&b.5));
-    let mut shown = 0usize;
-    for (ent, pn, pm, cn, cm, d) in deltas.iter().take(10) {
+    for (shown, (ent, pn, pm, cn, cm, d)) in deltas.iter().take(10).enumerate() {
         if *d >= 0.0 && shown >= 5 {
             break;
         }
@@ -4250,7 +4230,6 @@ fn try_build_period_entity_delta(
             lines.pop();
             break;
         }
-        shown += 1;
     }
     // Also show top 3 gains/flat if distinct and fits.
     let mut gains: Vec<_> = deltas.iter().filter(|x| x.5 >= 0.0).collect();

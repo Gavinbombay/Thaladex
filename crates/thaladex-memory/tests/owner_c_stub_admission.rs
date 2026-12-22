@@ -5,12 +5,14 @@ use thaladex_memory::memory::{MemoryStore, NewEpisode, NewFact};
 use thaladex_memory::rerank::prune_episode_stubs_with_facts;
 
 fn test_config(tmp: &tempfile::TempDir) -> Config {
-    let mut cfg = Config::default();
-    cfg.state_root = tmp.path().join("state");
-    cfg.vault_root = tmp.path().join("vault");
+    let cfg = Config {
+        state_root: tmp.path().join("state"),
+        vault_root: tmp.path().join("vault"),
+        compile_cache_entries: Some(64),
+        ..Default::default()
+    };
     std::fs::create_dir_all(&cfg.state_root).unwrap();
     std::fs::create_dir_all(&cfg.vault_root).unwrap();
-    cfg.compile_cache_entries = Some(64);
     cfg
 }
 

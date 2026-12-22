@@ -1681,6 +1681,7 @@ impl Drop for MemoryStore {
 
 impl MemoryStore {
     fn conn_pool() -> &'static std::sync::Mutex<HashMap<(PathBuf, u64), Vec<Connection>>> {
+        #[allow(clippy::type_complexity)]
         static POOL: std::sync::OnceLock<std::sync::Mutex<HashMap<(PathBuf, u64), Vec<Connection>>>> =
             std::sync::OnceLock::new();
         POOL.get_or_init(|| std::sync::Mutex::new(HashMap::new()))
@@ -2349,6 +2350,7 @@ impl MemoryStore {
     /// `memory_vectors`, `foresight_states`, `mem_scenes`, `agent_trajectories`),
     /// all of which maintain `trg_sgen_*` triggers on insert/update/delete.
     pub fn aux_table_presence(&self, store_gen: i64) -> Result<AuxTablePresence> {
+        #[allow(clippy::type_complexity)]
         static AUX_CACHE: std::sync::OnceLock<
             std::sync::Mutex<HashMap<(PathBuf, u64, i64), AuxTablePresence>>,
         > = std::sync::OnceLock::new();
@@ -2986,7 +2988,7 @@ impl MemoryStore {
             }
             candidates.push((manifest, seg_path));
         }
-        candidates.sort_by(|a, b| b.0.vec_gen.cmp(&a.0.vec_gen));
+        candidates.sort_by_key(|c| std::cmp::Reverse(c.0.vec_gen));
         candidates.into_iter().next()
     }
 
@@ -4754,15 +4756,14 @@ impl MemoryStore {
             let set: std::collections::BTreeSet<i64> = ids.iter().copied().collect();
             set.into_iter().collect()
         });
-        if let Some(ref eps) = dedup_eps {
-            if eps.is_empty() {
+        if let Some(ref eps) = dedup_eps
+            && eps.is_empty() {
                 return Ok(PagedFacts {
                     facts: Vec::new(),
                     truncated: false,
                     total_scanned: 0,
                 });
             }
-        }
 
         let as_of_canon = as_of
             .map(|ts| validate_timestamp(ts, "as_of"))
@@ -5284,6 +5285,7 @@ impl MemoryStore {
         corpus: Option<&str>,
         ref_time: &str,
     ) -> Result<Option<String>> {
+        #[allow(clippy::type_complexity)]
         static HORIZON_CACHE: std::sync::OnceLock<
             std::sync::Mutex<
                 HashMap<(PathBuf, u64, i64, Option<String>, Option<String>), (String, Option<String>)>,
@@ -5354,6 +5356,7 @@ impl MemoryStore {
         corpus: Option<&str>,
         ref_time: &str,
     ) -> bool {
+        #[allow(clippy::type_complexity)]
         static ELIG_CACHE: std::sync::OnceLock<
             std::sync::Mutex<
                 HashMap<(PathBuf, u64, i64, Option<String>, Option<String>), (String, Option<String>, bool)>,
@@ -5533,6 +5536,7 @@ impl MemoryStore {
         Ok(())
     }
 
+    #[allow(clippy::type_complexity)]
     pub(crate) fn episode_provenance(
         &self,
         id: i64,
@@ -7728,6 +7732,7 @@ impl MemoryStore {
         layer: Option<&str>,
         corpus: Option<&str>,
     ) -> Result<(usize, usize)> {
+        #[allow(clippy::type_complexity)]
         static FOOTPRINT_CACHE: std::sync::OnceLock<
             std::sync::Mutex<HashMap<(PathBuf, u64, i64, Option<String>, Option<String>), (usize, usize)>>,
         > = std::sync::OnceLock::new();

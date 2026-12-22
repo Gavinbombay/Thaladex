@@ -147,10 +147,12 @@ fn compile_context_and_mcp_envelope_enforce_reader_budget_and_disclose_omissions
             .unwrap();
     }
 
-    let mut cfg = Config::default();
-    cfg.vault_root = vault;
-    cfg.state_root = state;
-    cfg.endpoints = Vec::new();
+    let cfg = Config {
+        vault_root: vault,
+        state_root: state,
+        endpoints: Vec::new(),
+        ..Default::default()
+    };
 
     // Tight reader budget via CompileRequest: max_reader_tokens=160, reserved_output_tokens=60 => effective=100
     let req = CompileRequest {
@@ -189,5 +191,5 @@ fn compile_context_and_mcp_envelope_enforce_reader_budget_and_disclose_omissions
     let env = mcp::call(&cfg, "memory_compile_context", &args).unwrap();
     assert!(env["omitted_support"]["count"].as_u64().unwrap() >= 1);
     assert_eq!(env["omitted_support"]["effective_budget"].as_u64(), Some(100));
-    assert!(env["citation_map"].as_array().unwrap().len() >= 1);
+    assert!(!env["citation_map"].as_array().unwrap().is_empty());
 }

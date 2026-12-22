@@ -91,20 +91,18 @@ fn clause_has_exception_cue(clause: &str) -> bool {
 /// Strip a leading synthetic `[Chunk k/N]` framing marker if present.
 fn strip_chunk_framing(text: &str) -> (bool, &str) {
     let trimmed = text.trim_start();
-    if let Some(rest) = trimmed.strip_prefix("[Chunk ") {
-        if let Some(end) = rest.find(']') {
+    if let Some(rest) = trimmed.strip_prefix("[Chunk ")
+        && let Some(end) = rest.find(']') {
             let inner = &rest[..end];
-            if let Some((k, n)) = inner.split_once('/') {
-                if !k.is_empty()
+            if let Some((k, n)) = inner.split_once('/')
+                && !k.is_empty()
                     && !n.is_empty()
                     && k.bytes().all(|b| b.is_ascii_digit())
                     && n.bytes().all(|b| b.is_ascii_digit())
                 {
                     return (true, rest[end + 1..].trim_start());
                 }
-            }
         }
-    }
     (false, text)
 }
 

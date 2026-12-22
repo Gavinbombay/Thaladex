@@ -277,7 +277,7 @@ fn low_scoring_in_pool_reply_stays_monotonic_and_coalesces_with_anchor() {
             "{label} joined_refs must record coalesced reply"
         );
     }
-    assert!(NEIGHBOR_CONTEXT_SCORE_FACTOR > 0.0 && NEIGHBOR_CONTEXT_SCORE_FACTOR < 1.0);
+    const { assert!(NEIGHBOR_CONTEXT_SCORE_FACTOR > 0.0 && NEIGHBOR_CONTEXT_SCORE_FACTOR < 1.0); }
 }
 
 #[test]

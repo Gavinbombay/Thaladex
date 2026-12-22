@@ -408,6 +408,7 @@ pub(crate) fn try_build_kv_record_aggregate(
 }
 
 fn assemble_kv_episodes(facts: &[Fact]) -> Vec<KvEpisode> {
+    #[allow(clippy::type_complexity)]
     let mut by_ep: BTreeMap<i64, Vec<(Option<(usize, usize)>, i64, &str)>> = BTreeMap::new();
     for f in facts {
         let (marker, body) = structured_agg::strip_chunk_marker(&f.statement);
@@ -759,11 +760,10 @@ fn detect_common_url_prefixes(ep: &KvEpisode, active: &[usize]) -> HashMap<Strin
                 }
             }
         }
-        if ok {
-            if let Some(p) = common {
+        if ok
+            && let Some(p) = common {
                 out.insert(key.clone(), p);
             }
-        }
     }
     out
 }
@@ -900,14 +900,13 @@ fn emit_prefix_tally(
     let mut colon_hits = 0usize;
     let mut non_empty = 0usize;
     for &ri in indices {
-        if let Some(v) = ep.records[ri].fields.get(group_key) {
-            if !v.is_empty() {
+        if let Some(v) = ep.records[ri].fields.get(group_key)
+            && !v.is_empty() {
                 non_empty += 1;
                 if v.contains(':') {
                     colon_hits += 1;
                 }
             }
-        }
     }
     if non_empty == 0 || colon_hits * 2 < non_empty {
         return;
@@ -992,18 +991,16 @@ fn emit_minority_flag_lines(
         if Some(cm.key.as_str()) == group_key {
             continue;
         }
-        if let Some((_, k1, k2)) = focal {
-            if cm.key == *k1 || cm.key == *k2 {
+        if let Some((_, k1, k2)) = focal
+            && (cm.key == *k1 || cm.key == *k2) {
                 continue;
             }
-        }
         let mut counts: BTreeMap<String, Vec<usize>> = BTreeMap::new();
         for &ri in active {
-            if let Some(v) = ep.records[ri].fields.get(&cm.key) {
-                if !v.is_empty() {
+            if let Some(v) = ep.records[ri].fields.get(&cm.key)
+                && !v.is_empty() {
                     counts.entry(v.clone()).or_default().push(ri);
                 }
-            }
         }
         for (val, idxs) in counts {
             let vl = val.to_ascii_lowercase();
@@ -1020,11 +1017,10 @@ fn emit_minority_flag_lines(
                 .map(|&ri| {
                     let rec = &ep.records[ri];
                     let mut parts: Vec<String> = Vec::new();
-                    if let Some(ik) = id_key {
-                        if let Some(raw) = rec.fields.get(ik) {
+                    if let Some(ik) = id_key
+                        && let Some(raw) = rec.fields.get(ik) {
                             parts.push(compact_cell(raw, url_prefixes.get(ik).map(String::as_str)));
                         }
-                    }
                     if let Some((entity, k1, k2)) = focal {
                         if rec.fields.get(k1).map(String::as_str) == Some(entity.as_str()) {
                             parts.push(k1.clone());
@@ -1032,11 +1028,10 @@ fn emit_minority_flag_lines(
                             parts.push(k2.clone());
                         }
                     }
-                    if let Some(gk) = group_key {
-                        if let Some(gv) = rec.fields.get(gk) {
+                    if let Some(gk) = group_key
+                        && let Some(gv) = rec.fields.get(gk) {
                             parts.push(gv.clone());
                         }
-                    }
                     parts.join(" ")
                 })
                 .filter(|s| !s.is_empty())
@@ -1091,7 +1086,7 @@ fn build_kv_summary_lines(
             }
         }
     }
-    let min_focal = (active.len() * 4 + 4) / 5; // ceil(0.8 * n)
+    let min_focal = (active.len() * 4).div_ceil(5); // ceil(0.8 * n)
     let focal: Option<(String, String, String)> = val_key_counts
         .into_iter()
         .filter_map(|(val, kmap)| {
@@ -1171,8 +1166,8 @@ fn build_kv_summary_lines(
                     for (rlabel, ridxs) in [(k1.as_str(), &r1), (k2.as_str(), &r2)] {
                         let start_i = lines.len();
                         emit_prefix_tally(&mut lines, ep, ridxs, gk, outcome_key, &q_lower);
-                        for idx_ln in start_i..lines.len() {
-                            lines[idx_ln] = format!("{rlabel} {}", lines[idx_ln]);
+                        for line in lines.iter_mut().skip(start_i) {
+                            *line = format!("{rlabel} {line}");
                         }
                     }
                 } else {
