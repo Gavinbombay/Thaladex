@@ -49,7 +49,7 @@ All `v0.6.0` Combined-mode (`rerank_mode = "combined"`, `rerank_conditional_marg
 | `P3 d7c2ba0e` (`99` chunks, budget `3200`) | `1` | **`1`** | `0` | `len = 11225`, `agg_len = 3811` |
 | **Total** | **`182`** | **`182`** | **`0`** | **`100.0%` byte-identical** |
 
-### Live Coding-Agent Finalizers on Hardened `v0.6.0` (`46d49e1`, Echo RTX 3060 / Dual 3060+2070)
+### Live Coding-Agent Finalizers on Hardened `v0.6.0` (`46d49e1`, local RTX 3060 12 GB / dual-GPU 20 GB)
 
 All four finalizers ran with `0` KV reuse, `0` context overflows, live withdrawal enforcement active (`oc_same_store_withdrawal` on all 3 OpenCode arms and `robust-concurrent-version` on Devstral), and zero relaxed HTTP protections:
 
