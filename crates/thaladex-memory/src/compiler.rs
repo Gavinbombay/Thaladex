@@ -2685,6 +2685,57 @@ pub fn compile_candidates_with_options(
         active = kept;
     }
 
+    // Stage 1.6 (OPP-20): Deterministic qualifying-condition and role-provenance eligibility
+    // verification. Filters out explicitly counter-polar / ineligible non-pinned records
+    // BEFORE source-group normalization so remaining eligible evidence normalizes cleanly
+    // and never pads spare budget with disqualifying items (honest shortfall).
+    let elig_spec = crate::eligibility::QueryEligibilitySpec::from_query(
+        query,
+        opts.as_of.as_deref().is_some_and(|s| !s.is_empty()),
+    );
+    let mut verified_eligible_ids: HashSet<String> = HashSet::new();
+    if !elig_spec.is_empty() {
+        let mut kept: Vec<(CandidateItem, usize)> = Vec::with_capacity(active.len());
+        for (mut cand, est) in active {
+            if cand.pinned {
+                kept.push((cand, est));
+                continue;
+            }
+            let src_role = opts
+                .provenance
+                .get(&cand.id)
+                .and_then(|p| p.source_role.as_deref());
+            match crate::eligibility::evaluate_candidate_eligibility(
+                &elig_spec,
+                &cand.text,
+                src_role,
+            ) {
+                crate::eligibility::EligibilityVerdict::Disqualified(reason) => {
+                    dropped.push(DroppedItem {
+                        id: cand.id,
+                        kind: cand.kind,
+                        citation: cand.citation,
+                        score: cand.raw_score.max(0.0),
+                        tokens: est,
+                        why_dropped: reason.to_string(),
+                    });
+                }
+                crate::eligibility::EligibilityVerdict::Verified => {
+                    if cand.raw_score.is_finite() && cand.raw_score > 0.0 {
+                        cand.raw_score *= 1.15;
+                    }
+                    verified_eligible_ids.insert(cand.id.clone());
+                    kept.push((cand, est));
+                }
+                crate::eligibility::EligibilityVerdict::Neutral => {
+                    kept.push((cand, est));
+                }
+            }
+        }
+        active = kept;
+    }
+    let _ = &verified_eligible_ids;
+
     // Stage 2: Normalize scores per source group into [0.0, 1.0] so heterogeneous sources
     // (hybrid memory RRF, reranker logits, vault RRF, core blocks) share the same scale
     // as token Jaccard similarity in MMR. Proactive signals (foresight, scenes,
@@ -3201,6 +3252,13 @@ pub fn compile_candidates_with_options(
         Some("budget_too_small".to_string())
     } else if dropped.iter().all(|d| d.why_dropped == "empty") {
         Some("all_empty".to_string())
+    } else if dropped.iter().all(|d| {
+        matches!(
+            d.why_dropped.as_str(),
+            "ineligible_condition" | "ineligible_role"
+        )
+    }) {
+        Some("no_eligible_candidates".to_string())
     } else {
         Some("no_matching_context".to_string())
     };
@@ -4224,10 +4282,37 @@ pub(crate) fn compile_context_with_build(
     let mut item_provenance: HashMap<String, ItemProvenance> = HashMap::new();
     let mut present_fact_scope: HashMap<i64, (Option<String>, Option<String>)> = HashMap::new();
     for h in &mem_hits {
-        if h.get("record_type").and_then(Value::as_str) != Some("fact") {
+        let rtype = h.get("record_type").and_then(Value::as_str).unwrap_or("");
+        let Some(rec_id) = h.get("id").and_then(Value::as_i64) else { continue; };
+        if rtype == "episode" {
+            let (s_role, s_etime, s_tbasis, s_eord) = {
+                let cached = ep_prov_cache.entry(rec_id).or_insert_with(|| {
+                    store.episode_provenance(rec_id).ok().flatten()
+                });
+                cached.clone().unwrap_or((None, None, None, None))
+            };
+            let ly = h.get("layer").and_then(Value::as_str).map(ToString::to_string);
+            let cp = h.get("corpus").and_then(Value::as_str).map(ToString::to_string);
+            item_provenance.insert(
+                format!("episode:{rec_id}"),
+                ItemProvenance {
+                    fact_id: None,
+                    supersedes_fact_id: None,
+                    valid_from: None,
+                    valid_until: None,
+                    source_role: s_role,
+                    source_event_time: s_etime,
+                    source_time_basis: s_tbasis,
+                    source_event_order: s_eord,
+                    layer: ly,
+                    corpus: cp,
+                },
+            );
             continue;
         }
-        let Some(rec_id) = h.get("id").and_then(Value::as_i64) else { continue; };
+        if rtype != "fact" {
+            continue;
+        }
         let ep_id_opt = h.get("episode_id").and_then(Value::as_i64);
         let (s_role, s_etime, s_tbasis, s_eord) = if let Some(eid) = ep_id_opt {
             let cached = ep_prov_cache.entry(eid).or_insert_with(|| {
@@ -4495,6 +4580,29 @@ pub(crate) fn compile_context_with_build(
             } else {
                 let idx = candidates.len();
                 episode_keys.insert(pn.id.clone(), format!("episode:{}", pn.ep_id));
+                if !item_provenance.contains_key(&pn.id) {
+                    let (s_role, s_etime, s_tbasis, s_eord) = {
+                        let cached = ep_prov_cache.entry(pn.ep_id).or_insert_with(|| {
+                            store.episode_provenance(pn.ep_id).ok().flatten()
+                        });
+                        cached.clone().unwrap_or((None, None, None, None))
+                    };
+                    item_provenance.insert(
+                        pn.id.clone(),
+                        ItemProvenance {
+                            fact_id: pn.id.strip_prefix("fact:").and_then(|s| s.parse::<i64>().ok()),
+                            supersedes_fact_id: None,
+                            valid_from: None,
+                            valid_until: None,
+                            source_role: s_role,
+                            source_event_time: s_etime,
+                            source_time_basis: s_tbasis,
+                            source_event_order: s_eord,
+                            layer: layer.map(ToString::to_string),
+                            corpus: corpus.map(ToString::to_string),
+                        },
+                    );
+                }
                 cand_idx_by_id.insert(pn.id.clone(), idx);
                 candidates.push(CandidateItem {
                     id: pn.id,

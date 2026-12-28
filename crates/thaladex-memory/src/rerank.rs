@@ -698,6 +698,7 @@ pub fn rust_heuristic_rerank(
         .into_iter()
         .collect();
     let q_has_temporal_intent = q_all.iter().any(|t| is_temporal_intent_token(t));
+    let elig_spec = crate::eligibility::QueryEligibilitySpec::from_query(query, false);
 
     // Pre-tokenize documents once.
     let n_docs = documents.len();
@@ -862,7 +863,22 @@ pub fn rust_heuristic_rerank(
             w_sum += 0.10;
             total += 0.10 * temporal_score;
         }
-        let final_score = (total / w_sum).clamp(0.0, 1.0);
+        let mut final_score = (total / w_sum).clamp(0.0, 1.0);
+        if !elig_spec.is_empty() {
+            match crate::eligibility::evaluate_candidate_eligibility(
+                &elig_spec,
+                &documents[idx],
+                None,
+            ) {
+                crate::eligibility::EligibilityVerdict::Verified => {
+                    final_score = (final_score * 1.12 + 0.04).clamp(0.0, 1.0);
+                }
+                crate::eligibility::EligibilityVerdict::Disqualified(_) => {
+                    final_score = (final_score * 0.25).clamp(0.0, 1.0);
+                }
+                crate::eligibility::EligibilityVerdict::Neutral => {}
+            }
+        }
         scored.push(RerankCandidate {
             index: idx,
             score: final_score,

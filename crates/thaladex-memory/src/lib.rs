@@ -8,6 +8,7 @@ pub mod cognitive;
 pub mod compiler;
 pub mod config;
 pub mod demo;
+pub mod eligibility;
 pub mod embedding;
 pub mod http;
 pub mod index;
