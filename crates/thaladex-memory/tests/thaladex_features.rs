@@ -1516,7 +1516,7 @@ fn v03_ui_observatory_and_folio_security_and_wiring() {
             .unwrap();
         assert_eq!(
             csp,
-            "default-src 'self' 'unsafe-inline'; object-src 'none'; base-uri 'none'; frame-ancestors 'none';",
+            "default-src 'self'; script-src 'self' 'unsafe-inline'; style-src 'self' 'unsafe-inline'; object-src 'none'; base-uri 'none'; frame-ancestors 'none';",
             "CSP mismatch on {path}"
         );
 

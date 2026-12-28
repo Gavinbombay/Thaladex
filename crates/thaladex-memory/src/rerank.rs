@@ -268,8 +268,20 @@ fn is_bare_index_range_or_fraction(tok: &str) -> bool {
 /// (e.g. "Context partition 1-3 for task <uuid>." or "Batch 1 for job <hex>.")
 /// so genuine numeric policy clauses, dates, decimals, durations, headers, and
 /// exception clauses are preserved with zero regression versus 079e58b.
+#[cfg(test)]
+#[test]
+fn opaque_wrapper_preserves_currency_and_percent() {
+    let id = "a1b2c3d4e5f67890";
+    assert!(is_opaque_id_wrapper_clause(&format!("batch {id} 1-3")));
+    assert!(!is_opaque_id_wrapper_clause(&format!("batch {id} 5%")));
+    assert!(!is_opaque_id_wrapper_clause(&format!("batch {id} $5")));
+}
+
 fn is_opaque_id_wrapper_clause(clause: &str) -> bool {
     let trimmed = clause.trim();
+    if trimmed.contains(['%', '$']) {
+        return false;
+    }
     if trimmed.is_empty()
         || (trimmed.starts_with('[') && trimmed.ends_with(']'))
         || trimmed.starts_with('#')

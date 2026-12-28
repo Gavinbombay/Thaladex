@@ -22,6 +22,7 @@ import secrets
 import shutil
 import signal
 import socket
+import stat
 import subprocess
 import tempfile
 import threading
@@ -2773,6 +2774,10 @@ def plan_exact(
             compile_kwargs["speculative"] = True
         text, meta, elapsed = _call_td_compile(state.td, query, **compile_kwargs)
         info["thaladex_compile_ms"] += elapsed
+        if not td_supports_spec:
+            # Count the commit as soon as Thaladex executes it. Speculative probes
+            # are not commits, and a later validation failure must not drop this one.
+            info["commit_compiles"] = int(info.get("commit_compiles") or 0) + 1
         state._verify_compiled_meta_clean_locked(meta)
         selected_ids = _extract_source_ids(meta.get("selected"))
         omitted_ids = _extract_source_ids(
@@ -2804,12 +2809,14 @@ def plan_exact(
                 commit_kwargs["speculative"] = False
                 c_text, c_meta, c_elapsed = _call_td_compile(state.td, query, **commit_kwargs)
                 info["thaladex_compile_ms"] += c_elapsed
+                # Count the commit as soon as Thaladex executes it. Speculative probes
+                # are not commits, and a later validation failure must not drop this one.
+                info["commit_compiles"] = int(info.get("commit_compiles") or 0) + 1
                 state._verify_compiled_meta_clean_locked(c_meta)
                 if c_meta.get("error") or not c_text or not c_meta.get("selected"):
                     raise ContextRefusal("no_compiled_evidence")
                 c_output = compose(c_text, notes)
                 c_actual = count(c_output)
-                info["commit_compiles"] = int(info.get("commit_compiles") or 0) + 1
                 info.update(
                     compiled_tokens_used=c_meta.get("tokens_used", 0),
                     selected_source_ids=_extract_source_ids(c_meta.get("selected")),
@@ -3339,7 +3346,7 @@ class ProxyState:
             os.chmod(parent, 0o700)
 
         lock_path = Path(f"{cp_path}.lock")
-        lock_fd = os.open(str(lock_path), os.O_CREAT | os.O_RDWR, 0o600)
+        lock_fd = os.open(str(lock_path), os.O_CREAT | os.O_RDWR | os.O_NOFOLLOW, 0o600)
         try:
             os.fchmod(lock_fd, 0o600)
             fcntl.flock(lock_fd, fcntl.LOCK_EX | fcntl.LOCK_NB)
@@ -3356,7 +3363,7 @@ class ProxyState:
                     raise WithdrawalPersistenceError("invalid_withdrawal_owner")
                 if expected_withdrawal_epoch is not None and expected_withdrawal_epoch > 0:
                     raise WithdrawalPersistenceError("withdrawal_checkpoint_rollback")
-                fd = os.open(str(cp_path), os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+                fd = os.open(str(cp_path), os.O_CREAT | os.O_EXCL | os.O_WRONLY | os.O_NOFOLLOW, 0o600)
                 try:
                     self.owner_id = owner.strip()
                     self.checkpoint_epoch = 0
@@ -3392,11 +3399,16 @@ class ProxyState:
                 self._fsync_dir(parent)
                 return
 
-            if not cp_path.exists():
-                raise WithdrawalPersistenceError("withdrawal_checkpoint_missing")
-            if cp_path.is_symlink() or not cp_path.is_file():
-                raise WithdrawalPersistenceError("withdrawal_checkpoint_invalid_file")
-            raw_text = cp_path.read_text(encoding="utf-8")
+            try:
+                fd = os.open(str(cp_path), os.O_RDONLY | os.O_NOFOLLOW | os.O_NONBLOCK)
+            except FileNotFoundError as exc:
+                raise WithdrawalPersistenceError("withdrawal_checkpoint_missing") from exc
+            except OSError as exc:
+                raise WithdrawalPersistenceError("withdrawal_checkpoint_invalid_file") from exc
+            with os.fdopen(fd, "r", encoding="utf-8") as checkpoint:
+                if not stat.S_ISREG(os.fstat(checkpoint.fileno()).st_mode):
+                    raise WithdrawalPersistenceError("withdrawal_checkpoint_invalid_file")
+                raw_text = checkpoint.read()
             try:
                 doc = json.loads(raw_text, object_pairs_hook=_reject_duplicate_keys)
             except ValueError as exc:
@@ -5610,23 +5622,23 @@ def make_handler(state: ProxyState, up_host: str, up_port: int):
             self.wfile.flush()
 
         def _validate_request_security(self) -> bool:
-            host_hdr = self.headers.get("Host")
-            if host_hdr is not None and not _is_loopback_host(host_hdr):
+            hosts = self.headers.get_all("Host", [])
+            if len(hosts) > 1 or any(not _is_loopback_host(host) for host in hosts):
                 self._send_json_error(
                     403,
                     "Forbidden",
                     {"error": {"message": "Non-loopback Host header rejected", "code": "forbidden_host", "type": "forbidden"}},
                 )
                 return False
-            if self.headers.get("Origin") is not None:
+            if self.headers.get_all("Origin", []):
                 self._send_json_error(
                     403,
                     "Forbidden",
                     {"error": {"message": "Cross-origin browser requests are not allowed", "code": "forbidden_origin", "type": "forbidden"}},
                 )
                 return False
-            fetch_site = self.headers.get("Sec-Fetch-Site")
-            if fetch_site is not None and fetch_site.strip().lower() not in ("", "none"):
+            fetch_sites = self.headers.get_all("Sec-Fetch-Site", [])
+            if any(value.strip().lower() not in ("", "none") for value in fetch_sites):
                 self._send_json_error(
                     403,
                     "Forbidden",
@@ -5635,7 +5647,8 @@ def make_handler(state: ProxyState, up_host: str, up_port: int):
                 return False
             auth_tok = getattr(state, "auth_token", None)
             if auth_tok is not None:
-                auth_hdr = self.headers.get("Authorization") or ""
+                auth_headers = self.headers.get_all("Authorization", [])
+                auth_hdr = auth_headers[0] if len(auth_headers) == 1 else ""
                 if not auth_hdr.startswith("Bearer ") or not hmac.compare_digest(
                     auth_hdr[7:].strip(), auth_tok
                 ):
@@ -5673,14 +5686,19 @@ def make_handler(state: ProxyState, up_host: str, up_port: int):
         def do_POST(self) -> None:
             if not self._validate_request_security():
                 return
-            if self.headers.get("Transfer-Encoding") is not None:
+            if self.headers.get_all("Transfer-Encoding", []):
                 self._send_json_error(
                     400,
                     "Bad Request",
                     {"error": {"message": "Transfer-Encoding is not supported", "code": "unsupported_transfer_encoding", "type": "invalid_request_error"}},
                 )
                 return
-            raw_clen = self.headers.get("Content-Length")
+            content_lengths = self.headers.get_all("Content-Length", [])
+            content_types = self.headers.get_all("Content-Type", [])
+            if len(content_lengths) > 1 or len(content_types) > 1:
+                self._send_json_error(400, "Bad Request", {"error": {"message": "Duplicate framing header", "code": "duplicate_header", "type": "invalid_request_error"}})
+                return
+            raw_clen = content_lengths[0] if content_lengths else None
             if raw_clen is None or raw_clen.strip() == "":
                 clen = 0
             else:

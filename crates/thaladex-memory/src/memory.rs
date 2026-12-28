@@ -472,37 +472,453 @@ enum CloseOutcome {
     SkippedAmbiguousOrFuture,
 }
 
-/// Detect passive-voice event clauses after a copula (e.g. "was used for my cash withdrawal",
-/// "was charged at the store") so distinct historical events are never routed into automatic
-/// single-valued retirement.
-fn is_passive_event_rhs(rhs: &str) -> bool {
-    let lower = rhs.trim().to_ascii_lowercase();
-    const PASSIVE_EVENT_PARTICIPLES: &[&str] = &[
-        "used ", "made ", "charged ", "declined ", "applied ", "taken ",
-        "sent ", "received ", "paid ", "processed ", "completed ",
-        "cancelled ", "canceled ", "rejected ", "deducted ", "debited ",
-        "credited ", "withdrawn ", "purchased ", "bought ", "sold ",
-        "stolen ", "lost ", "blocked ", "frozen ", "refunded ",
-        "transferred ", "deposited ", "reversed ", "disputed ", "reported ",
-        "triggered ", "attempted ", "billed ", "incurred ", "added ",
-        "removed ", "changed ", "updated ", "reset ", "issued ",
-        "delivered ", "shipped ", "opened ", "closed ", "submitted ",
-        "approved ", "denied ", "flagged ", "notified ", "sent.",
-        "used.", "made.", "charged.", "declined.", "completed.",
-        "cancelled.", "canceled.", "rejected.", "refunded.", "blocked.",
-        "frozen.", "stolen.", "lost.", "approved.", "denied.",
-    ];
-    PASSIVE_EVENT_PARTICIPLES.iter().any(|p| lower.starts_with(p))
+/// Copula complements that are real single-valued relations, not passive events.
+const COPULA_RELATIONS: &[(&str, &str)] = &[
+    ("founded in the city of ", "founded_in"),
+    ("founded in ", "founded_in"),
+    ("founded by ", "founded_by"),
+    ("located in the continent of ", "located_in"),
+    ("located in ", "located_in"),
+    ("affiliated with the religion of ", "affiliated_with"),
+    ("affiliated with ", "affiliated_with"),
+    ("associated with the sport of ", "associated_with"),
+    ("associated with ", "associated_with"),
+    ("married to ", "married_to"),
+    ("a citizen of ", "citizen_of"),
+    ("born in the city of ", "born_in"),
+    ("born in ", "born_in"),
+    ("educated at ", "educated_at"),
+    ("employed by ", "employed_by"),
+    ("performed by ", "performed_by"),
+    ("created by ", "created_by"),
+    ("written by ", "written_by"),
+    ("directed by ", "directed_by"),
+    ("spoken in ", "spoken_in"),
+    ("headquartered in ", "headquartered_in"),
+    ("famous for ", "famous_for"),
+    ("known for ", "known_for"),
+    ("part of ", "part_of"),
+];
+
+/// Head of a copula complement, cut at the next comma or semicolon.
+/// Digit grouping commas (`1,000`) stay inside the head.
+fn copula_complement_head(rhs: &str) -> &str {
+    let trimmed = rhs.trim();
+    let bytes = trimmed.as_bytes();
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let boundary = bytes[i] == b',' || bytes[i] == b';';
+        let digit_comma = bytes[i] == b','
+            && i > 0
+            && bytes[i - 1].is_ascii_digit()
+            && i + 1 < bytes.len()
+            && bytes[i + 1].is_ascii_digit();
+        if boundary && !digit_comma {
+            return trimmed[..i].trim();
+        }
+        i += 1;
+    }
+    trimmed
 }
 
-fn is_passive_event_statement(statement: &str) -> bool {
-    let lower = statement.to_ascii_lowercase();
-    for copula in [" was ", " were ", " is ", " are "] {
-        if let Some(idx) = lower.find(copula) {
-            let rhs = &lower[idx + copula.len()..];
-            if is_passive_event_rhs(rhs) {
-                return true;
+fn split_top_level_clauses(statement: &str) -> Vec<&str> {
+    let bytes = statement.as_bytes();
+    let mut out = Vec::new();
+    let mut start = 0usize;
+    let mut i = 0usize;
+    while i < bytes.len() {
+        let boundary = bytes[i] == b',' || bytes[i] == b';';
+        let digit_comma = bytes[i] == b','
+            && i > 0
+            && bytes[i - 1].is_ascii_digit()
+            && i + 1 < bytes.len()
+            && bytes[i + 1].is_ascii_digit();
+        if boundary && !digit_comma {
+            let clause = statement[start..i].trim();
+            if !clause.is_empty() {
+                out.push(clause);
             }
+            start = i + 1;
+        }
+        i += 1;
+    }
+    let tail = statement[start..].trim();
+    if !tail.is_empty() {
+        out.push(tail);
+    }
+    if out.is_empty() {
+        let trimmed = statement.trim();
+        if !trimmed.is_empty() {
+            out.push(trimmed);
+        }
+    }
+    out
+}
+
+fn is_irregular_past_participle(word: &str) -> bool {
+    const WORDS: &[&str] = &[
+        "beaten",
+        "begun",
+        "bent",
+        "born",
+        "bought",
+        "bound",
+        "brought",
+        "built",
+        "burst",
+        "cast",
+        "caught",
+        "chosen",
+        "come",
+        "cost",
+        "crept",
+        "cut",
+        "dealt",
+        "done",
+        "drawn",
+        "driven",
+        "dug",
+        "eaten",
+        "fallen",
+        "fed",
+        "felt",
+        "flung",
+        "forbidden",
+        "forgotten",
+        "fought",
+        "found",
+        "frozen",
+        "given",
+        "gone",
+        "ground",
+        "grown",
+        "heard",
+        "held",
+        "hidden",
+        "hit",
+        "hung",
+        "hurt",
+        "kept",
+        "knelt",
+        "laid",
+        "led",
+        "left",
+        "lent",
+        "lit",
+        "lost",
+        "made",
+        "meant",
+        "met",
+        "paid",
+        "put",
+        "read",
+        "reset",
+        "ridden",
+        "risen",
+        "run",
+        "said",
+        "seen",
+        "sent",
+        "set",
+        "shown",
+        "shut",
+        "slept",
+        "slid",
+        "sold",
+        "sought",
+        "spent",
+        "split",
+        "spoken",
+        "spread",
+        "spun",
+        "stolen",
+        "struck",
+        "stuck",
+        "sung",
+        "swept",
+        "sworn",
+        "swung",
+        "taken",
+        "taught",
+        "thought",
+        "told",
+        "torn",
+        "wept",
+        "withdrawn",
+        "woken",
+        "worn",
+        "wound",
+        "written",
+    ];
+    WORDS.contains(&word)
+}
+
+fn is_regular_past_participle(word: &str) -> bool {
+    const NOT_PARTICIPLE: &[&str] = &[
+        "bleed", "breed", "creed", "deed", "exceed", "feed", "greed", "heed", "hundred", "indeed",
+        "need", "proceed", "seed", "speed", "steed", "succeed", "thousand", "tweed", "weed",
+    ];
+    word.len() >= 4
+        && word.ends_with("ed")
+        && !NOT_PARTICIPLE.contains(&word)
+        && word
+            .chars()
+            .any(|c| matches!(c, 'a' | 'e' | 'i' | 'o' | 'u' | 'y'))
+}
+
+fn is_past_participle_token(word: &str) -> bool {
+    is_irregular_past_participle(word) || is_regular_past_participle(word)
+}
+
+/// Adjectival or scalar state values. A copula plus one of these is an assignment
+/// (`status is enabled`), not a passive-voice event (`status was built by Acme`).
+fn is_scalar_state_adjective(word: &str) -> bool {
+    matches!(
+        word,
+        "enabled"
+            | "disabled"
+            | "deprecated"
+            | "required"
+            | "archived"
+            | "locked"
+            | "unlocked"
+            | "muted"
+            | "paused"
+            | "closed"
+            | "verified"
+            | "confirmed"
+            | "approved"
+            | "rejected"
+            | "cancelled"
+            | "expired"
+            | "installed"
+            | "configured"
+            | "connected"
+            | "disconnected"
+            | "selected"
+            | "preferred"
+            | "assigned"
+            | "completed"
+            | "finished"
+            | "scheduled"
+    )
+}
+
+/// Finite main verbs that make a comma clause an active assertion even with no copula.
+fn is_finite_main_verb(word: &str) -> bool {
+    matches!(
+        word,
+        "works"
+            | "work"
+            | "runs"
+            | "run"
+            | "lives"
+            | "live"
+            | "owns"
+            | "own"
+            | "manages"
+            | "manage"
+            | "uses"
+            | "use"
+            | "hosts"
+            | "host"
+            | "contains"
+            | "contain"
+            | "depends"
+            | "talks"
+            | "listens"
+            | "binds"
+            | "deploys"
+            | "forwards"
+            | "routes"
+            | "connects"
+            | "targets"
+            | "resides"
+            | "backs"
+            | "stays"
+            | "needs"
+            | "need"
+            | "serves"
+            | "leads"
+            | "writes"
+            | "sends"
+            | "calls"
+            | "helps"
+            | "provides"
+            | "supports"
+            | "includes"
+            | "operates"
+            | "controls"
+            | "monitors"
+            | "handles"
+            | "reports"
+            | "knows"
+            | "sees"
+            | "makes"
+            | "keeps"
+            | "gets"
+            | "goes"
+            | "comes"
+            | "says"
+            | "wants"
+            | "want"
+            | "does"
+            | "do"
+            | "did"
+            | "has"
+            | "have"
+            | "had"
+    )
+}
+
+fn clause_token(raw: &str) -> &str {
+    raw.trim_matches(|c: char| !c.is_ascii_alphanumeric())
+}
+
+/// Passive voice needs a participle plus an agent, location, or clause link.
+/// `used when ...` stays passive. Bare scalars such as `enabled` do not unless
+/// an explicit agent follows (`completed by Alice`).
+fn has_passive_voice_cue(head: &str) -> bool {
+    let mut words = head.split_whitespace();
+    let Some(first) = words.next().map(clause_token) else {
+        return false;
+    };
+    if first.is_empty() || !is_past_participle_token(first) {
+        return false;
+    }
+    if is_scalar_state_adjective(first) {
+        let Some(second) = words.next().map(clause_token) else {
+            return false;
+        };
+        return second == "by";
+    }
+    let Some(second) = words.next().map(clause_token) else {
+        return false;
+    };
+    matches!(
+        second,
+        "by" | "in" | "at" | "to" | "from" | "on" | "into" | "under" | "through" | "for"
+            | "when" | "while" | "after" | "before" | "because" | "although" | "though" | "if"
+            | "where" | "once" | "until" | "unless" | "during"
+    )
+}
+
+/// True when a copula complement is a genuine passive (`built by`, `moved to`,
+/// `stored in`, `reviewed by`, `used for`, `used when`) rather than a scalar
+/// state (`enabled`, `disabled`, `required`) or a known single-valued relation
+/// (`founded in`, `married to`, `set to`).
+fn is_passive_event_rhs(rhs: &str) -> bool {
+    let lower = rhs.to_ascii_lowercase();
+    let head = copula_complement_head(&lower);
+    if head.is_empty()
+        || head.starts_with("set to ")
+        || head == "set to"
+        || COPULA_RELATIONS
+            .iter()
+            .any(|(prefix, _)| head.starts_with(prefix))
+    {
+        return false;
+    }
+    has_passive_voice_cue(head)
+}
+
+fn is_relative_clause(clause: &str) -> bool {
+    let first = clause.split_whitespace().next().unwrap_or("");
+    matches!(
+        clause_token(first),
+        "which" | "who" | "whom" | "whose" | "that" | "where"
+    )
+}
+
+fn clause_is_active_assertion(clause: &str) -> bool {
+    clause
+        .split_whitespace()
+        .any(|raw| is_finite_main_verb(clause_token(raw)))
+}
+
+/// `Some(true)` when this clause's own copula complement is passive voice.
+/// `Some(false)` when the clause has a copula that is an assignment or relation.
+/// `None` when the clause has no copula. Negation is not scanned here.
+fn classify_copula_clause(clause: &str) -> Option<bool> {
+    let lower = clause.to_ascii_lowercase();
+    const PATTERNS: &[(&str, bool)] = &[
+        (" is set to ", true),
+        (" was set to ", true),
+        (" set to ", true),
+        (" equals ", true),
+        (" is ", false),
+        (" are ", false),
+        (" was ", false),
+        (" were ", false),
+    ];
+    const LEADING: &[(&str, bool)] = &[
+        ("is set to ", true),
+        ("was set to ", true),
+        ("set to ", true),
+        ("equals ", true),
+        ("is ", false),
+        ("are ", false),
+        ("was ", false),
+        ("were ", false),
+    ];
+    let mut best: Option<(usize, usize, bool)> = None;
+    for &(pat, assignment) in PATTERNS {
+        if let Some(idx) = lower.find(pat) {
+            let take = match best {
+                None => true,
+                Some((bidx, blen, _)) => idx < bidx || (idx == bidx && pat.len() > blen),
+            };
+            if take {
+                best = Some((idx, pat.len(), assignment));
+            }
+        }
+    }
+    for &(pat, assignment) in LEADING {
+        if lower.starts_with(pat) {
+            let take = match best {
+                None => true,
+                Some((bidx, blen, _)) => bidx > 0 || pat.len() > blen,
+            };
+            if take {
+                best = Some((0, pat.len(), assignment));
+            }
+        }
+    }
+    let (idx, len, assignment) = best?;
+    if assignment {
+        return Some(false);
+    }
+    Some(is_passive_event_rhs(&lower[idx + len..]))
+}
+
+/// Passive only on the operative primary clause, or on the copula clause that
+/// actually produced the triple. An active first clause without a copula
+/// (`Alice works at Beta`) is not vetoed by a later relative clause
+/// (`which was built by Acme`). A leading adjunct still reveals a later passive
+/// (`Noted Monday, Server port was moved to 9090`). A later
+/// `which was built by ...` cannot cancel `port is 9090`. `Beta, not Alpha`
+/// stays an active correction because negation is not scanned across clauses.
+fn is_passive_event_statement(statement: &str) -> bool {
+    let trimmed = strip_statement_prefixes_for_parsing(statement);
+    let clauses = split_top_level_clauses(trimmed);
+    let Some(primary) = clauses.first().copied() else {
+        return false;
+    };
+    if let Some(passive) = classify_copula_clause(primary) {
+        return passive;
+    }
+    if clause_is_active_assertion(primary) {
+        return false;
+    }
+    for clause in clauses.iter().skip(1) {
+        if is_relative_clause(clause) {
+            continue;
+        }
+        if let Some(passive) = classify_copula_clause(clause) {
+            return passive;
+        }
+        if clause_is_active_assertion(clause) {
+            return false;
         }
     }
     false
@@ -1107,32 +1523,6 @@ fn refine_copula_relation(pred: String, rhs: String) -> (String, String) {
     if pred != "is" {
         return (pred, rhs);
     }
-    const COPULA_RELATIONS: &[(&str, &str)] = &[
-        ("founded in the city of ", "founded_in"),
-        ("founded in ", "founded_in"),
-        ("founded by ", "founded_by"),
-        ("located in the continent of ", "located_in"),
-        ("located in ", "located_in"),
-        ("affiliated with the religion of ", "affiliated_with"),
-        ("affiliated with ", "affiliated_with"),
-        ("associated with the sport of ", "associated_with"),
-        ("associated with ", "associated_with"),
-        ("married to ", "married_to"),
-        ("a citizen of ", "citizen_of"),
-        ("born in the city of ", "born_in"),
-        ("born in ", "born_in"),
-        ("educated at ", "educated_at"),
-        ("employed by ", "employed_by"),
-        ("performed by ", "performed_by"),
-        ("created by ", "created_by"),
-        ("written by ", "written_by"),
-        ("directed by ", "directed_by"),
-        ("spoken in ", "spoken_in"),
-        ("headquartered in ", "headquartered_in"),
-        ("famous for ", "famous_for"),
-        ("known for ", "known_for"),
-        ("part of ", "part_of"),
-    ];
     let rhs_lower = rhs.to_ascii_lowercase();
     for (prefix, rel_pred) in COPULA_RELATIONS {
         if rhs_lower.starts_with(prefix) && rhs.len() > prefix.len() {
@@ -1756,7 +2146,14 @@ impl MemoryStore {
         if db_path.exists() {
             let conn = Connection::open(&db_path)?;
             conn.busy_timeout(Duration::from_millis(5_000))?;
-            let _ = conn.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |_| Ok(()));
+            let (busy, log, checkpointed): (i64, i64, i64) =
+                conn.query_row("PRAGMA wal_checkpoint(TRUNCATE)", [], |r| {
+                    Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+                })?;
+            anyhow::ensure!(
+                busy == 0,
+                "WAL checkpoint busy: {log} frames, {checkpointed} checkpointed"
+            );
         }
         Ok(())
     }

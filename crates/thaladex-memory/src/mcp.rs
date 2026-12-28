@@ -24,6 +24,7 @@ pub fn tools() -> Value {
                     "query": {"type": "string", "maxLength": search::MAX_QUERY_CHARS},
                     "limit": {"type": "integer", "minimum": 1, "maximum": 100},
                     "kind": {"type": "string", "enum": ["all", "vault", "code"], "default": "all"},
+                    "mode": {"type": "string", "enum": ["hybrid", "lexical"], "default": "hybrid"},
                     "layer": {"type": "string", "maxLength": memory::MAX_LABEL_CHARS},
                     "corpus": {"type": "string", "maxLength": memory::MAX_LABEL_CHARS},
                     "as_of": {"type": "string", "maxLength": 64},
@@ -448,7 +449,7 @@ fn attach_memory_search(
     };
     let as_of = as_of_canon.as_deref();
     let store = MemoryStore::open(&config.state_root)?;
-    let query_vector = if store.has_vectors()? {
+    let query_vector = if args.get("mode").and_then(Value::as_str) != Some("lexical") && store.has_vectors()? {
         if let Some(cached) = embedder.cached_query_vector(query) {
             Some(cached)
         } else if embedder.has_endpoints() {
@@ -481,7 +482,7 @@ fn attach_memory_search(
     };
 
     let query_model = query_vector.as_ref().map(|_| embedder.model());
-    let hybrid_out = store.search_records_hybrid_detailed(
+    let memory_out = store.search_records_hybrid_detailed(
         query,
         query_vector.as_deref(),
         query_model,
@@ -490,9 +491,17 @@ fn attach_memory_search(
         as_of,
         fetch_limit,
     )?;
-    let stage1_truncated = hybrid_out.truncated_by_limit_count;
-    let mem_fallback = hybrid_out.fallback_reason.is_some();
-    let mut mem_hits = hybrid_out.hits;
+    let stage1_truncated = memory_out.truncated_by_limit_count;
+    let mem_fallback = memory_out.fallback_reason.is_some();
+    // A generated query vector is not vector retrieval. LexicalFallback means
+    // memory found no compatible vector space and stayed on FTS.
+    let memory_used_vectors = matches!(
+        memory_out.vector_status,
+        memory::VectorSearchStatus::DiskAnn
+            | memory::VectorSearchStatus::RamAnn
+            | memory::VectorSearchStatus::ExactScan
+    );
+    let mut mem_hits = memory_out.hits;
 
     crate::rerank::prune_episode_stubs_with_facts(&mut mem_hits, as_of);
     let (mut mem_hits, memory_reranked) = crate::rerank::rerank_and_blend_memory_hits_with_mode(
@@ -690,6 +699,11 @@ fn attach_memory_search(
         }
         completeness.finalize(has_any_hits);
 
+        if (memory_used_vectors && obj.get("mode").and_then(Value::as_str) == Some("keyword-only"))
+            || (!mem_hits.is_empty() && obj.get("mode").and_then(Value::as_str) == Some("vector-only"))
+        {
+            obj.insert("mode".to_string(), json!("hybrid"));
+        }
         obj.insert("memory_reranked".to_string(), Value::Bool(memory_reranked));
         obj.insert(
             "inferred_as_of".to_string(),
@@ -784,8 +798,10 @@ pub(crate) fn call_with_build(
                         .map_err(|_| anyhow::anyhow!("invalid rerank_mode"))
                 })
                 .transpose()?;
+            let mode = args.get("mode").map(|v| serde_json::from_value::<search::SearchMode>(v.clone()).map_err(|_| anyhow::anyhow!("invalid search mode"))).transpose()?.unwrap_or_default();
             let opts = search::SearchOptions {
                 kind,
+                mode,
                 layer,
                 corpus,
                 rerank_mode,

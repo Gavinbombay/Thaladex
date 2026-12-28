@@ -1573,3 +1573,284 @@ class TestM1ProxyIntegrity(unittest.TestCase):
             px_srv.server_close()
             up_srv.shutdown()
             up_srv.server_close()
+
+    def test_plan_exact_commit_compiles_counts_the_executed_commit(self) -> None:
+        """commit_compiles counts real commit compiles, not speculative probes.
+
+        A commit that Thaladex already executed still counts when later
+        validation rejects the payload.
+        """
+
+        class TokenizerHandler(BaseHTTPRequestHandler):
+            def log_message(self, _fmt: str, *_args: Any) -> None:
+                return
+
+            def do_POST(self) -> None:
+                length = int(self.headers.get("Content-Length") or "0")
+                body = json.loads(self.rfile.read(length).decode("utf-8")) if length else {}
+                if self.path == "/apply-template":
+                    parts = [proxy.msg_text(m) for m in body.get("messages") or []]
+                    payload = {"prompt": "\n".join(parts) or " "}
+                elif self.path == "/tokenize":
+                    text = str(body.get("content") or "")
+                    n = max(1, (len(text) + 3) // 4)
+                    payload = {"tokens": list(range(n))}
+                else:
+                    self.send_response(404)
+                    self.end_headers()
+                    return
+                raw = json.dumps(payload).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(raw)))
+                self.end_headers()
+                self.wfile.write(raw)
+
+        server = ThreadingHTTPServer(("127.0.0.1", 0), TokenizerHandler)
+        port = server.server_address[1]
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        self.addCleanup(server.shutdown)
+        self.addCleanup(server.server_close)
+
+        class SpecCompile:
+            def __init__(self, *, fail_commit: bool) -> None:
+                self.fail_commit = fail_commit
+                self.calls: list[dict[str, Any]] = []
+
+            def add_episode(self, title: str, content: str) -> float:
+                return 0.1
+
+            def compile(
+                self,
+                query: str,
+                token_budget: int = 0,
+                speculative: bool = False,
+                **_kwargs: Any,
+            ):
+                self.calls.append(
+                    {"query": query, "token_budget": token_budget, "speculative": speculative}
+                )
+                if speculative:
+                    return "probe pack", {"selected": [{"id": "src-1"}], "tokens_used": 8}, 0.4
+                if self.fail_commit:
+                    return (
+                        "",
+                        {"error": "downstream validation rejected", "selected": [{"id": "src-1"}]},
+                        0.5,
+                    )
+                return "commit pack", {"selected": [{"id": "src-1"}], "tokens_used": 9}, 0.5
+
+        def run(fail_commit: bool) -> tuple[SpecCompile, dict[str, Any]]:
+            fake = SpecCompile(fail_commit=fail_commit)
+            state = proxy.ProxyState(
+                mode="thaladex",
+                ctx_size=500,
+                disable_thinking=False,
+                log_path=self.log_path,
+                tail_msgs=1,
+                compile_budget=128,
+                trigger="exact",
+                gen_headroom_ratio=0.2,
+                upstream_host="127.0.0.1",
+                upstream_port=port,
+                td_factory=lambda _tag: fake,
+            )
+            messages = [{"role": "system", "content": "You are a helpful assistant."}]
+            for i in range(3):
+                messages.append({"role": "user", "content": f"archive user {i} " + ("u" * 1800)})
+                messages.append({"role": "assistant", "content": f"archive assistant {i} " + ("a" * 1800)})
+            messages.append({"role": "user", "content": "Continue the short tail."})
+            _out, info = state.process_messages(messages, session_id="commit-count")
+            return fake, info
+
+        failed, failed_info = run(True)
+        commit_calls = [call for call in failed.calls if call["speculative"] is False]
+        probe_calls = [call for call in failed.calls if call["speculative"] is True]
+        self.assertEqual(len(commit_calls), 1, failed_info)
+        self.assertGreaterEqual(len(probe_calls), 1, failed.calls)
+        self.assertEqual(failed_info.get("commit_compiles"), 1)
+        self.assertEqual(failed_info.get("refusal"), "no_compiled_evidence")
+        self.assertEqual(failed_info.get("speculative_probes"), len(probe_calls))
+
+        ok, ok_info = run(False)
+        ok_commits = [call for call in ok.calls if call["speculative"] is False]
+        self.assertEqual(len(ok_commits), 1, ok_info)
+        self.assertEqual(ok_info.get("commit_compiles"), 1)
+        self.assertEqual(ok_info.get("engagement"), "compiled")
+        self.assertIsNone(ok_info.get("refusal"))
+
+    def test_plan_exact_commit_compiles_without_speculative_parameter(self) -> None:
+        """Non-speculative compile path must still count the single compile as a commit."""
+
+        class TokenizerHandler(BaseHTTPRequestHandler):
+            def log_message(self, _fmt: str, *_args: Any) -> None:
+                return
+
+            def do_POST(self) -> None:
+                length = int(self.headers.get("Content-Length") or "0")
+                body = json.loads(self.rfile.read(length).decode("utf-8")) if length else {}
+                if self.path == "/apply-template":
+                    parts = [proxy.msg_text(m) for m in body.get("messages") or []]
+                    payload = {"prompt": "\n".join(parts) or " "}
+                elif self.path == "/tokenize":
+                    text = str(body.get("content") or "")
+                    n = max(1, (len(text) + 3) // 4)
+                    payload = {"tokens": list(range(n))}
+                else:
+                    self.send_response(404)
+                    self.end_headers()
+                    return
+                raw = json.dumps(payload).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(raw)))
+                self.end_headers()
+                self.wfile.write(raw)
+
+        server = ThreadingHTTPServer(("127.0.0.1", 0), TokenizerHandler)
+        port = server.server_address[1]
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        self.addCleanup(server.shutdown)
+        self.addCleanup(server.server_close)
+
+        class PlainCompile:
+            def __init__(self) -> None:
+                self.calls: list[dict[str, Any]] = []
+
+            def add_episode(self, title: str, content: str) -> float:
+                return 0.1
+
+            def compile(self, query: str, token_budget: int = 0, **_kwargs: Any):
+                self.calls.append({"query": query, "token_budget": token_budget})
+                return "commit pack", {"selected": [{"id": "src-1"}], "tokens_used": 9}, 0.5
+
+        fake = PlainCompile()
+        state = proxy.ProxyState(
+            mode="thaladex",
+            ctx_size=500,
+            disable_thinking=False,
+            log_path=self.log_path,
+            tail_msgs=1,
+            compile_budget=128,
+            trigger="exact",
+            gen_headroom_ratio=0.2,
+            upstream_host="127.0.0.1",
+            upstream_port=port,
+            td_factory=lambda _tag: fake,
+        )
+        messages = [{"role": "system", "content": "You are a helpful assistant."}]
+        for i in range(3):
+            messages.append({"role": "user", "content": f"archive user {i} " + ("u" * 1800)})
+            messages.append({"role": "assistant", "content": f"archive assistant {i} " + ("a" * 1800)})
+        messages.append({"role": "user", "content": "Continue the short tail."})
+        _out, info = state.process_messages(messages, session_id="commit-no-spec")
+        self.assertEqual(len(fake.calls), 1, fake.calls)
+        self.assertEqual(info.get("commit_compiles"), 1)
+        self.assertEqual(info.get("speculative_probes"), 0)
+        self.assertEqual(info.get("engagement"), "compiled")
+
+    def test_plan_exact_commit_compiles_non_spec_before_validation_or_sizing_failure(self) -> None:
+        """Non-speculative commit_compiles increment runs right after compile returns."""
+
+        class TokenizerHandler(BaseHTTPRequestHandler):
+            def log_message(self, _fmt: str, *_args: Any) -> None:
+                return
+
+            def do_POST(self) -> None:
+                length = int(self.headers.get("Content-Length") or "0")
+                body = json.loads(self.rfile.read(length).decode("utf-8")) if length else {}
+                if self.path == "/apply-template":
+                    parts = [proxy.msg_text(m) for m in body.get("messages") or []]
+                    payload = {"prompt": "\n".join(parts) or " "}
+                elif self.path == "/tokenize":
+                    text = str(body.get("content") or "")
+                    n = max(1, (len(text) + 3) // 4)
+                    payload = {"tokens": list(range(n))}
+                else:
+                    self.send_response(404)
+                    self.end_headers()
+                    return
+                raw = json.dumps(payload).encode("utf-8")
+                self.send_response(200)
+                self.send_header("Content-Type", "application/json")
+                self.send_header("Content-Length", str(len(raw)))
+                self.end_headers()
+                self.wfile.write(raw)
+
+        server = ThreadingHTTPServer(("127.0.0.1", 0), TokenizerHandler)
+        port = server.server_address[1]
+        threading.Thread(target=server.serve_forever, daemon=True).start()
+        self.addCleanup(server.shutdown)
+        self.addCleanup(server.server_close)
+
+        base_messages = [{"role": "system", "content": "You are a helpful assistant."}]
+        for i in range(3):
+            base_messages.append(
+                {"role": "user", "content": f"archive user {i} " + ("u" * 1800)}
+            )
+            base_messages.append(
+                {"role": "assistant", "content": f"archive assistant {i} " + ("a" * 1800)}
+            )
+        base_messages.append({"role": "user", "content": "Continue the short tail."})
+
+        class PlainCompileReject:
+            def add_episode(self, title: str, content: str) -> float:
+                return 0.1
+
+            def compile(self, query: str, token_budget: int = 0, **_kwargs: Any):
+                return (
+                    "",
+                    {"error": "downstream validation rejected", "selected": [{"id": "src-1"}]},
+                    0.5,
+                )
+
+        reject_state = proxy.ProxyState(
+            mode="thaladex",
+            ctx_size=500,
+            disable_thinking=False,
+            log_path=self.log_path,
+            tail_msgs=1,
+            compile_budget=128,
+            trigger="exact",
+            gen_headroom_ratio=0.2,
+            upstream_host="127.0.0.1",
+            upstream_port=port,
+            td_factory=lambda _tag: PlainCompileReject(),
+        )
+        _out, reject_info = reject_state.process_messages(
+            list(base_messages), session_id="commit-no-spec-reject"
+        )
+        self.assertEqual(reject_info.get("commit_compiles"), 1)
+        self.assertEqual(reject_info.get("refusal"), "no_compiled_evidence")
+        self.assertEqual(reject_info.get("speculative_probes"), 0)
+
+        class PlainCompileOversized:
+            def add_episode(self, title: str, content: str) -> float:
+                return 0.1
+
+            def compile(self, query: str, token_budget: int = 0, **_kwargs: Any):
+                return (
+                    "oversized evidence pack " + ("x" * 5000),
+                    {"selected": [{"id": "src-1"}], "tokens_used": 4000},
+                    0.5,
+                )
+
+        oversized_state = proxy.ProxyState(
+            mode="thaladex",
+            ctx_size=500,
+            disable_thinking=False,
+            log_path=self.log_path,
+            tail_msgs=1,
+            compile_budget=128,
+            trigger="exact",
+            gen_headroom_ratio=0.2,
+            upstream_host="127.0.0.1",
+            upstream_port=port,
+            td_factory=lambda _tag: PlainCompileOversized(),
+        )
+        _out, oversized_info = oversized_state.process_messages(
+            list(base_messages), session_id="commit-no-spec-oversized"
+        )
+        self.assertGreaterEqual(int(oversized_info.get("commit_compiles") or 0), 1)
+        self.assertEqual(oversized_info.get("speculative_probes"), 0)
+        self.assertEqual(oversized_info.get("refusal"), "insufficient_memory_budget")

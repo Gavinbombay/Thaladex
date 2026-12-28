@@ -2047,6 +2047,10 @@ fn code_bm25_and_cosine_fuse_filtered_ranks_with_keyword_fallback() {
         hits.iter()
             .all(|h| h["kind"] == "code" && h["graph_expanded"] == false)
     );
+    let lexical_only = mcp::call(&config, "search", &json!({"query":"needle", "kind":"code", "mode":"lexical"})).unwrap();
+    assert_eq!(lexical_only["mode"], "keyword-only");
+    assert_eq!(lexical_only["results"].as_array().unwrap().len(), 2);
+    assert_eq!(lexical_only["results"][0]["path"], repo.join("c-lexical.sh").to_str().unwrap());
     config.endpoints.clear();
     let keyword = mcp::call(&config, "search", &args).unwrap();
     assert_eq!(keyword["mode"], "keyword-only");

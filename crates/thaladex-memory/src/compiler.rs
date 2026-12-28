@@ -4752,6 +4752,7 @@ pub(crate) fn compile_context_with_build(
         if !idx.chunks.is_empty() {
             let opts = search::SearchOptions {
                 kind: search::KindFilter::All,
+                mode: search::SearchMode::default(),
                 layer: layer.map(ToString::to_string),
                 corpus: corpus.map(ToString::to_string),
                 rerank_mode: req.rerank_mode,

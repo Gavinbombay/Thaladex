@@ -70,10 +70,20 @@ pub fn search(
     search_filtered(index, embedder, query, limit, KindFilter::All)
 }
 
+#[derive(Clone, Copy, Debug, Default, Deserialize, Serialize, PartialEq, Eq)]
+#[serde(rename_all = "lowercase")]
+pub enum SearchMode {
+    #[default]
+    Hybrid,
+    Lexical,
+}
+
 #[derive(Clone, Debug, Default, Deserialize, Serialize)]
 pub struct SearchOptions {
     #[serde(default)]
     pub kind: KindFilter,
+    #[serde(default)]
+    pub mode: SearchMode,
     #[serde(default)]
     pub layer: Option<String>,
     #[serde(default)]
@@ -96,6 +106,7 @@ pub fn search_filtered(
         limit,
         &SearchOptions {
             kind,
+            mode: SearchMode::default(),
             layer: None,
             corpus: None,
             rerank_mode: None,
@@ -110,7 +121,7 @@ pub fn search_with_options(
     limit: usize,
     opts: &SearchOptions,
 ) -> anyhow::Result<Value> {
-    let query_vector = embedder.embed_query(query, index.dimension)?;
+    let query_vector = if opts.mode == SearchMode::Lexical { None } else { embedder.embed_query(query, index.dimension)? };
     Ok(search_with_vector(
         index,
         None,
@@ -130,7 +141,7 @@ pub fn search_with_config(
     limit: usize,
     opts: &SearchOptions,
 ) -> anyhow::Result<Value> {
-    let query_vector = embedder.embed_query(query, index.dimension)?;
+    let query_vector = if opts.mode == SearchMode::Lexical { None } else { embedder.embed_query(query, index.dimension)? };
     Ok(search_with_vector(
         index,
         Some(config),
@@ -477,6 +488,9 @@ fn search_with_vector(
         Some("empty_corpus")
     } else if filtered_chunk_count == 0 {
         Some("filter_mismatch")
+    } else if opts.mode == SearchMode::Lexical {
+        // Lexical mode never calls the embedder, so configured endpoints are not an outage.
+        Some("lexical_only_no_match")
     } else if query_vector.is_none() && endpoints_configured {
         Some("embedding_backend_offline")
     } else if query_vector.is_none() {
@@ -498,7 +512,7 @@ fn search_with_vector(
         })
         .collect();
     let mut completeness = crate::completeness::CompletenessReport {
-        degraded: query_vector.is_none() && endpoints_configured,
+        degraded: opts.mode == SearchMode::Hybrid && query_vector.is_none() && endpoints_configured,
         ..Default::default()
     };
     let mut vault_scope_excluded = unfiltered_lexical_len.saturating_sub(lexical.len());
@@ -779,6 +793,12 @@ mod tests {
             &SearchOptions::default(),
         )
         .unwrap();
+        let lexical = search_with_config(
+            &index, &cfg, &embedder, "seedtoken_multihop", 10,
+            &SearchOptions { mode: SearchMode::Lexical, ..SearchOptions::default() },
+        ).unwrap();
+        assert_eq!(lexical["mode"], "keyword-only");
+        assert!(!lexical["results"].as_array().unwrap().is_empty());
         assert_eq!(res["reranked"], false);
         let hits = res["results"].as_array().unwrap();
         assert_eq!(hits[0]["path"], "a.md");
@@ -813,6 +833,7 @@ mod tests {
             10,
             &SearchOptions {
                 kind: KindFilter::Vault,
+                mode: SearchMode::default(),
                 layer: None,
                 corpus: Some("alpha".to_string()),
                 rerank_mode: None,
