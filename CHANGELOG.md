@@ -5,6 +5,14 @@ All notable changes to Thaladex are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.6.1] - 2026-12-28
+
+- Added deterministic evidence eligibility checks and structured completeness reports for compile and search over HTTP and MCP.
+- Made PageRank scoring deterministic, added recovery for transient embedding failures, and aligned proxy token estimates with Rust.
+- Corrected structured sums, units, and ratio labels, and trimmed redundant table-derived context.
+- Added explicit lexical search, reported busy WAL checkpoints, and guarded passive clauses from incorrect supersession.
+- Hardened proxy checkpoint opens and header validation, corrected commit compile counting, and tightened the local viewer content security policy.
+
 ## [0.6.0] - 2026-12-22
 
 ### Added
