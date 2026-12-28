@@ -715,44 +715,269 @@ def build_error_preserving_stub(text: str, max_chars: int = DEFAULT_SPILLOVER_CH
     return stub
 
 
-def estimate_bpe_tokens(text: str) -> int:
-    """Conservative BPE structural token estimator mirroring Rust compiler::estimate_tokens."""
-    trimmed = text.strip()
-    if not trimmed:
+_RUST_WHITESPACE_CHARS = (
+    "\t\n\x0b\x0c\r \x85\xa0\u1680"
+    "\u2000\u2001\u2002\u2003\u2004\u2005\u2006\u2007\u2008\u2009\u200a"
+    "\u2028\u2029\u202f\u205f\u3000"
+)
+_RUST_WHITESPACE_SET = frozenset(_RUST_WHITESPACE_CHARS)
+_RUST_ASCII_WHITESPACE_SET = frozenset(" \t\n\x0c\r")
+_RUST_SPLIT_WS_RE = re.compile(f"[{re.escape(_RUST_WHITESPACE_CHARS)}]+")
+_DENSE_CODE_SYMS = frozenset("{};<>=\\")
+_DENSE_SQ_BRACKETS = frozenset("[]")
+
+
+def _rust_split_whitespace(s: str) -> list[str]:
+    return [w for w in _RUST_SPLIT_WS_RE.split(s) if w]
+
+
+def _digits_close_bracket_len(s: str) -> int | None:
+    i = 0
+    n = len(s)
+    while i < n and "0" <= s[i] <= "9":
+        i += 1
+    if i > 0 and i + 1 < n and s[i] == "]" and s[i + 1] == " ":
+        return i + 2
+    return None
+
+
+def _next_markdown_header(s: str, start: int) -> int | None:
+    pos = start
+    while True:
+        found = s.find("\n## [", pos)
+        if found < 0:
+            return None
+        hdr = found + 1
+        if _digits_close_bracket_len(s[hdr + 4:]) is not None:
+            return hdr
+        pos = hdr + 1
+
+
+def _next_compact_header(s: str, start: int) -> int | None:
+    pos = start
+    while True:
+        found = s.find("\n[", pos)
+        if found < 0:
+            return None
+        hdr = found + 1
+        if _digits_close_bracket_len(s[hdr + 1:]) is not None:
+            return hdr
+        pos = hdr + 1
+
+
+def _is_dense_section(body: str) -> bool:
+    b = body.strip(_RUST_WHITESPACE_CHARS)
+    if not b:
+        return False
+    n = len(b)
+    non_ascii = 0
+    ws = 0
+    tabs = 0
+    newlines = 0
+    digits = 0
+    punct = 0
+    code_sym = 0
+    brackets_sq = 0
+    for ch in b:
+        if ch in _RUST_WHITESPACE_SET:
+            ws += 1
+            if ch == "\t":
+                tabs += 1
+            elif ch == "\n":
+                newlines += 1
+        elif ord(ch) >= 128:
+            non_ascii += 1
+        elif "0" <= ch <= "9":
+            digits += 1
+        elif not ("A" <= ch <= "Z" or "a" <= ch <= "z"):
+            punct += 1
+            if ch in _DENSE_CODE_SYMS:
+                code_sym += 1
+            elif ch in _DENSE_SQ_BRACKETS:
+                brackets_sq += 1
+    if non_ascii * 4 >= n:
+        return True
+    if n >= 40 and ws * 12 < n:
+        return True
+    if tabs >= 4 and tabs * 100 >= n * 3:
+        return True
+    if n >= 180 and (
+        digits * 100 >= n * 21
+        or (newlines * 100 >= n * 4 and (digits + punct) * 100 >= n * 22)
+    ):
+        return True
+    if n >= 120 and (
+        (code_sym + brackets_sq) * 100 >= n * 6
+        or (punct * 100 >= n * 19 and digits * 100 >= n * 6)
+    ):
+        return True
+    return False
+
+
+def _dense_bpe_section(sec: str) -> int:
+    t = sec.strip(_RUST_WHITESPACE_CHARS)
+    if not t:
         return 0
-    char_est = math.ceil(len(trimmed) / 4.0)
+    char_count = len(t)
+    char_est = (char_count + 3) // 4
+
     word_units = 0
-    for w in trimmed.split():
-        wl = len(w)
+    for word in _rust_split_whitespace(t):
+        wlen = len(word)
         word_units += 1
-        if wl > 12:
-            word_units += math.ceil((wl - 12) / 8.0)
+        if wlen > 12:
+            word_units += (wlen - 12 + 7) // 8
     legacy_word_est = (word_units * 13 + 5) // 10
 
     alpha_units = 0
     digit_toks = 0
+    tab_toks = 0
+    nl_toks = 0
     punct_toks = 0
     non_ascii_toks = 0
     in_alpha = 0
-    for ch in trimmed:
-        if ch.isascii() and ch.isalpha():
+    for ch in t:
+        if "A" <= ch <= "Z" or "a" <= ch <= "z":
             in_alpha += 1
         else:
             if in_alpha > 0:
-                alpha_units += 1 + (math.ceil((in_alpha - 10) / 6.0) if in_alpha > 10 else 0)
+                alpha_units += 1
+                if in_alpha > 10:
+                    alpha_units += (in_alpha - 10 + 5) // 6
                 in_alpha = 0
-            if ch.isascii() and ch.isdigit():
+            if "0" <= ch <= "9":
                 digit_toks += 1
-            elif ch == "\n" or (ch.isascii() and not ch.isspace()):
+            elif ch == "\t":
+                tab_toks += 1
+            elif ch == "\n":
+                nl_toks += 1
+            elif ord(ch) < 128 and ch not in _RUST_ASCII_WHITESPACE_SET:
                 punct_toks += 1
-            elif not ch.isascii() and not ch.isspace():
+            elif ord(ch) >= 128 and ch not in _RUST_WHITESPACE_SET:
                 non_ascii_toks += 2 if ord(ch) >= 0x2000 else 1
     if in_alpha > 0:
-        alpha_units += 1 + (math.ceil((in_alpha - 10) / 6.0) if in_alpha > 10 else 0)
+        alpha_units += 1
+        if in_alpha > 10:
+            alpha_units += (in_alpha - 10 + 5) // 6
+
     alpha_est = (alpha_units * 5 + 3) // 4
-    raw_bpe = alpha_est + digit_toks + punct_toks + non_ascii_toks
+    raw_bpe = alpha_est + digit_toks + tab_toks + nl_toks + punct_toks + non_ascii_toks
     bpe_est = raw_bpe + (raw_bpe // 50)
     return max(bpe_est, legacy_word_est, char_est, 1)
+
+
+def _accumulate_prose(sec: str) -> tuple[int, int]:
+    chars = len(sec)
+    word_units = 0
+    for word in _rust_split_whitespace(sec):
+        wlen = len(word)
+        word_units += 1
+        if wlen > 12:
+            word_units += (wlen - 12 + 7) // 8
+    return chars, word_units
+
+
+def estimate_bpe_tokens(text: str) -> int:
+    """Bimodal section-level BPE token estimator synced 1:1 with Rust compiler::estimate_tokens."""
+    trimmed = text.strip(_RUST_WHITESPACE_CHARS)
+    if not trimmed:
+        return 0
+
+    prose_chars = 0
+    prose_word_units = 0
+    prose_sections = 0
+    dense_toks = 0
+    prev_prose_end: int | None = None
+
+    first_is_md = (
+        trimmed.startswith("## [")
+        and _digits_close_bracket_len(trimmed[4:]) is not None
+    )
+    second_md = _next_markdown_header(trimmed, 0)
+
+    if first_is_md or second_md is not None:
+        first_hdr = 0 if first_is_md else int(second_md)  # type: ignore[arg-type]
+        if first_hdr > 0:
+            pre_end = len(trimmed[:first_hdr].rstrip(_RUST_WHITESPACE_CHARS))
+            if pre_end > 0:
+                pre = trimmed[:pre_end]
+                if _is_dense_section(pre):
+                    dense_toks += _dense_bpe_section(pre)
+                    prev_prose_end = None
+                else:
+                    dc, dw = _accumulate_prose(pre)
+                    prose_chars += dc
+                    prose_word_units += dw
+                    prose_sections += 1
+                    prev_prose_end = pre_end
+        cur = first_hdr
+        while True:
+            next_hdr = _next_markdown_header(trimmed, cur + 1)
+            raw_end = next_hdr if next_hdr is not None else len(trimmed)
+            sec_end = cur + len(trimmed[cur:raw_end].rstrip(_RUST_WHITESPACE_CHARS))
+            sec = trimmed[cur:sec_end]
+            nl = sec.find("\n")
+            body = sec[nl + 1:] if nl >= 0 else ""
+            if _is_dense_section(body):
+                dense_toks += _dense_bpe_section(sec)
+                prev_prose_end = None
+            else:
+                if prose_sections > 0:
+                    if prev_prose_end is not None and prev_prose_end <= cur:
+                        gap = len(trimmed[prev_prose_end:cur])
+                    else:
+                        gap = 2
+                    prose_chars += gap
+                dc, dw = _accumulate_prose(sec)
+                prose_chars += dc
+                prose_word_units += dw
+                prose_sections += 1
+                prev_prose_end = sec_end
+            if next_hdr is not None:
+                cur = next_hdr
+            else:
+                break
+    elif trimmed.startswith("[1] ") and _next_compact_header(trimmed, 0) is not None:
+        cur = 0
+        while True:
+            next_hdr = _next_compact_header(trimmed, cur + 1)
+            raw_end = next_hdr if next_hdr is not None else len(trimmed)
+            sec_end = cur + len(trimmed[cur:raw_end].rstrip(_RUST_WHITESPACE_CHARS))
+            sec = trimmed[cur:sec_end]
+            plen = _digits_close_bracket_len(sec[1:])
+            body = sec[1 + plen:] if plen is not None else sec
+            if _is_dense_section(body):
+                dense_toks += _dense_bpe_section(sec)
+                prev_prose_end = None
+            else:
+                if prose_sections > 0:
+                    if prev_prose_end is not None and prev_prose_end <= cur:
+                        gap = len(trimmed[prev_prose_end:cur])
+                    else:
+                        gap = 1
+                    prose_chars += gap
+                dc, dw = _accumulate_prose(sec)
+                prose_chars += dc
+                prose_word_units += dw
+                prose_sections += 1
+                prev_prose_end = sec_end
+            if next_hdr is not None:
+                cur = next_hdr
+            else:
+                break
+    elif _is_dense_section(trimmed):
+        return _dense_bpe_section(trimmed)
+    else:
+        prose_chars, prose_word_units = _accumulate_prose(trimmed)
+        prose_sections = 1
+
+    if prose_sections > 0:
+        char_est = (prose_chars + 3) // 4
+        word_est = (prose_word_units * 13 + 5) // 10
+        prose_est = max(word_est, char_est)
+    else:
+        prose_est = 0
+    return max(prose_est + dense_toks, 1)
 
 
 def fit_whole_items_for_reader(
