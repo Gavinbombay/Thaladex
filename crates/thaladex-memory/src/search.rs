@@ -190,6 +190,7 @@ fn search_with_vector(
             (vec![], false)
         }
     };
+    let unfiltered_lexical_len = lexical.len();
     lexical.retain(|(i, _)| {
         let c = &index.chunks[*i];
         kind.matches(c.kind) && matches_corpus(&c.path, opts.corpus.as_deref())
@@ -223,6 +224,7 @@ fn search_with_vector(
         }
     }
     fused.sort_by(rank_order);
+    let fused_total_count = fused.len();
 
     let rerank_cfg = config.filter(|c| {
         c.effective_rerank_mode(opts.rerank_mode) != crate::config::RerankMode::Off
@@ -495,13 +497,85 @@ fn search_with_vector(
             }))
         })
         .collect();
+    let mut completeness = crate::completeness::CompletenessReport {
+        degraded: query_vector.is_none() && endpoints_configured,
+        ..Default::default()
+    };
+    let mut vault_scope_excluded = unfiltered_lexical_len.saturating_sub(lexical.len());
+    if results.is_empty() && vault_scope_excluded == 0 && let Some(qvec) = query_vector {
+        vault_scope_excluded = index
+            .chunks
+            .iter()
+            .filter(|p| !(kind.matches(p.kind) && matches_corpus(&p.path, opts.corpus.as_deref())))
+            .filter_map(|p| Some(cosine(p.vector.as_ref()?, qvec)))
+            .filter(|s| s.is_finite() && *s > 0.0)
+            .count();
+    }
+    if results.is_empty() {
+        completeness.add_exclusion("scope_filter", vault_scope_excluded);
+    }
+    if fused_total_count > effective_limit {
+        completeness.budget_displaced_count = fused_total_count - effective_limit;
+    }
+    let mut total_chunks_by_path: HashMap<&str, usize> = HashMap::new();
+    for ch in &index.chunks {
+        *total_chunks_by_path.entry(ch.path.as_str()).or_insert(0) += 1;
+    }
+    let mut returned_chunks_by_path: std::collections::BTreeMap<String, usize> =
+        std::collections::BTreeMap::new();
+    let mut page_conflicts = 0usize;
+    let mut sup_pages = 0usize;
+    for r in &results {
+        if let Some(p) = r.get("path").and_then(Value::as_str).filter(|s| !s.is_empty()) {
+            *returned_chunks_by_path.entry(p.to_string()).or_insert(0) += 1;
+        }
+        let has_conf = r
+            .get("conflicts")
+            .and_then(Value::as_array)
+            .is_some_and(|a| !a.is_empty());
+        let has_sup_edge = r
+            .get("supersessions")
+            .and_then(Value::as_array)
+            .is_some_and(|a| !a.is_empty());
+        if has_conf || has_sup_edge {
+            page_conflicts += 1;
+        }
+        let m_status = r
+            .get("metadata")
+            .and_then(|m| m.get("status"))
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        if matches!(m_status, "superseded" | "retired") {
+            sup_pages += 1;
+        }
+    }
+    completeness.add_contradiction("explicit_page_conflict", page_conflicts);
+    completeness.add_contradiction("superseded_candidates", sup_pages);
+    for (p, ret_cnt) in returned_chunks_by_path {
+        if let Some(&tot_cnt) = total_chunks_by_path.get(p.as_str())
+            && tot_cnt > 1
+            && ret_cnt < tot_cnt
+        {
+            completeness
+                .partial_containers
+                .push(crate::completeness::PartialSourceSpan {
+                    container_id: format!("vault:{p}"),
+                    container_kind: "vault_page".to_string(),
+                    retrieved_spans: ret_cnt,
+                    total_spans: tot_cnt,
+                });
+        }
+    }
+    completeness.finalize(!results.is_empty());
+
     json!({
         "mode": mode,
         "model": index.model,
         "reranked": reranked,
         "why_empty": why_empty,
         "cite_chips": cite_chips,
-        "results": results
+        "results": results,
+        "completeness": completeness
     })
 }
 

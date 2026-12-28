@@ -6,6 +6,7 @@ pub mod chunk;
 pub mod code;
 pub mod cognitive;
 pub mod compiler;
+pub mod completeness;
 pub mod config;
 pub mod demo;
 pub mod eligibility;

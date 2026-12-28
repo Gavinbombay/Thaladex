@@ -80,6 +80,7 @@ pub struct HybridSearchOutput {
     pub vector_model: Option<String>,
     pub vector_dim: Option<usize>,
     pub fallback_reason: Option<String>,
+    pub truncated_by_limit_count: usize,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -1156,6 +1157,27 @@ fn validated_triple(subj: String, pred: String, obj: String) -> Option<(String, 
 /// Unknown, ambiguous, or multi-valued predicates (e.g. `has`, `uses`, `connects_to`,
 /// `runs`, `contains`, bare `is`, or arbitrary relations) default to `false` so both
 /// facts are preserved unless the caller supplies an explicit `supersedes_fact_id`.
+fn is_conflict_diagnostic_predicate(predicate: &str) -> bool {
+    if is_supersession_eligible_predicate(predicate) {
+        return true;
+    }
+    let p = predicate.trim().to_ascii_lowercase();
+    const EXTRA_SCALAR_ATTRS: &[&str] = &[
+        "timeout", "region", "zone", "interval", "duration", "ttl", "quota",
+        "retention", "environment", "env", "branch", "leader", "manager",
+        "channel", "protocol", "cipher", "replica_count",
+    ];
+    if EXTRA_SCALAR_ATTRS.contains(&p.as_str()) {
+        return true;
+    }
+    const EXTRA_SUFFIXES: &[&str] = &[
+        "_timeout", "_region", "_zone", "_interval", "_duration", "_ttl",
+        "_quota", "_retention", "_environment", "_env", "_branch", "_leader",
+        "_manager", "_protocol",
+    ];
+    EXTRA_SUFFIXES.iter().any(|suf| p.ends_with(suf))
+}
+
 fn is_supersession_eligible_predicate(predicate: &str) -> bool {
     let p = predicate.trim().to_ascii_lowercase();
     if p.is_empty() {
@@ -6218,6 +6240,7 @@ impl MemoryStore {
                 vector_model: None,
                 vector_dim: None,
                 fallback_reason: None,
+                truncated_by_limit_count: 0,
             });
         }
         let capped_limit = limit.min(100);
@@ -6233,6 +6256,7 @@ impl MemoryStore {
                 vector_model: None,
                 vector_dim: None,
                 fallback_reason: None,
+                truncated_by_limit_count: 0,
             });
         }
 
@@ -6892,6 +6916,7 @@ impl MemoryStore {
         }
 
         all_hits.sort_by(|a, b| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0)));
+        let truncated_by_limit_count = all_hits.len().saturating_sub(capped_limit);
         let final_hits: Vec<(RecordKey, Value)> = all_hits
             .into_iter()
             .take(capped_limit)
@@ -6917,7 +6942,387 @@ impl MemoryStore {
             vector_model: resolved_vector_model,
             vector_dim: resolved_vector_dim,
             fallback_reason,
+            truncated_by_limit_count,
         })
+    }
+
+    /// Diagnose matching evidence in SQLite excluded by scope (`layer`/`corpus`), temporal
+    /// window (`as_of` / `strict_valid_time`), durable source withdrawal (`v06_sources` /
+    /// `retracted`), or non-withdrawn `superseded` status.
+    ///
+    /// Strictly read-only, bounded (`<= 256` rows), zero external egress, and returns counts
+    /// only `(scope_excluded, temporal_excluded, withdrawn_excluded, superseded_in_store)`
+    /// so zero withdrawn or cross-scope text, titles, or identifiers are ever leaked.
+    pub(crate) fn diagnose_query_exclusions(
+        &self,
+        query: &str,
+        layer: Option<&str>,
+        corpus: Option<&str>,
+        as_of: Option<&str>,
+        strict_valid_time: bool,
+        check_cross_scope: bool,
+    ) -> Result<(usize, usize, usize, usize)> {
+        let now_str = canonical_utc_rfc3339(Utc::now());
+        let as_of_canon = as_of
+            .filter(|s| !s.is_empty())
+            .map(|ts| validate_timestamp(ts, "as_of"))
+            .transpose()?;
+        let ref_time = as_of_canon.as_deref().unwrap_or(now_str.as_str());
+        let historical = as_of_canon.is_some();
+
+        let mut scope_excluded = 0usize;
+        let mut temporal_excluded = 0usize;
+        let mut withdrawn_excluded = 0usize;
+        let mut superseded_in_store = 0usize;
+
+        if let Some(fts_q) = sanitize_fts5_query(query) {
+            // 1. Probe matching facts in facts_fts (bounded to 64 hits).
+            let mut fstmt = self.conn.prepare(
+                "SELECT f.layer, f.corpus, f.status, f.valid_from, f.valid_until, f.ingested_at,
+                        COALESCE(s.withdrawn, 0), e.event_time
+                 FROM facts_fts
+                 JOIN facts f ON f.id = facts_fts.rowid
+                 LEFT JOIN episodes e ON e.id = f.episode_id
+                 LEFT JOIN v06_sources s ON s.episode_id = f.episode_id
+                 WHERE facts_fts MATCH ?1
+                 ORDER BY bm25(facts_fts), f.id
+                 LIMIT 64",
+            )?;
+            let frows = fstmt.query_map(params![fts_q], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                    r.get::<_, String>(3)?,
+                    r.get::<_, Option<String>>(4)?,
+                    r.get::<_, String>(5)?,
+                    r.get::<_, i64>(6)?,
+                    r.get::<_, Option<String>>(7)?,
+                ))
+            })?;
+            for row in frows {
+                let (flayer, fcorpus, fstatus, vfrom, vuntil, ingested, wd_flag, ep_etime) = row?;
+                let in_scope = layer.is_none_or(|l| l == flayer)
+                    && corpus.is_none_or(|c| c == fcorpus);
+                let is_withdrawn = wd_flag != 0 || fstatus == "retracted";
+                if is_withdrawn {
+                    if in_scope || check_cross_scope {
+                        withdrawn_excluded += 1;
+                    }
+                    continue;
+                }
+                if !in_scope {
+                    if check_cross_scope {
+                        scope_excluded += 1;
+                    }
+                    continue;
+                }
+                // In-scope and non-withdrawn: check temporal and lifecycle eligibility.
+                if !historical && fstatus == "superseded" {
+                    superseded_in_store += 1;
+                    continue;
+                }
+                let status_ok = if historical {
+                    fstatus == "active" || fstatus == "superseded"
+                } else {
+                    fstatus == "active"
+                };
+                let vf_ok = vfrom.as_str() <= ref_time;
+                let vu_ok = vuntil.as_deref().is_none_or(|vu| vu > ref_time);
+                let strict_ok = !strict_valid_time || vfrom != ingested;
+                let ep_time_ok = ep_etime.as_deref().is_none_or(|et| et <= ref_time);
+                if !(status_ok && vf_ok && vu_ok && strict_ok && ep_time_ok) {
+                    temporal_excluded += 1;
+                }
+            }
+
+            // 2. Probe matching non-withdrawn episodes in episodes_fts (bounded to 64 hits).
+            let mut estmt = self.conn.prepare(
+                "SELECT e.layer, e.corpus, e.event_time, COALESCE(s.withdrawn, 0)
+                 FROM episodes_fts
+                 JOIN episodes e ON e.id = episodes_fts.rowid
+                 LEFT JOIN v06_sources s ON s.episode_id = e.id
+                 WHERE episodes_fts MATCH ?1
+                 ORDER BY bm25(episodes_fts), e.id
+                 LIMIT 64",
+            )?;
+            let erows = estmt.query_map(params![fts_q], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, Option<String>>(2)?,
+                    r.get::<_, i64>(3)?,
+                ))
+            })?;
+            for row in erows {
+                let (elayer, ecorpus, eetime, wd_flag) = row?;
+                let in_scope = layer.is_none_or(|l| l == elayer)
+                    && corpus.is_none_or(|c| c == ecorpus);
+                if wd_flag != 0 {
+                    if in_scope || check_cross_scope {
+                        withdrawn_excluded += 1;
+                    }
+                    continue;
+                }
+                if !in_scope {
+                    if check_cross_scope {
+                        scope_excluded += 1;
+                    }
+                    continue;
+                }
+                let et_ok = eetime.as_deref().is_none_or(|et| et <= ref_time);
+                let strict_et_ok = !strict_valid_time
+                    || eetime.as_deref().is_some_and(|et| !et.trim().is_empty() && et <= ref_time);
+                if !(et_ok && strict_et_ok) {
+                    temporal_excluded += 1;
+                }
+            }
+        }
+
+        // 3. Episode-only withdrawals remove their episodes_fts row on withdraw_source_scoped.
+        // Scan up to 256 withdrawn episodes in scope (or globally when check_cross_scope) using
+        // tokenized non-stopword query terms so withdrawn episode-only sources are distinguished
+        // from missing records without emitting any withdrawn text or IDs.
+        let mut q_terms: Vec<String> = query
+            .split(|c: char| !c.is_alphanumeric() && c != '_' && c != '-')
+            .filter(|t| t.len() >= 2)
+            .map(|t| t.to_ascii_lowercase())
+            .filter(|t| !is_fts5_stop_word(t))
+            .collect();
+        if q_terms.is_empty() {
+            q_terms = query
+                .split(|c: char| !c.is_alphanumeric() && c != '_' && c != '-')
+                .filter(|t| t.len() >= 2)
+                .map(|t| t.to_ascii_lowercase())
+                .collect();
+        }
+        if !q_terms.is_empty() {
+            let mut wstmt = self.conn.prepare(
+                "SELECT e.layer, e.corpus, e.title, e.content
+                 FROM episodes e
+                 JOIN v06_sources s ON s.episode_id = e.id
+                 WHERE s.withdrawn = 1
+                   AND (?1 = 1 OR ((?2 IS NULL OR e.layer = ?2) AND (?3 IS NULL OR e.corpus = ?3)))
+                 ORDER BY e.id DESC
+                 LIMIT 256",
+            )?;
+            let cross_flag: i64 = if check_cross_scope { 1 } else { 0 };
+            let wrows = wstmt.query_map(params![cross_flag, layer, corpus], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                    r.get::<_, String>(3)?,
+                ))
+            })?;
+            for row in wrows {
+                let (elayer, ecorpus, etitle, econtent) = row?;
+                let in_scope = layer.is_none_or(|l| l == elayer)
+                    && corpus.is_none_or(|c| c == ecorpus);
+                if !in_scope && !check_cross_scope {
+                    continue;
+                }
+                let hay_tokens: HashSet<String> = etitle
+                    .split(|c: char| !c.is_alphanumeric() && c != '_' && c != '-')
+                    .chain(econtent.split(|c: char| !c.is_alphanumeric() && c != '_' && c != '-'))
+                    .filter(|t| t.len() >= 2)
+                    .map(|t| t.to_ascii_lowercase())
+                    .collect();
+                if q_terms.iter().any(|qt| hay_tokens.contains(qt)) {
+                    withdrawn_excluded += 1;
+                }
+            }
+        }
+
+        Ok((
+            scope_excluded,
+            temporal_excluded,
+            withdrawn_excluded,
+            superseded_in_store,
+        ))
+    }
+
+    /// Detect partially retrieved multi-fact episodes and multi-episode chunked `source_ref`
+    /// groups in authorized scope.
+    pub(crate) fn diagnose_partial_containers(
+        &self,
+        covered_fact_ids_by_ep: &BTreeMap<i64, std::collections::BTreeSet<i64>>,
+        whole_episodes_selected: &HashSet<i64>,
+        layer: Option<&str>,
+        corpus: Option<&str>,
+        as_of: Option<&str>,
+        strict_valid_time: bool,
+    ) -> Result<Vec<crate::completeness::PartialSourceSpan>> {
+        let now_str = canonical_utc_rfc3339(Utc::now());
+        let as_of_canon = as_of
+            .filter(|s| !s.is_empty())
+            .map(|ts| validate_timestamp(ts, "as_of"))
+            .transpose()?;
+        let ref_time = as_of_canon.as_deref().unwrap_or(now_str.as_str());
+        let historical: i64 = if as_of_canon.is_some() { 1 } else { 0 };
+        let strict_flag: i64 = if strict_valid_time { 1 } else { 0 };
+
+        let mut partials = Vec::new();
+        let mut all_ep_ids: std::collections::BTreeSet<i64> =
+            covered_fact_ids_by_ep.keys().copied().collect();
+        for &eid in whole_episodes_selected {
+            all_ep_ids.insert(eid);
+        }
+
+        let mut checked_source_groups: HashSet<(String, String, String)> = HashSet::new();
+
+        for &ep_id in &all_ep_ids {
+            if !whole_episodes_selected.contains(&ep_id)
+                && let Some(covered_set) = covered_fact_ids_by_ep.get(&ep_id)
+            {
+                let total_active: i64 = self.conn.query_row(
+                    "SELECT COUNT(*)
+                     FROM facts f
+                     WHERE f.episode_id = ?1
+                       AND (?2 IS NULL OR f.layer = ?2)
+                       AND (?3 IS NULL OR f.corpus = ?3)
+                       AND ((?5 = 0 AND f.status = 'active') OR (?5 = 1 AND f.status IN ('active', 'superseded')))
+                       AND f.valid_from <= ?4
+                       AND (f.valid_until IS NULL OR f.valid_until > ?4)
+                       AND (?6 = 0 OR f.valid_from != f.ingested_at)
+                       AND NOT EXISTS(SELECT 1 FROM v06_sources s WHERE s.episode_id = f.episode_id AND s.withdrawn = 1)",
+                    params![ep_id, layer, corpus, ref_time, historical, strict_flag],
+                    |r| r.get(0),
+                )?;
+                let total = total_active.max(0) as usize;
+                let covered = covered_set.len();
+                if total > 1 && covered < total {
+                    partials.push(crate::completeness::PartialSourceSpan {
+                        container_id: format!("episode:{ep_id}"),
+                        container_kind: "episode".to_string(),
+                        retrieved_spans: covered.max(1),
+                        total_spans: total,
+                    });
+                }
+            }
+
+            // Check multi-episode chunked source_ref groups (when chunk_pos is populated).
+            let ep_meta: Option<(String, String, Option<String>, Option<i64>)> = self
+                .conn
+                .query_row(
+                    "SELECT e.layer, e.corpus, e.source_ref, e.chunk_pos
+                     FROM episodes e
+                     WHERE e.id = ?1
+                       AND NOT EXISTS(SELECT 1 FROM v06_sources s WHERE s.episode_id = e.id AND s.withdrawn = 1)",
+                    params![ep_id],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+                )
+                .optional()?;
+            if let Some((elayer, ecorpus, Some(sref), Some(_cpos))) = ep_meta {
+                let sref_trimmed = sref.trim();
+                if !sref_trimmed.is_empty()
+                    && checked_source_groups.insert((
+                        elayer.clone(),
+                        ecorpus.clone(),
+                        sref_trimmed.to_string(),
+                    ))
+                {
+                    let mut sib_stmt = self.conn.prepare(
+                        "SELECT e.id
+                         FROM episodes e
+                         WHERE e.layer = ?1
+                           AND e.corpus = ?2
+                           AND e.source_ref = ?3
+                           AND e.chunk_pos IS NOT NULL
+                           AND (e.event_time IS NULL OR e.event_time <= ?4)
+                           AND NOT EXISTS(SELECT 1 FROM v06_sources s WHERE s.episode_id = e.id AND s.withdrawn = 1)
+                         ORDER BY e.chunk_pos ASC, e.id ASC
+                         LIMIT 512",
+                    )?;
+                    let sib_ids: Vec<i64> = sib_stmt
+                        .query_map(params![elayer, ecorpus, sref_trimmed, ref_time], |r| r.get(0))?
+                        .collect::<std::result::Result<Vec<_>, _>>()?;
+                    if sib_ids.len() > 1 {
+                        let covered_sibs = sib_ids
+                            .iter()
+                            .filter(|sid| all_ep_ids.contains(sid))
+                            .count();
+                        if covered_sibs < sib_ids.len() {
+                            let anchor_ep = sib_ids[0];
+                            partials.push(crate::completeness::PartialSourceSpan {
+                                container_id: format!("source_episode_group:{anchor_ep}"),
+                                container_kind: "source_ref".to_string(),
+                                retrieved_spans: covered_sibs.max(1),
+                                total_spans: sib_ids.len(),
+                            });
+                        }
+                    }
+                }
+            }
+        }
+
+        Ok(partials)
+    }
+
+    /// Count distinct `(subject, predicate)` groups among `fact_ids` that carry two or more
+    /// conflicting active object values in `fact_triples`.
+    pub(crate) fn count_conflicting_candidate_triples(&self, fact_ids: &[i64]) -> Result<usize> {
+        if fact_ids.len() < 2 {
+            return Ok(0);
+        }
+        let mut groups: BTreeMap<(String, String), HashSet<String>> = BTreeMap::new();
+        let mut stmt = self.conn.prepare(
+            "SELECT e.canonical_name, t.predicate, t.object_value, f.statement
+             FROM fact_triples t
+             JOIN facts f ON f.id = t.fact_id
+             JOIN entities e ON e.id = t.subject_entity_id
+             WHERE f.id = ?1
+               AND f.status = 'active'
+               AND NOT EXISTS(SELECT 1 FROM v06_sources s WHERE s.episode_id = f.episode_id AND s.withdrawn = 1)",
+        )?;
+        for &fid in fact_ids.iter().take(256) {
+            let rows = stmt.query_map(params![fid], |r| {
+                Ok((
+                    r.get::<_, String>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, String>(2)?,
+                    r.get::<_, String>(3)?,
+                ))
+            })?;
+            for row in rows {
+                let (subj, pred, obj, statement) = row?;
+                if !is_conflict_diagnostic_predicate(&pred)
+                    || is_passive_event_statement(&statement)
+                {
+                    continue;
+                }
+                let cmp = normalize_object_compare(&obj);
+                if !cmp.is_empty() {
+                    groups.entry((subj, pred)).or_default().insert(cmp);
+                }
+            }
+        }
+        Ok(groups.values().filter(|objs| objs.len() >= 2).count())
+    }
+
+    /// Count active facts in `fact_ids` that supersede a non-withdrawn predecessor in SQLite.
+    pub(crate) fn count_non_withdrawn_superseding_facts(&self, fact_ids: &[i64]) -> Result<usize> {
+        if fact_ids.is_empty() {
+            return Ok(0);
+        }
+        let mut count = 0usize;
+        let mut stmt = self.conn.prepare(
+            "SELECT EXISTS(
+                 SELECT 1
+                 FROM facts cur
+                 JOIN facts old ON old.id = cur.supersedes_fact_id
+                 WHERE cur.id = ?1
+                   AND old.status = 'superseded'
+                   AND NOT EXISTS(SELECT 1 FROM v06_sources s WHERE s.episode_id = old.episode_id AND s.withdrawn = 1)
+             )",
+        )?;
+        for &fid in fact_ids.iter().take(256) {
+            let has: bool = stmt.query_row(params![fid], |r| r.get(0))?;
+            if has {
+                count += 1;
+            }
+        }
+        Ok(count)
     }
 
     pub fn graph_snapshot(&self, layer: Option<&str>, corpus: Option<&str>) -> Result<Value> {
@@ -8672,6 +9077,34 @@ pub const DEFAULT_RERANK_BLEND_WEIGHT: f64 = 0.65;
 /// Non-finite inputs are treated as the minimum finite score. When every finite score
 /// is equal (including a single candidate) all entries map to `1.0`, so a lone or tied
 /// candidate never loses its full Stage weight. An empty slice yields an empty vector.
+/// Pure in-memory contradiction detector over active candidate statements using the
+/// deterministic triple parser (zero LLM calls, zero DB required).
+pub(crate) fn count_conflicting_statement_triples(statements: &[&str]) -> usize {
+    if statements.len() < 2 {
+        return 0;
+    }
+    let mut groups: BTreeMap<(String, String), HashSet<String>> = BTreeMap::new();
+    for &stmt in statements.iter().take(256) {
+        if is_passive_event_statement(stmt) {
+            continue;
+        }
+        if let Some((subj, pred, obj)) = extract_triple_deterministic(stmt, &|_| false) {
+            let subj_canon = canonicalize_entity_name(&subj);
+            let pred_norm = normalize_predicate(&pred);
+            if !subj_canon.is_empty() && is_conflict_diagnostic_predicate(&pred_norm) {
+                let obj_cmp = normalize_object_compare(&obj);
+                if !obj_cmp.is_empty() {
+                    groups
+                        .entry((subj_canon, pred_norm))
+                        .or_default()
+                        .insert(obj_cmp);
+                }
+            }
+        }
+    }
+    groups.values().filter(|objs| objs.len() >= 2).count()
+}
+
 pub fn min_max_normalize(scores: &[f64]) -> Vec<f64> {
     let finite = scores.iter().copied().filter(|s| s.is_finite());
     let (mut lo, mut hi) = (f64::INFINITY, f64::NEG_INFINITY);

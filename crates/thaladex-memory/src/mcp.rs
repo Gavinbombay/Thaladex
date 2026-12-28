@@ -481,7 +481,7 @@ fn attach_memory_search(
     };
 
     let query_model = query_vector.as_ref().map(|_| embedder.model());
-    let mut mem_hits = store.search_records_hybrid_with_model(
+    let hybrid_out = store.search_records_hybrid_detailed(
         query,
         query_vector.as_deref(),
         query_model,
@@ -490,6 +490,9 @@ fn attach_memory_search(
         as_of,
         fetch_limit,
     )?;
+    let stage1_truncated = hybrid_out.truncated_by_limit_count;
+    let mem_fallback = hybrid_out.fallback_reason.is_some();
+    let mut mem_hits = hybrid_out.hits;
 
     crate::rerank::prune_episode_stubs_with_facts(&mut mem_hits, as_of);
     let (mut mem_hits, memory_reranked) = crate::rerank::rerank_and_blend_memory_hits_with_mode(
@@ -498,6 +501,7 @@ fn attach_memory_search(
         mem_hits,
         rerank_mode_override,
     );
+    let post_rerank_truncated = mem_hits.len().saturating_sub(limit);
     mem_hits.truncate(limit);
 
     if expand_neighbors {
@@ -551,6 +555,141 @@ fn attach_memory_search(
             }
             obj.insert("cite_chips".to_string(), Value::Array(chips));
         }
+        let vault_has_results = obj
+            .get("results")
+            .and_then(Value::as_array)
+            .is_some_and(|a| !a.is_empty());
+        let has_any_hits = vault_has_results || !mem_hits.is_empty();
+
+        let mut completeness: crate::completeness::CompletenessReport = obj
+            .get("completeness")
+            .cloned()
+            .and_then(|v| serde_json::from_value(v).ok())
+            .unwrap_or_default();
+        if has_any_hits {
+            // Clear vault-only scope exclusions when in-scope memory hits succeeded.
+            completeness
+                .exclusion_reasons
+                .retain(|r| r != "scope_filter");
+            if completeness.exclusion_reasons.is_empty() {
+                completeness.excluded_count = 0;
+            }
+        }
+        completeness.degraded |= mem_fallback;
+        completeness.budget_displaced_count = completeness
+            .budget_displaced_count
+            .saturating_add(stage1_truncated.max(post_rerank_truncated));
+
+        if let Ok((scope_excl, temporal_excl, withdrawn_excl, superseded_store)) =
+            store.diagnose_query_exclusions(query, layer, corpus, as_of, false, !has_any_hits)
+        {
+            completeness.add_exclusion("withdrawn", withdrawn_excl);
+            completeness.add_exclusion("temporal_filter", temporal_excl);
+            if !has_any_hits {
+                completeness.add_exclusion("scope_filter", scope_excl);
+            }
+            completeness.add_contradiction("superseded_in_store", superseded_store);
+
+            if !has_any_hits {
+                if withdrawn_excl > 0 {
+                    obj.insert("why_empty".to_string(), json!("excluded_withdrawn"));
+                } else if temporal_excl > 0 {
+                    obj.insert("why_empty".to_string(), json!("excluded_as_of"));
+                } else if scope_excl > 0 {
+                    obj.insert("why_empty".to_string(), json!("excluded_by_scope"));
+                } else if superseded_store > 0 {
+                    obj.insert("why_empty".to_string(), json!("all_superseded"));
+                }
+            }
+        }
+
+        let mut cand_fids: Vec<i64> = Vec::new();
+        let mut covered_by_ep: std::collections::BTreeMap<i64, std::collections::BTreeSet<i64>> =
+            std::collections::BTreeMap::new();
+        let mut whole_eps: std::collections::HashSet<i64> = std::collections::HashSet::new();
+        let mut sup_hits = 0usize;
+        let mut in_mem_items: Vec<(String, String, String, String, Option<String>)> = Vec::new();
+
+        for h in &mem_hits {
+            let rtype = h
+                .get("record_type")
+                .and_then(Value::as_str)
+                .unwrap_or("fact");
+            let rec_id = h.get("id").and_then(Value::as_i64).unwrap_or(0);
+            let cit = h
+                .get("citation")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string();
+            let exc = h
+                .get("excerpt")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string();
+            if h.get("status").and_then(Value::as_str) == Some("superseded") {
+                sup_hits += 1;
+            }
+            if rtype == "episode" && rec_id > 0 {
+                whole_eps.insert(rec_id);
+                in_mem_items.push((
+                    format!("episode:{rec_id}"),
+                    "episode".to_string(),
+                    cit,
+                    exc,
+                    Some(format!("episode:{rec_id}")),
+                ));
+            } else if rtype == "fact" && rec_id > 0 {
+                cand_fids.push(rec_id);
+                let ep_opt = h.get("episode_id").and_then(Value::as_i64);
+                if let Some(eid) = ep_opt {
+                    covered_by_ep.entry(eid).or_default().insert(rec_id);
+                }
+                in_mem_items.push((
+                    format!("fact:{rec_id}"),
+                    "fact".to_string(),
+                    cit,
+                    exc,
+                    ep_opt.map(|eid| format!("episode:{eid}")),
+                ));
+            }
+        }
+        completeness.add_contradiction("superseded_candidates", sup_hits);
+        if let Ok(tc) = store.count_conflicting_candidate_triples(&cand_fids) {
+            completeness.add_contradiction("conflicting_active_triples", tc);
+        }
+        if as_of.is_none()
+            && let Ok(sp) = store.count_non_withdrawn_superseding_facts(&cand_fids)
+        {
+            completeness.add_contradiction("superseded_in_store", sp);
+        }
+
+        let empty_joined = std::collections::BTreeMap::new();
+        completeness.partial_containers.extend(
+            crate::completeness::detect_in_memory_partial_spans(
+                in_mem_items.iter().map(|(id, kind, cit, txt, ep)| {
+                    (
+                        id.as_str(),
+                        kind.as_str(),
+                        cit.as_str(),
+                        txt.as_str(),
+                        ep.as_deref(),
+                    )
+                }),
+                &empty_joined,
+            ),
+        );
+        if let Ok(db_partials) = store.diagnose_partial_containers(
+            &covered_by_ep,
+            &whole_eps,
+            layer,
+            corpus,
+            as_of,
+            false,
+        ) {
+            completeness.partial_containers.extend(db_partials);
+        }
+        completeness.finalize(has_any_hits);
+
         obj.insert("memory_reranked".to_string(), Value::Bool(memory_reranked));
         obj.insert(
             "inferred_as_of".to_string(),
@@ -559,6 +698,10 @@ fn attach_memory_search(
                 .unwrap_or(Value::Null),
         );
         obj.insert("memory_records".to_string(), Value::Array(mem_hits));
+        obj.insert(
+            "completeness".to_string(),
+            serde_json::to_value(completeness).unwrap_or(Value::Null),
+        );
     }
     Ok(())
 }
@@ -762,7 +905,7 @@ pub(crate) fn call_with_build(
             if !envelope { return Ok(serde_json::to_value(resp)?); }
             let value=json!({"compiled_text":resp.compiled_text,"citation_map":resp.citation_map,
                 "omitted_support":resp.omitted_support,"tokens_used":resp.tokens_used,"token_budget":resp.token_budget,
-                "degraded":resp.retrieval["degraded"],"why_empty":resp.why_empty});
+                "degraded":resp.retrieval["degraded"],"why_empty":resp.why_empty,"completeness":resp.completeness});
             if let Some(max)=cap {
                 ensure!(serde_json::to_vec(&value)?.len() as u64<=max,"ENVELOPE_TOO_LARGE");
             }

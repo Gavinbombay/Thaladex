@@ -8,6 +8,7 @@ use crate::{
     search,
 };
 use anyhow::{Result, ensure};
+use rusqlite::OptionalExtension;
 use serde::{Deserialize, Serialize};
 use sha2::{Digest, Sha256};
 use serde_json::{Value, json};
@@ -642,6 +643,8 @@ pub struct CompileResponse {
     pub citation_map: Vec<CitationEntry>,
     #[serde(default)]
     pub omitted_support: OmittedSupport,
+    #[serde(default)]
+    pub completeness: crate::completeness::CompletenessReport,
 }
 
 /// Deterministic, calibrated token estimator for pure-Rust budget enforcement.
@@ -2547,6 +2550,26 @@ pub fn fit_whole_items(
         item_tokens_sum: item_sum,
         wrapper_tokens_est: wrapper_est,
     };
+
+    let displaced_items: Vec<&DroppedItem> = response
+        .dropped
+        .iter()
+        .filter(|d| d.why_dropped == "budget_exceeded" || d.why_dropped == "insufficient_capacity")
+        .collect();
+    response.completeness.budget_displaced_count = response
+        .completeness
+        .budget_displaced_count
+        .max(displaced_items.len());
+    response.completeness.budget_displaced_tokens = displaced_items.iter().map(|d| d.tokens).sum();
+    response.completeness.partial_containers =
+        crate::completeness::detect_in_memory_partial_spans(
+            response
+                .selected
+                .iter()
+                .map(|s| (s.id.as_str(), s.kind.as_str(), s.citation.as_str(), s.text.as_str(), None)),
+            &response.joined_refs,
+        );
+    response.completeness.finalize(!response.selected.is_empty());
 }
 
 fn compute_diversity_score(selected_terms: &[HashSet<String>]) -> f64 {
@@ -3259,6 +3282,10 @@ pub fn compile_candidates_with_options(
         )
     }) {
         Some("no_eligible_candidates".to_string())
+    } else if dropped.iter().all(|d| d.why_dropped == "excluded_active_tail") {
+        Some("excluded_active_tail".to_string())
+    } else if dropped.iter().all(|d| d.why_dropped == "below_relevance_floor") {
+        Some("below_relevance_floor".to_string())
     } else {
         Some("no_matching_context".to_string())
     };
@@ -3319,8 +3346,58 @@ pub fn compile_candidates_with_options(
         tokens_saved_pct: 0.0,
         citation_map: Vec::new(),
         omitted_support: OmittedSupport::default(),
+        completeness: crate::completeness::CompletenessReport::default(),
     };
+    {
+        let active_tail_excl = resp
+            .dropped
+            .iter()
+            .filter(|d| d.why_dropped == "excluded_active_tail")
+            .count();
+        resp.completeness.add_exclusion("active_tail", active_tail_excl);
+        let sup_dropped = resp
+            .dropped
+            .iter()
+            .filter(|d| d.why_dropped == "superseded")
+            .count();
+        resp.completeness
+            .add_contradiction("superseded_candidates", sup_dropped);
+        if let Some(arr) = resp
+            .resolved_policy
+            .get("confirmed_supersession_triggers")
+            .and_then(Value::as_array)
+            && !arr.is_empty()
+        {
+            resp.completeness
+                .add_contradiction("superseded_candidates", arr.len());
+        }
+        let fact_stmts: Vec<&str> = resp
+            .selected
+            .iter()
+            .filter(|s| s.kind == "fact")
+            .map(|s| s.text.as_str())
+            .collect();
+        let triple_conflicts = crate::memory::count_conflicting_statement_triples(&fact_stmts);
+        resp.completeness
+            .add_contradiction("conflicting_active_triples", triple_conflicts);
+    }
     fit_whole_items(&mut resp, None, None, opts.item_token_counts.as_ref());
+    if !opts.episode_keys.is_empty() {
+        resp.completeness.partial_containers =
+            crate::completeness::detect_in_memory_partial_spans(
+                resp.selected.iter().map(|s| {
+                    (
+                        s.id.as_str(),
+                        s.kind.as_str(),
+                        s.citation.as_str(),
+                        s.text.as_str(),
+                        opts.episode_keys.get(&s.id).map(String::as_str),
+                    )
+                }),
+                &resp.joined_refs,
+            );
+        resp.completeness.finalize(!resp.selected.is_empty());
+    }
     resp
 }
 
@@ -4666,6 +4743,10 @@ pub(crate) fn compile_context_with_build(
     }
 
     // 4. Harvest optional Vault & Code chunks via existing search engine.
+    let mut vault_total_chunks_by_path: HashMap<String, usize> = HashMap::new();
+    let mut vault_path_by_item_id: HashMap<String, String> = HashMap::new();
+    let mut vault_scope_excluded_count = 0usize;
+    let mut vault_conflict_count = 0usize;
     if auxiliary && req.include_vault && !index::vault_is_empty_without_index(config) {
         let idx = index::load_shared(config).or_else(|_| build(config).map(std::sync::Arc::new))?;
         if !idx.chunks.is_empty() {
@@ -4687,6 +4768,17 @@ pub(crate) fn compile_context_with_build(
                 || vault_resp.get("mode").and_then(Value::as_str) == Some("lexical_fallback")
             {
                 cache_degraded = true;
+            }
+            for ch in &idx.chunks {
+                *vault_total_chunks_by_path.entry(ch.path.clone()).or_insert(0) += 1;
+            }
+            if let Some(vc) = vault_resp.get("completeness")
+                && vc.get("excluded").and_then(Value::as_bool) == Some(true)
+            {
+                vault_scope_excluded_count = vc
+                    .get("excluded_count")
+                    .and_then(Value::as_u64)
+                    .unwrap_or(1) as usize;
             }
             if let Some(results) = vault_resp.get("results").and_then(Value::as_array) {
                 for r in results {
@@ -4713,8 +4805,23 @@ pub(crate) fn compile_context_with_build(
                 let superseded =
                     matches!(meta_status, "superseded" | "retired") && as_of.is_none();
 
+                    let item_id = format!("{kind}:{citation}");
+                    if let Some(p) = r.get("path").and_then(Value::as_str).filter(|s| !s.is_empty()) {
+                        vault_path_by_item_id.insert(item_id.clone(), p.to_string());
+                    }
+                    let has_conflicts = r
+                        .get("conflicts")
+                        .and_then(Value::as_array)
+                        .is_some_and(|arr| !arr.is_empty());
+                    let has_supersessions = r
+                        .get("supersessions")
+                        .and_then(Value::as_array)
+                        .is_some_and(|arr| !arr.is_empty());
+                    if has_conflicts || has_supersessions {
+                        vault_conflict_count += 1;
+                    }
                     candidates.push(CandidateItem {
-                        id: format!("{kind}:{citation}"),
+                        id: item_id,
                         kind: kind.to_string(),
                         citation,
                         text: excerpt.to_string(),
@@ -5038,6 +5145,18 @@ pub(crate) fn compile_context_with_build(
 
         if completed_any {
             if !victim_ids.is_empty() {
+                for s in &response.selected {
+                    if victim_ids.contains(&s.id) {
+                        response.dropped.push(DroppedItem {
+                            id: s.id.clone(),
+                            kind: s.kind.clone(),
+                            citation: s.citation.clone(),
+                            score: s.score,
+                            tokens: s.tokens,
+                            why_dropped: "budget_exceeded".to_string(),
+                        });
+                    }
+                }
                 response.selected.retain(|s| !victim_ids.contains(&s.id));
             }
             response.tokens_used = response.selected.iter().map(|s| s.tokens).sum();
@@ -5157,6 +5276,246 @@ pub(crate) fn compile_context_with_build(
         && let Some(obj) = response.resolved_policy.as_object_mut() {
             obj.insert("confirmed_date_labels".to_string(), labels_val);
         }
+
+    // Populate authoritative store + vault completeness diagnostics without altering compiled_text.
+    {
+        response.completeness.degraded = cache_degraded;
+        if result.truncated_by_limit_count > 0 {
+            response.completeness.budget_displaced_count = response
+                .completeness
+                .budget_displaced_count
+                .saturating_add(result.truncated_by_limit_count);
+        }
+
+        let check_cross_scope = response.selected.is_empty();
+        if let Ok((scope_excl, temporal_excl, withdrawn_excl, superseded_store)) = store
+            .diagnose_query_exclusions(
+                &req.query,
+                layer,
+                corpus,
+                as_of,
+                strict_valid_time,
+                check_cross_scope,
+            )
+        {
+            let total_scope_excl = if check_cross_scope {
+                scope_excl.saturating_add(vault_scope_excluded_count)
+            } else {
+                scope_excl
+            };
+            response
+                .completeness
+                .add_exclusion("withdrawn", withdrawn_excl);
+            response
+                .completeness
+                .add_exclusion("temporal_filter", temporal_excl);
+            response
+                .completeness
+                .add_exclusion("scope_filter", total_scope_excl);
+            response
+                .completeness
+                .add_contradiction("superseded_in_store", superseded_store);
+
+            if response.selected.is_empty()
+                && response.dropped.is_empty()
+                && response.why_empty.as_deref() == Some("no_candidates")
+            {
+                if withdrawn_excl > 0 {
+                    response.why_empty = Some("excluded_withdrawn".to_string());
+                } else if temporal_excl > 0 {
+                    response.why_empty = Some("excluded_as_of".to_string());
+                } else if total_scope_excl > 0 {
+                    response.why_empty = Some("excluded_by_scope".to_string());
+                } else if superseded_store > 0 {
+                    response.why_empty = Some("all_superseded".to_string());
+                }
+            }
+        } else if check_cross_scope && vault_scope_excluded_count > 0 {
+            response
+                .completeness
+                .add_exclusion("scope_filter", vault_scope_excluded_count);
+            if response.selected.is_empty()
+                && response.dropped.is_empty()
+                && response.why_empty.as_deref() == Some("no_candidates")
+            {
+                response.why_empty = Some("excluded_by_scope".to_string());
+            }
+        }
+
+        // Candidate-level contradictions: role blocks, supersession chains, SQLite triple conflicts, and Vault conflicts.
+        if let Some(triggers) = response
+            .resolved_policy
+            .get("confirmed_supersession_triggers")
+            .and_then(Value::as_array)
+        {
+            let role_blocks = triggers
+                .iter()
+                .filter(|t| {
+                    t.get("action").and_then(Value::as_str)
+                        == Some("blocked_assistant_cannot_supersede_user")
+                })
+                .count();
+            let chain_triggers = triggers.len().saturating_sub(role_blocks);
+            response
+                .completeness
+                .add_contradiction("role_supersession_blocked", role_blocks);
+            response
+                .completeness
+                .add_contradiction("superseded_candidates", chain_triggers);
+        }
+        response
+            .completeness
+            .add_contradiction("explicit_page_conflict", vault_conflict_count);
+
+        let mut candidate_fact_ids: Vec<i64> = Vec::new();
+        let mut seen_fids: HashSet<i64> = HashSet::new();
+        for id_str in response
+            .selected
+            .iter()
+            .map(|s| s.id.as_str())
+            .chain(response.dropped.iter().map(|d| d.id.as_str()))
+        {
+            if let Some(num) = id_str.strip_prefix("fact:")
+                && let Ok(fid) = num.parse::<i64>()
+                && seen_fids.insert(fid)
+            {
+                candidate_fact_ids.push(fid);
+            }
+        }
+        if let Ok(t_conflicts) = store.count_conflicting_candidate_triples(&candidate_fact_ids) {
+            response
+                .completeness
+                .add_contradiction("conflicting_active_triples", t_conflicts);
+        }
+        if as_of.is_none()
+            && let Ok(sup_preds) = store.count_non_withdrawn_superseding_facts(&candidate_fact_ids)
+        {
+            response
+                .completeness
+                .add_contradiction("superseded_in_store", sup_preds);
+        }
+
+        // Partial containers: in-memory [Chunk k/N] + aggregate warnings + SQLite episode/source_ref spans + multi-chunk Vault pages.
+        let mut partials = crate::completeness::detect_in_memory_partial_spans(
+            response.selected.iter().map(|s| {
+                (
+                    s.id.as_str(),
+                    s.kind.as_str(),
+                    s.citation.as_str(),
+                    s.text.as_str(),
+                    ep_keys_for_stats.get(&s.id).map(String::as_str),
+                )
+            }),
+            &response.joined_refs,
+        );
+
+        let mut covered_fact_ids_by_ep: std::collections::BTreeMap<
+            i64,
+            std::collections::BTreeSet<i64>,
+        > = std::collections::BTreeMap::new();
+        let mut whole_episodes_selected: HashSet<i64> = HashSet::new();
+
+        for item in &response.selected {
+            if let Some(num) = item.id.strip_prefix("episode:")
+                && let Ok(eid) = num.parse::<i64>()
+            {
+                whole_episodes_selected.insert(eid);
+            } else if let Some(num) = item.id.strip_prefix("fact:")
+                && let Ok(fid) = num.parse::<i64>()
+            {
+                if let Some((ep_id, _, _, _, _)) = cont_fact_meta.get(&item.id) {
+                    covered_fact_ids_by_ep
+                        .entry(*ep_id)
+                        .or_default()
+                        .insert(fid);
+                } else if let Some(ep_str) = ep_keys_for_stats.get(&item.id)
+                    && let Some(enum_str) = ep_str.strip_prefix("episode:")
+                    && let Ok(ep_id) = enum_str.parse::<i64>()
+                {
+                    covered_fact_ids_by_ep
+                        .entry(ep_id)
+                        .or_default()
+                        .insert(fid);
+                }
+            }
+            if let Some(jrefs) = response.joined_refs.get(&item.id) {
+                let agg_clean = item.kind == "computed_aggregate"
+                    && !item.text.contains("WARNING: Partial series")
+                    && !item.text.contains("WARNING: Cap reached");
+                let owner_ep = ep_keys_for_stats
+                    .get(&item.id)
+                    .and_then(|s| s.strip_prefix("episode:"))
+                    .and_then(|s| s.parse::<i64>().ok());
+                for r in jrefs {
+                    if let Some(fnum) = r.strip_prefix("fact:")
+                        && let Ok(jfid) = fnum.parse::<i64>()
+                    {
+                        if let Some((jep_id, _, _, _, _)) = cont_fact_meta.get(r) {
+                            covered_fact_ids_by_ep
+                                .entry(*jep_id)
+                                .or_default()
+                                .insert(jfid);
+                        } else if let Some(oep) = owner_ep {
+                            covered_fact_ids_by_ep
+                                .entry(oep)
+                                .or_default()
+                                .insert(jfid);
+                        } else if agg_clean
+                            && let Ok(Some(ep_of_f)) = store
+                                .connection()
+                                .query_row(
+                                    "SELECT episode_id FROM facts WHERE id = ?1",
+                                    rusqlite::params![jfid],
+                                    |row| row.get::<_, i64>(0),
+                                )
+                                .optional()
+                        {
+                            covered_fact_ids_by_ep
+                                .entry(ep_of_f)
+                                .or_default()
+                                .insert(jfid);
+                        }
+                    }
+                }
+            }
+        }
+
+        if let Ok(db_partials) = store.diagnose_partial_containers(
+            &covered_fact_ids_by_ep,
+            &whole_episodes_selected,
+            layer,
+            corpus,
+            as_of,
+            strict_valid_time,
+        ) {
+            partials.extend(db_partials);
+        }
+
+        let mut selected_vault_counts: std::collections::BTreeMap<String, usize> =
+            std::collections::BTreeMap::new();
+        for item in &response.selected {
+            if let Some(vpath) = vault_path_by_item_id.get(&item.id) {
+                *selected_vault_counts.entry(vpath.clone()).or_insert(0) += 1;
+            }
+        }
+        for (vpath, sel_cnt) in selected_vault_counts {
+            if let Some(&tot_cnt) = vault_total_chunks_by_path.get(&vpath)
+                && tot_cnt > 1
+                && sel_cnt < tot_cnt
+            {
+                partials.push(crate::completeness::PartialSourceSpan {
+                    container_id: format!("vault:{vpath}"),
+                    container_kind: "vault_page".to_string(),
+                    retrieved_spans: sel_cnt,
+                    total_spans: tot_cnt,
+                });
+            }
+        }
+
+        response.completeness.partial_containers = partials;
+        response.completeness.finalize(!response.selected.is_empty());
+    }
+
     ensure!(horizon.as_ref().is_none_or(|ts| ts>&memory::canonical_utc_rfc3339(chrono::Utc::now())), "temporal transition during compilation; retry");
     if should_credit_emitted {
     let audit_query = if redaction::check_secrets(&req.query).is_err() {
