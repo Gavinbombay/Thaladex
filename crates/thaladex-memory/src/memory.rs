@@ -2177,12 +2177,12 @@ impl MemoryStore {
         let side_tables: i64 = conn
             .query_row(
                 "SELECT COUNT(*) FROM sqlite_master
-                 WHERE type = 'table' AND name IN ('event_identities', 'event_tombstones', 'v06_sources')",
+                 WHERE type = 'table' AND name IN ('event_identities', 'event_tombstones', 'v06_sources', 'pending_embeddings')",
                 [],
                 |r| r.get(0),
             )
             .unwrap_or(0);
-        if side_tables == 3 {
+        if side_tables == 4 {
             return Ok(());
         }
         static TRACK_B_INIT_LOCK: std::sync::OnceLock<std::sync::Mutex<()>> =
@@ -2194,12 +2194,12 @@ impl MemoryStore {
         let recheck: i64 = conn
             .query_row(
                 "SELECT COUNT(*) FROM sqlite_master
-                 WHERE type = 'table' AND name IN ('event_identities', 'event_tombstones', 'v06_sources')",
+                 WHERE type = 'table' AND name IN ('event_identities', 'event_tombstones', 'v06_sources', 'pending_embeddings')",
                 [],
                 |r| r.get(0),
             )
             .unwrap_or(0);
-        if recheck == 3 {
+        if recheck == 4 {
             return Ok(());
         }
         // Serialize additive migration across HTTP and independent MCP processes.
@@ -2254,6 +2254,17 @@ impl MemoryStore {
                  withdrawn_at TEXT NOT NULL,
                  PRIMARY KEY (source_ref, scope_layer, scope_corpus)
              );
+             CREATE TABLE IF NOT EXISTS pending_embeddings (
+                 record_type TEXT NOT NULL CHECK(record_type IN ('episode', 'fact', 'entity')),
+                 record_id INTEGER NOT NULL,
+                 model TEXT NOT NULL,
+                 attempts INTEGER NOT NULL DEFAULT 1,
+                 last_error TEXT NOT NULL DEFAULT 'transient_none',
+                 updated_at TEXT NOT NULL,
+                 PRIMARY KEY (record_type, record_id, model)
+             );
+             CREATE INDEX IF NOT EXISTS idx_pending_embeddings_model
+                 ON pending_embeddings(model, attempts, record_id);
              CREATE TABLE IF NOT EXISTS v06_sources (
                  episode_id INTEGER PRIMARY KEY REFERENCES episodes(id) ON DELETE CASCADE,
                  withdrawn INTEGER NOT NULL CHECK(withdrawn IN (0,1))
@@ -2535,6 +2546,10 @@ impl MemoryStore {
              VALUES (?1, ?2, ?3, ?4, ?5)",
             params![record_type, record_id, model_trimmed, vec.len() as i64, blob],
         )?;
+        let _ = self.conn.execute(
+            "DELETE FROM pending_embeddings WHERE record_type = ?1 AND record_id = ?2 AND model = ?3",
+            params![record_type, record_id, model_trimmed],
+        );
         let key_type = if record_type == "episode" {
             crate::ann::RECORD_TYPE_EPISODE
         } else {
@@ -2600,6 +2615,9 @@ impl MemoryStore {
                 "INSERT OR REPLACE INTO memory_vectors(record_type, record_id, model, dim, vector)
                  VALUES (?1, ?2, ?3, ?4, ?5)",
             )?;
+            let mut clear_pending_stmt = tx.prepare(
+                "DELETE FROM pending_embeddings WHERE record_type = ?1 AND record_id = ?2 AND model = ?3",
+            )?;
             for &(record_type, record_id, model, vec) in items {
                 let model_trimmed = model.trim();
                 let prev: Option<(String, i64)> = prev_stmt
@@ -2625,6 +2643,7 @@ impl MemoryStore {
                     vec.len() as i64,
                     blob
                 ])?;
+                let _ = clear_pending_stmt.execute(params![record_type, record_id, model_trimmed]);
             }
         }
         tx.commit()?;
@@ -3086,11 +3105,104 @@ impl MemoryStore {
         Ok(())
     }
 
+    /// Prune stale `pending_embeddings` entries whose target records were subsequently
+    /// embedded, retracted, superseded, withdrawn, or deleted.
+    fn prune_stale_pending_embeddings(&self) -> Result<()> {
+        self.conn.execute(
+            "DELETE FROM pending_embeddings
+             WHERE (record_type = 'episode' AND (
+                        NOT EXISTS (SELECT 1 FROM episodes e WHERE e.id = pending_embeddings.record_id)
+                        OR EXISTS (SELECT 1 FROM v06_sources s WHERE s.episode_id = pending_embeddings.record_id AND s.withdrawn = 1)
+                        OR EXISTS (SELECT 1 FROM memory_vectors mv WHERE mv.record_type = 'episode' AND mv.record_id = pending_embeddings.record_id AND mv.model = pending_embeddings.model)
+                    ))
+                OR (record_type = 'fact' AND (
+                        NOT EXISTS (SELECT 1 FROM facts f WHERE f.id = pending_embeddings.record_id AND f.status = 'active')
+                        OR EXISTS (SELECT 1 FROM facts f JOIN v06_sources s ON s.episode_id = f.episode_id WHERE f.id = pending_embeddings.record_id AND s.withdrawn = 1)
+                        OR EXISTS (SELECT 1 FROM memory_vectors mv WHERE mv.record_type = 'fact' AND mv.record_id = pending_embeddings.record_id AND mv.model = pending_embeddings.model)
+                    ))
+                OR (record_type = 'entity' AND (
+                        NOT EXISTS (SELECT 1 FROM entities e WHERE e.id = pending_embeddings.record_id)
+                        OR EXISTS (SELECT 1 FROM entity_vectors ev WHERE ev.entity_id = pending_embeddings.record_id AND ev.model = pending_embeddings.model)
+                    ))",
+            [],
+        )?;
+        Ok(())
+    }
+
+    fn record_pending_embeddings_batch(
+        &self,
+        items: &[(&str, i64)],
+        model: &str,
+        reason: &str,
+    ) -> Result<()> {
+        let model_trimmed = model.trim();
+        if items.is_empty() || model_trimmed.is_empty() {
+            return Ok(());
+        }
+        let now = Utc::now().to_rfc3339();
+        let tx = self.begin_immediate_tx()?;
+        {
+            let mut stmt = tx.prepare(
+                "INSERT INTO pending_embeddings(record_type, record_id, model, attempts, last_error, updated_at)
+                 VALUES (?1, ?2, ?3, 1, ?4, ?5)
+                 ON CONFLICT(record_type, record_id, model) DO UPDATE SET
+                     attempts = pending_embeddings.attempts + 1,
+                     last_error = excluded.last_error,
+                     updated_at = excluded.updated_at",
+            )?;
+            for &(rtype, rid) in items {
+                stmt.execute(params![rtype, rid, model_trimmed, reason, &now])?;
+            }
+        }
+        tx.commit()?;
+        Ok(())
+    }
+
+    /// Count active, non-withdrawn unembedded rows explicitly tracked for backfill recovery.
+    pub fn pending_embeddings_count(&self, model: Option<&str>) -> Result<usize> {
+        let _ = self.prune_stale_pending_embeddings();
+        let model_filter = model.map(str::trim).filter(|s| !s.is_empty());
+        let count: i64 = self.conn.query_row(
+            "SELECT COUNT(*) FROM pending_embeddings
+             WHERE (?1 IS NULL OR model = ?1)",
+            params![model_filter],
+            |r| r.get(0),
+        )?;
+        Ok(usize::try_from(count.max(0)).unwrap_or(0))
+    }
+
+    /// List explicitly tracked unembedded rows `(record_type, record_id, model, attempts)`
+    /// ordered by fewest attempts first so recovery diagnostics can inspect pending backfill work.
+    pub fn list_pending_embeddings(
+        &self,
+        model: Option<&str>,
+        limit: usize,
+    ) -> Result<Vec<(String, i64, String, i64)>> {
+        let _ = self.prune_stale_pending_embeddings();
+        let model_filter = model.map(str::trim).filter(|s| !s.is_empty());
+        let cap = i64::try_from(limit.clamp(1, 10_000)).unwrap_or(100);
+        let mut stmt = self.conn.prepare(
+            "SELECT record_type, record_id, model, attempts
+             FROM pending_embeddings
+             WHERE (?1 IS NULL OR model = ?1)
+             ORDER BY attempts ASC, record_id ASC
+             LIMIT ?2",
+        )?;
+        let rows = stmt
+            .query_map(params![model_filter, cap], |r| {
+                Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
+            })?
+            .collect::<std::result::Result<Vec<_>, _>>()?;
+        Ok(rows)
+    }
+
     pub fn embed_missing(&self, embedder: &Embedder, model: &str) -> Result<usize> {
-        if !embedder.has_endpoints() || model.trim().is_empty() {
+        let model_trimmed = model.trim();
+        if !embedder.has_endpoints() || model_trimmed.is_empty() {
             return Ok(0);
         }
-        let mut expected_dim = self.model_dimension(model);
+        let _ = self.prune_stale_pending_embeddings();
+        let mut expected_dim = self.model_dimension(model_trimmed);
         let mut embedded = 0usize;
 
         let missing_episodes: Vec<(i64, String, String)> = {
@@ -3099,38 +3211,52 @@ impl MemoryStore {
                  FROM episodes e
                  LEFT JOIN memory_vectors mv
                    ON mv.record_type = 'episode' AND mv.record_id = e.id
+                 LEFT JOIN pending_embeddings pe
+                   ON pe.record_type = 'episode' AND pe.record_id = e.id AND pe.model = ?1
                  WHERE mv.record_id IS NULL
                    AND NOT EXISTS (SELECT 1 FROM v06_sources s WHERE s.episode_id = e.id AND s.withdrawn = 1)
-                 ORDER BY e.id ASC
-                 LIMIT ?1",
+                 ORDER BY COALESCE(pe.attempts, 0) ASC, e.id ASC
+                 LIMIT ?2",
             )?;
-            stmt.query_map(params![EMBED_BATCH_LIMIT], |r| {
+            stmt.query_map(params![model_trimmed, EMBED_BATCH_LIMIT], |r| {
                 Ok((r.get(0)?, r.get(1)?, r.get(2)?))
             })?
             .collect::<std::result::Result<Vec<_>, _>>()?
         };
 
         if !missing_episodes.is_empty() {
+            let ep_count = missing_episodes.len();
             let ep_texts: Vec<String> = missing_episodes
                 .iter()
                 .map(|(_, title, content)| format!("{title}\n{content}"))
                 .collect();
             let ep_refs: Vec<&str> = ep_texts.iter().map(String::as_str).collect();
-            let ep_vecs = embedder.embed_batch(&ep_refs, expected_dim);
-            let mut stored_eps: Vec<(i64, Vec<f32>)> = Vec::with_capacity(missing_episodes.len());
+            let (ep_vecs, _) = embedder.embed_batch_with_retry(&ep_refs, expected_dim);
+            let mut stored_eps: Vec<(i64, Vec<f32>)> = Vec::with_capacity(ep_count);
+            let mut failed_eps: Vec<(&str, i64)> = Vec::new();
             for ((id, _, _), maybe_vec) in missing_episodes.into_iter().zip(ep_vecs) {
                 if let Some(vec) = maybe_vec {
                     expected_dim = Some(vec.len());
                     stored_eps.push((id, vec));
+                } else {
+                    failed_eps.push(("episode", id));
                 }
+            }
+            if !failed_eps.is_empty() {
+                let _ = self.record_pending_embeddings_batch(
+                    &failed_eps,
+                    model_trimmed,
+                    "backfill_episode_none",
+                );
             }
             if !stored_eps.is_empty() {
                 let batch_refs: Vec<(&str, i64, &str, &[f32])> = stored_eps
                     .iter()
-                    .map(|(id, v)| ("episode", *id, model, v.as_slice()))
+                    .map(|(id, v)| ("episode", *id, model_trimmed, v.as_slice()))
                     .collect();
                 embedded += self.set_vectors_batch(&batch_refs)?;
-            } else {
+            } else if ep_count >= 2 {
+                // Entire multi-item episode batch returned None after liveness probe: sidecar offline.
                 return Ok(embedded);
             }
         }
@@ -3146,35 +3272,48 @@ impl MemoryStore {
                  FROM facts f
                  LEFT JOIN memory_vectors mv
                    ON mv.record_type = 'fact' AND mv.record_id = f.id
+                 LEFT JOIN pending_embeddings pe
+                   ON pe.record_type = 'fact' AND pe.record_id = f.id AND pe.model = ?1
                  WHERE mv.record_id IS NULL
                    AND f.status = 'active'
                    AND NOT EXISTS (SELECT 1 FROM v06_sources s WHERE s.episode_id = f.episode_id AND s.withdrawn = 1)
-                 ORDER BY f.id ASC
-                 LIMIT ?1",
+                 ORDER BY COALESCE(pe.attempts, 0) ASC, f.id ASC
+                 LIMIT ?2",
             )?;
-            stmt.query_map(params![remaining_budget as i64], |r| {
+            stmt.query_map(params![model_trimmed, remaining_budget as i64], |r| {
                 Ok((r.get(0)?, r.get(1)?))
             })?
             .collect::<std::result::Result<Vec<_>, _>>()?
         };
 
         if !missing_facts.is_empty() {
+            let fact_count = missing_facts.len();
             let fact_refs: Vec<&str> = missing_facts.iter().map(|(_, s)| s.as_str()).collect();
-            let fact_vecs = embedder.embed_batch(&fact_refs, expected_dim);
-            let mut stored_facts: Vec<(i64, Vec<f32>)> = Vec::with_capacity(missing_facts.len());
+            let (fact_vecs, _) = embedder.embed_batch_with_retry(&fact_refs, expected_dim);
+            let mut stored_facts: Vec<(i64, Vec<f32>)> = Vec::with_capacity(fact_count);
+            let mut failed_facts: Vec<(&str, i64)> = Vec::new();
             for ((id, _), maybe_vec) in missing_facts.into_iter().zip(fact_vecs) {
                 if let Some(vec) = maybe_vec {
                     expected_dim = Some(vec.len());
                     stored_facts.push((id, vec));
+                } else {
+                    failed_facts.push(("fact", id));
                 }
+            }
+            if !failed_facts.is_empty() {
+                let _ = self.record_pending_embeddings_batch(
+                    &failed_facts,
+                    model_trimmed,
+                    "backfill_fact_none",
+                );
             }
             if !stored_facts.is_empty() {
                 let batch_refs: Vec<(&str, i64, &str, &[f32])> = stored_facts
                     .iter()
-                    .map(|(id, v)| ("fact", *id, model, v.as_slice()))
+                    .map(|(id, v)| ("fact", *id, model_trimmed, v.as_slice()))
                     .collect();
                 embedded += self.set_vectors_batch(&batch_refs)?;
-            } else {
+            } else if fact_count >= 2 && embedded == 0 {
                 return Ok(embedded);
             }
         }
@@ -3183,14 +3322,16 @@ impl MemoryStore {
             .saturating_sub(embedded)
             .min(250);
         if entity_budget > 0 {
-            embedded += self.embed_missing_entities(embedder, model, entity_budget, expected_dim)?;
+            embedded +=
+                self.embed_missing_entities(embedder, model_trimmed, entity_budget, expected_dim)?;
         }
 
         Ok(embedded)
     }
 
     pub fn set_entity_vector(&self, entity_id: i64, model: &str, vec: &[f32]) -> Result<()> {
-        ensure!(!model.trim().is_empty(), "model must not be empty");
+        let model_trimmed = model.trim();
+        ensure!(!model_trimmed.is_empty(), "model must not be empty");
         ensure!(
             !vec.is_empty() && vec.iter().all(|x| x.is_finite()),
             "vector must be non-empty and finite"
@@ -3199,8 +3340,12 @@ impl MemoryStore {
         self.conn.execute(
             "INSERT OR REPLACE INTO entity_vectors(entity_id, model, dim, vector)
              VALUES (?1, ?2, ?3, ?4)",
-            params![entity_id, model.trim(), vec.len() as i64, blob],
+            params![entity_id, model_trimmed, vec.len() as i64, blob],
         )?;
+        let _ = self.conn.execute(
+            "DELETE FROM pending_embeddings WHERE record_type = 'entity' AND record_id = ?1 AND model = ?2",
+            params![entity_id, model_trimmed],
+        );
         Ok(())
     }
 
@@ -3211,7 +3356,8 @@ impl MemoryStore {
         budget: usize,
         mut expected_dim: Option<usize>,
     ) -> Result<usize> {
-        if !embedder.has_endpoints() || model.trim().is_empty() || budget == 0 {
+        let model_trimmed = model.trim();
+        if !embedder.has_endpoints() || model_trimmed.is_empty() || budget == 0 {
             return Ok(0);
         }
         if expected_dim.is_none() {
@@ -3219,7 +3365,7 @@ impl MemoryStore {
                 .conn
                 .query_row(
                     "SELECT dim FROM entity_vectors WHERE model = ?1 LIMIT 1",
-                    params![model],
+                    params![model_trimmed],
                     |r| r.get::<_, i64>(0),
                 )
                 .optional()
@@ -3227,7 +3373,7 @@ impl MemoryStore {
                 .flatten()
                 .and_then(|d| usize::try_from(d).ok())
                 .filter(|&d| d > 0)
-                .or_else(|| self.model_dimension(model));
+                .or_else(|| self.model_dimension(model_trimmed));
         }
 
         let missing_entities: Vec<(i64, String, String)> = {
@@ -3236,11 +3382,13 @@ impl MemoryStore {
                  FROM entities e
                  LEFT JOIN entity_vectors ev
                    ON ev.entity_id = e.id AND ev.model = ?1
+                 LEFT JOIN pending_embeddings pe
+                   ON pe.record_type = 'entity' AND pe.record_id = e.id AND pe.model = ?1
                  WHERE ev.entity_id IS NULL
-                 ORDER BY e.id ASC
+                 ORDER BY COALESCE(pe.attempts, 0) ASC, e.id ASC
                  LIMIT ?2",
             )?;
-            stmt.query_map(params![model, budget as i64], |r| {
+            stmt.query_map(params![model_trimmed, budget as i64], |r| {
                 Ok((r.get(0)?, r.get(1)?, r.get(2)?))
             })?
             .collect::<std::result::Result<Vec<_>, _>>()?
@@ -3259,12 +3407,22 @@ impl MemoryStore {
                 }
             })
             .collect();
-        let vectors = embedder.embed_batch(&labels, expected_dim);
+        let (vectors, _) = embedder.embed_batch_with_retry(&labels, expected_dim);
         let mut pairs: Vec<(i64, Vec<f32>)> = Vec::new();
+        let mut failed_entities: Vec<(&str, i64)> = Vec::new();
         for ((eid, _, _), maybe_vec) in missing_entities.into_iter().zip(vectors) {
             if let Some(vec) = maybe_vec {
                 pairs.push((eid, vec));
+            } else {
+                failed_entities.push(("entity", eid));
             }
+        }
+        if !failed_entities.is_empty() {
+            let _ = self.record_pending_embeddings_batch(
+                &failed_entities,
+                model_trimmed,
+                "backfill_entity_none",
+            );
         }
         if pairs.is_empty() {
             return Ok(0);
@@ -3275,9 +3433,13 @@ impl MemoryStore {
                 "INSERT OR REPLACE INTO entity_vectors(entity_id, model, dim, vector)
                  VALUES (?1, ?2, ?3, ?4)",
             )?;
+            let mut clear_stmt = tx.prepare(
+                "DELETE FROM pending_embeddings WHERE record_type = 'entity' AND record_id = ?1 AND model = ?2",
+            )?;
             for (eid, vec) in &pairs {
                 let blob = encode_vector(vec);
-                stmt.execute(params![eid, model.trim(), vec.len() as i64, blob])?;
+                stmt.execute(params![eid, model_trimmed, vec.len() as i64, blob])?;
+                let _ = clear_stmt.execute(params![eid, model_trimmed]);
             }
         }
         tx.commit()?;
@@ -3285,10 +3447,11 @@ impl MemoryStore {
     }
 
     fn embed_fact_entities(&self, fact_id: i64, embedder: &Embedder, model: &str) {
-        if !embedder.has_endpoints() || model.trim().is_empty() {
+        let model_trimmed = model.trim();
+        if !embedder.has_endpoints() || model_trimmed.is_empty() {
             return;
         }
-        let expected_dim = self.model_dimension(model);
+        let expected_dim = self.model_dimension(model_trimmed);
         let entities: Vec<(i64, String, String)> = match self.conn.prepare(
             "SELECT DISTINCT e.id, e.display_name, e.canonical_name
              FROM fact_entities fe
@@ -3300,7 +3463,7 @@ impl MemoryStore {
              LIMIT 16",
         ) {
             Ok(mut stmt) => stmt
-                .query_map(params![model, fact_id], |r| {
+                .query_map(params![model_trimmed, fact_id], |r| {
                     Ok((r.get(0)?, r.get(1)?, r.get(2)?))
                 })
                 .ok()
@@ -3322,12 +3485,23 @@ impl MemoryStore {
                 }
             })
             .collect();
-        let vecs = embedder.embed_batch(&labels, expected_dim);
-        let pairs: Vec<(i64, Vec<f32>)> = entities
-            .into_iter()
-            .zip(vecs)
-            .filter_map(|((eid, _, _), mv)| mv.map(|v| (eid, v)))
-            .collect();
+        let (vecs, _) = embedder.embed_batch_with_retry(&labels, expected_dim);
+        let mut pairs: Vec<(i64, Vec<f32>)> = Vec::new();
+        let mut failed_entities: Vec<(&str, i64)> = Vec::new();
+        for ((eid, _, _), mv) in entities.into_iter().zip(vecs) {
+            if let Some(v) = mv {
+                pairs.push((eid, v));
+            } else {
+                failed_entities.push(("entity", eid));
+            }
+        }
+        if !failed_entities.is_empty() {
+            let _ = self.record_pending_embeddings_batch(
+                &failed_entities,
+                model_trimmed,
+                "fact_entity_none",
+            );
+        }
         if pairs.is_empty() {
             return;
         }
@@ -3337,9 +3511,13 @@ impl MemoryStore {
                     "INSERT OR REPLACE INTO entity_vectors(entity_id, model, dim, vector)
                      VALUES (?1, ?2, ?3, ?4)",
                 )?;
+                let mut clear_stmt = tx.prepare(
+                    "DELETE FROM pending_embeddings WHERE record_type = 'entity' AND record_id = ?1 AND model = ?2",
+                )?;
                 for (eid, vec) in &pairs {
                     let blob = encode_vector(vec);
-                    stmt.execute(params![eid, model.trim(), vec.len() as i64, blob])?;
+                    stmt.execute(params![eid, model_trimmed, vec.len() as i64, blob])?;
+                    let _ = clear_stmt.execute(params![eid, model_trimmed]);
                 }
                 Ok(())
             })();
@@ -3612,8 +3790,21 @@ impl MemoryStore {
         {
             let expected_dim = self.model_dimension(model);
             let text = format!("{}\n{}", ep.title, ep.content);
-            if let Some(vec) = emb.embed(&text, expected_dim) {
-                let _ = self.set_vector("episode", ep.id, model, &vec);
+            let (mut vecs, _) = emb.embed_batch_with_retry(&[text.as_str()], expected_dim);
+            if let Some(Some(vec)) = vecs.pop() {
+                if self.set_vector("episode", ep.id, model, &vec).is_err() {
+                    let _ = self.record_pending_embeddings_batch(
+                        &[("episode", ep.id)],
+                        model,
+                        "episode_store_failed",
+                    );
+                }
+            } else {
+                let _ = self.record_pending_embeddings_batch(
+                    &[("episode", ep.id)],
+                    model,
+                    "episode_embed_none",
+                );
             }
         }
         Ok(ep)
@@ -4401,8 +4592,22 @@ impl MemoryStore {
             && !model.trim().is_empty()
         {
             let expected_dim = self.model_dimension(model);
-            if let Some(vec) = emb.embed(&fact.statement, expected_dim) {
-                let _ = self.set_vector("fact", fact.id, model, &vec);
+            let (mut vecs, _) =
+                emb.embed_batch_with_retry(&[fact.statement.as_str()], expected_dim);
+            if let Some(Some(vec)) = vecs.pop() {
+                if self.set_vector("fact", fact.id, model, &vec).is_err() {
+                    let _ = self.record_pending_embeddings_batch(
+                        &[("fact", fact.id)],
+                        model,
+                        "fact_store_failed",
+                    );
+                }
+            } else {
+                let _ = self.record_pending_embeddings_batch(
+                    &[("fact", fact.id)],
+                    model,
+                    "fact_embed_none",
+                );
             }
             self.embed_fact_entities(fact.id, emb, model);
         }
@@ -9002,6 +9207,8 @@ impl MemoryStore {
         // Optional batch embedding outside the write transaction so network calls
         // never hold SQLite locks, followed by a single bulk SQLite vector transaction.
         let mut vectors_embedded = 0usize;
+        let mut vectors_retried = 0usize;
+        let mut vectors_pending = 0usize;
         if let Some(emb) = embedder
             && emb.has_endpoints()
             && !model.trim().is_empty()
@@ -9012,27 +9219,38 @@ impl MemoryStore {
             let mut owned_texts: Vec<String> =
                 Vec::with_capacity(created_episodes.len() + created_facts.len());
             let mut new_sources = HashSet::new();
-            for (idx,ep) in created_episodes.iter().enumerate() {
-                if replayed.contains(&idx) { continue; }
+            for (idx, ep) in created_episodes.iter().enumerate() {
+                if replayed.contains(&idx) {
+                    continue;
+                }
                 new_sources.insert(ep.id);
                 record_meta.push(("episode", ep.id));
-                owned_texts.push(format!("{}
-{}", ep.title, ep.content));
+                owned_texts.push(format!("{}\n{}", ep.title, ep.content));
             }
             let mut observed = HashSet::new();
             for fact in &created_facts {
                 if !observed.insert(fact.id)
-                    || (!new_sources.contains(&fact.episode_id) && !req.facts.iter().any(|f| f.episode_id==fact.episode_id)) { continue; }
+                    || (!new_sources.contains(&fact.episode_id)
+                        && !req.facts.iter().any(|f| f.episode_id == fact.episode_id))
+                {
+                    continue;
+                }
                 record_meta.push(("fact", fact.id));
                 owned_texts.push(fact.statement.clone());
             }
             let text_refs: Vec<&str> = owned_texts.iter().map(String::as_str).collect();
-            let embedded_vecs = emb.embed_batch(&text_refs, expected_dim);
+            let (embedded_vecs, retried_recovered) =
+                emb.embed_batch_with_retry(&text_refs, expected_dim);
+            vectors_retried = retried_recovered;
+
             let mut to_store: Vec<(&str, i64, Vec<f32>)> = Vec::with_capacity(record_meta.len());
+            let mut unembedded: Vec<(&str, i64)> = Vec::new();
             for ((rtype, rid), maybe_vec) in record_meta.into_iter().zip(embedded_vecs) {
                 if let Some(vec) = maybe_vec {
                     expected_dim = Some(vec.len());
                     to_store.push((rtype, rid, vec));
+                } else {
+                    unembedded.push((rtype, rid));
                 }
             }
             if !to_store.is_empty() {
@@ -9040,10 +9258,39 @@ impl MemoryStore {
                     .iter()
                     .map(|(rt, id, v)| (*rt, *id, model, v.as_slice()))
                     .collect();
-                vectors_embedded += self.set_vectors_batch(&refs).unwrap_or(0);
+                match self.set_vectors_batch(&refs) {
+                    Ok(saved) => {
+                        vectors_embedded += saved;
+                    }
+                    Err(err) => {
+                        crate::log::error(
+                            "memory",
+                            format_args!("batch vector store failed, tracking for backfill: {err}"),
+                        );
+                        for &(rt, id, _, _) in &refs {
+                            unembedded.push((rt, id));
+                        }
+                    }
+                }
                 vectors_embedded += self
                     .embed_missing_entities(emb, model, 128, expected_dim)
                     .unwrap_or(0);
+            }
+            if !unembedded.is_empty() {
+                vectors_pending = unembedded.len();
+                crate::log::error(
+                    "memory",
+                    format_args!(
+                        "batch ingest tracked {} unembedded records for backfill recovery (model={})",
+                        vectors_pending,
+                        model.trim()
+                    ),
+                );
+                let _ = self.record_pending_embeddings_batch(
+                    &unembedded,
+                    model,
+                    "batch_ingest_none",
+                );
             }
         }
 
@@ -9054,6 +9301,8 @@ impl MemoryStore {
             "facts_created": created_facts.len().saturating_sub(existing_fact_count),
             "facts_replayed": existing_fact_count,
             "vectors_embedded": vectors_embedded,
+            "vectors_retried": vectors_retried,
+            "vectors_pending": vectors_pending,
             "episodes": created_episodes,
             "facts": created_facts
         }))

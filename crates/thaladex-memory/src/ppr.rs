@@ -1,4 +1,4 @@
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet, VecDeque};
 
 pub const DEFAULT_MAX_HOPS: usize = 6;
 pub const DEFAULT_MAX_VISITED_NODES: usize = 4096;
@@ -147,9 +147,22 @@ pub fn personalized_pagerank(
     if seeds.is_empty() {
         return HashMap::new();
     }
-    let mut adj: HashMap<&str, Vec<&str>> = HashMap::new();
-    let mut nodes: Vec<&str> = Vec::new();
-    let mut seen = HashSet::new();
+    let mut sorted_seeds: Vec<(&str, f64)> = seeds
+        .iter()
+        .filter_map(|(k, &v)| (v.is_finite() && v > 0.0).then_some((k.as_str(), v)))
+        .collect();
+    if sorted_seeds.is_empty() {
+        return HashMap::new();
+    }
+    sorted_seeds.sort_by(|a, b| a.0.cmp(b.0));
+
+    let seed_sum: f64 = sorted_seeds.iter().map(|&(_, v)| v).sum();
+    if !seed_sum.is_finite() || seed_sum <= 0.0 {
+        return HashMap::new();
+    }
+
+    let mut adj: BTreeMap<&str, Vec<&str>> = BTreeMap::new();
+    let mut node_set: BTreeSet<&str> = BTreeSet::new();
     let mut edge_seen: HashSet<(&str, &str)> = HashSet::new();
 
     for (u, v) in edges.iter().take(MAX_PPR_EDGES) {
@@ -164,38 +177,25 @@ pub fn personalized_pagerank(
         if !edge_seen.insert(pair) {
             continue;
         }
-        if seen.insert(u.as_str()) {
-            nodes.push(u.as_str());
-        }
-        if seen.insert(v.as_str()) {
-            nodes.push(v.as_str());
-        }
+        node_set.insert(u.as_str());
+        node_set.insert(v.as_str());
         adj.entry(u.as_str()).or_default().push(v.as_str());
         adj.entry(v.as_str()).or_default().push(u.as_str());
     }
-    for (s, w) in seeds {
-        if w.is_finite() && *w > 0.0 && seen.insert(s.as_str()) {
-            nodes.push(s.as_str());
-        }
+    for nbrs in adj.values_mut() {
+        nbrs.sort_unstable();
+    }
+    for &(s, _) in &sorted_seeds {
+        node_set.insert(s);
+    }
+    let nodes: Vec<&str> = node_set.into_iter().collect();
+
+    let mut personalization: BTreeMap<&str, f64> = BTreeMap::new();
+    for &(k, v) in &sorted_seeds {
+        personalization.insert(k, v / seed_sum);
     }
 
-    let seed_sum: f64 = seeds
-        .values()
-        .copied()
-        .filter(|v| v.is_finite() && *v > 0.0)
-        .sum();
-    if !seed_sum.is_finite() || seed_sum <= 0.0 {
-        return HashMap::new();
-    }
-
-    let mut personalization: HashMap<&str, f64> = HashMap::new();
-    for (k, v) in seeds {
-        if v.is_finite() && *v > 0.0 {
-            personalization.insert(k.as_str(), *v / seed_sum);
-        }
-    }
-
-    let mut scores: HashMap<&str, f64> = personalization.clone();
+    let mut scores: BTreeMap<&str, f64> = personalization.clone();
     let d = if damping.is_finite() {
         damping.clamp(0.1, 0.99)
     } else {
@@ -203,7 +203,7 @@ pub fn personalized_pagerank(
     };
 
     for _ in 0..iterations.clamp(1, 50) {
-        let mut next: HashMap<&str, f64> = HashMap::with_capacity(nodes.len());
+        let mut next: BTreeMap<&str, f64> = BTreeMap::new();
         let mut dangling_mass = 0.0;
         for &u in &nodes {
             let s = scores.get(u).copied().unwrap_or(0.0);

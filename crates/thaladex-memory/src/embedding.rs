@@ -395,6 +395,89 @@ impl Embedder {
         }
         out
     }
+
+    /// Batch-embed with bounded retry on transient `None` or partial batch drops.
+    ///
+    /// - When no endpoints are configured (`!has_endpoints()`), returns `(vec![None; len], 0)`
+    ///   immediately with zero sleeps or HTTP probes so intentional pure-lexical mode has
+    ///   zero overhead.
+    /// - When the initial pass produces `0` vectors across all inputs, performs at most one
+    ///   short single-item liveness probe (`15 ms` backoff); if that probe also returns `None`,
+    ///   treats the embedder sidecar as offline and degrades immediately without spinning.
+    /// - When the embedder is online (partial success or probe recovery), retries only the
+    ///   still-missing indices up to 2 bounded passes (`15 ms`, `35 ms` backoff).
+    pub fn embed_batch_with_retry(
+        &self,
+        texts: &[&str],
+        mut dimension: Option<usize>,
+    ) -> (Vec<Option<Vec<f32>>>, usize) {
+        if texts.is_empty() || self.config.endpoints.is_empty() {
+            return (vec![None; texts.len()], 0);
+        }
+        let mut out = self.embed_batch(texts, dimension);
+        if let Some(v) = out.iter().flatten().next() {
+            dimension = Some(v.len());
+        }
+        let mut missing: Vec<usize> = out
+            .iter()
+            .enumerate()
+            .filter_map(|(i, mv)| mv.is_none().then_some(i))
+            .collect();
+        if missing.is_empty() {
+            return (out, 0);
+        }
+
+        let mut recovered = 0usize;
+        if missing.len() == texts.len() {
+            std::thread::sleep(std::time::Duration::from_millis(15));
+            let first_idx = missing[0];
+            if let Some(v) = self.embed(texts[first_idx], dimension) {
+                dimension = Some(v.len());
+                out[first_idx] = Some(v);
+                recovered += 1;
+                missing.remove(0);
+            } else {
+                // Endpoint is offline/unreachable; fail fast to lexical fallback.
+                return (out, 0);
+            }
+        }
+
+        const BACKOFF_MS: [u64; 2] = [15, 35];
+        for &delay_ms in &BACKOFF_MS {
+            if missing.is_empty() {
+                break;
+            }
+            std::thread::sleep(std::time::Duration::from_millis(delay_ms));
+            let retry_texts: Vec<&str> = missing.iter().map(|&idx| texts[idx]).collect();
+            let retry_vecs = self.embed_batch(&retry_texts, dimension);
+            let mut next_missing = Vec::new();
+            let mut pass_progress = 0usize;
+            for (orig_idx, maybe_v) in missing.into_iter().zip(retry_vecs) {
+                if let Some(v) = maybe_v {
+                    dimension = Some(v.len());
+                    out[orig_idx] = Some(v);
+                    recovered += 1;
+                    pass_progress += 1;
+                } else {
+                    next_missing.push(orig_idx);
+                }
+            }
+            missing = next_missing;
+            if pass_progress == 0 && !missing.is_empty() {
+                // Try one final per-item pass on up to 4 stragglers before stopping.
+                for orig_idx in missing.into_iter().take(4) {
+                    if let Some(v) = self.embed(texts[orig_idx], dimension) {
+                        dimension = Some(v.len());
+                        out[orig_idx] = Some(v);
+                        recovered += 1;
+                    }
+                }
+                break;
+            }
+        }
+
+        (out, recovered)
+    }
 }
 
 #[cfg(test)]
