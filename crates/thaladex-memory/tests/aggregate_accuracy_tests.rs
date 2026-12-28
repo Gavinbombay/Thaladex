@@ -137,10 +137,10 @@ fn unequal_groups_delta_direction_unrounded_and_third_metric_excluded() {
     assert!(txt.contains("total/total=5.000, mean_of_ratios=5.000 (n=4; sum/sum vs avg/rec)"), "missing G1 ratio note:\n{txt}");
     assert!(txt.contains("total/total=3.000, mean_of_ratios=3.000 (n=9)"), "missing G2 ratio note:\n{txt}");
     assert!(txt.contains("Ratio delta (G1-G2): total/total=+2.000, mean_of_ratios=+2.000"), "missing ratio delta clarification:\n{txt}");
-    assert!(txt.contains("mean=per-rec, sum=bucket total):"), "missing ToD header note:\n{txt}");
+    assert!(txt.contains("mean=per-rec):"), "expected compact mean-only ToD header on non-sum multi-metric ToD:\n{txt}");
     assert!(txt.contains("Highest mean:"), "missing Highest mean:\n{txt}");
-    assert!(txt.contains("Highest sum:"), "missing Highest sum::\n{txt}");
-    assert!(txt.contains("sum=bucket total"), "missing bucket sum legend:\n{txt}");
+    assert!(!txt.contains("Highest sum:"), "non-sum multi-metric ToD must exclude bloated 4-col Highest sum:\n{txt}");
+    assert!(!txt.contains("sum=bucket total"), "non-sum multi-metric ToD must exclude bucket sum bloat:\n{txt}");
     assert!(!txt.contains("Total Load"), "independent 3rd metric Total Load must be excluded:\n{txt}");
     assert!(!txt.contains("999"), "Total Load values must not leak:\n{txt}");
     assert!(!txt.contains("kJ") && !txt.contains("watt") && !txt.contains("calor"), "must not invent units:\n{txt}");
@@ -323,7 +323,7 @@ fn paren_without_head_word_does_not_boost_and_tight_budget_keeps_note() {
     let mut saw_full = false;
     for budget in (300..=1600).step_by(10) {
         let req = CompileRequest {
-            query: "Analyze average Cost (USD) and Latency (ms) during morning, afternoon, or evening in UTC.".to_string(),
+            query: "Analyze total and average Cost (USD) and Latency (ms) sum during morning, afternoon, or evening in UTC.".to_string(),
             layer: Some("ops".to_string()),
             corpus: Some("ops_t6b".to_string()),
             token_budget: budget,
@@ -370,4 +370,35 @@ fn standalone_ratio_distinguishes_sum_over_sum_from_mean_of_ratios() {
     assert!(txt.contains("total/total=53.077 (sum/sum)"), "missing sum/sum label:\n{txt}");
     assert!(txt.contains("mean_of_ratios=52.667 (avg/rec, valid n=5)"), "missing avg/rec label:\n{txt}");
     assert!(txt.contains("mean=per-rec, sum=total"), "missing scoped legend:\n{txt}");
+}
+
+#[test]
+fn opp03_non_additive_avg_watts_excludes_bogus_sums_and_4col_tod_bloat_while_preserving_ratio_clarity() {
+    let dir = tempdir().unwrap();
+    let cfg = test_config(dir.path());
+    let store = MemoryStore::open(&cfg.state_root).unwrap();
+
+    let hdr = "Workout Timestamp,Cohort,Length (minutes),Calories Burned,Avg. Watts,Total Output";
+    let rows = [
+        "2026-03-01 07:30 (HST),Intense,20,100,60,95",
+        "2026-03-01 08:30 (HST),Intense,20,96,58,91",
+        "2026-03-02 14:00 (HST),Steady,40,150,56,105",
+        "2026-03-02 15:00 (HST),Steady,30,140,54,101",
+        "2026-03-03 19:00 (HST),Steady,35,145,55,103",
+    ];
+    seed_table(&store, "ops_opp03", hdr, &rows);
+
+    let q = "Compare \"Intense/HIIT\" to \"Steady/Endurance\" rides. Compare calories burned per minute to total calories burned. Determine if cycling output (watts/calories) is generally higher during morning, afternoon, or evening workouts in HST.";
+    let txt = compile_agg(&cfg, "ops_opp03", q);
+
+    // 1. Umbrella `Total Output` suppressed (zero invalid Watts + Calories addition).
+    assert!(!txt.contains("Total Output"), "Total Output must remain suppressed:\n{txt}");
+    // 2. Non-additive `Avg. Watts` must emit `mean=` ONLY, never bogus `sum=`.
+    assert!(txt.contains("Avg. Watts mean=59.00"), "missing G1 Avg. Watts mean:\n{txt}");
+    assert!(!txt.contains("Avg. Watts mean=59.00 sum="), "Avg. Watts must not emit cross-ride sum:\n{txt}");
+    // 3. Multi-metric ToD without sum intent must stay compact 2-metric mean-only (no 4-col bucket sum bloat).
+    assert!(txt.contains("Time-of-day (Workout Timestamp in HST, n=5; mean=per-rec):"), "expected compact mean-only ToD:\n{txt}");
+    assert!(!txt.contains("Highest sum:"), "must not emit bloated Highest sum on intensity ToD:\n{txt}");
+    // 4. Unequal group delta explicitly warns sum diff reflects unequal n (preventing 'more calories on average' prose bug).
+    assert!(txt.contains("sum diff 239.00 is total across n=2 vs 3, not avg"), "missing unequal-n sum-vs-avg guard:\n{txt}");
 }

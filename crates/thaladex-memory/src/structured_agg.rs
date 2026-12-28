@@ -263,12 +263,16 @@ fn try_build_tabular_aggregate(input: &AggregateInput<'_>) -> Option<StructuredA
             let mut parts: Vec<String> = vec![format!("n={}", g.indices.len())];
             for &(col_idx, valid_n, mean, sum) in &g.metric_stats {
                 emitted_metric_cols.insert(col_idx);
-                let mut m = format!(
-                    "{} mean={} sum={}",
-                    col_label(&schema[col_idx]),
-                    fmt_num(mean, 2),
-                    fmt_num(sum, 2)
-                );
+                let mut m = if is_non_additive_metric_col(&schema[col_idx]) {
+                    format!("{} mean={}", col_label(&schema[col_idx]), fmt_num(mean, 2))
+                } else {
+                    format!(
+                        "{} mean={} sum={}",
+                        col_label(&schema[col_idx]),
+                        fmt_num(mean, 2),
+                        fmt_num(sum, 2)
+                    )
+                };
                 if valid_n != g.indices.len() {
                     m.push_str(&format!(" (valid n={valid_n})"));
                 }
@@ -276,23 +280,24 @@ fn try_build_tabular_aggregate(input: &AggregateInput<'_>) -> Option<StructuredA
             }
             core_lines.push(format!("- {} [{}]: {}", g.label, g.display_terms, parts.join("; ")));
             if let Some(rs) = &ratio_spec
-                && let Some(rc) = compute_ratio(&assembled.rows, &g.indices, rs.num_col, rs.den_col) {
-                    emitted_metric_cols.insert(rs.num_col);
-                    emitted_metric_cols.insert(rs.den_col);
-                    let r_note = if !emitted_ratio_legend {
-                        emitted_ratio_legend = true;
-                        "; sum/sum vs avg/rec"
-                    } else {
-                        ""
-                    };
-                    core_lines.push(format!(
-                        "  {} ratio: total/total={}, mean_of_ratios={} (n={}{r_note})",
-                        rs.label,
-                        fmt_num(rc.ratio_of_totals, 3),
-                        fmt_num(rc.mean_of_ratios, 3),
-                        rc.n
-                    ));
-                }
+                && let Some(rc) = compute_ratio(&assembled.rows, &g.indices, rs.num_col, rs.den_col)
+            {
+                emitted_metric_cols.insert(rs.num_col);
+                emitted_metric_cols.insert(rs.den_col);
+                let r_note = if !emitted_ratio_legend {
+                    emitted_ratio_legend = true;
+                    "; sum/sum vs avg/rec"
+                } else {
+                    ""
+                };
+                core_lines.push(format!(
+                    "  {} ratio: total/total={}, mean_of_ratios={} (n={}{r_note})",
+                    rs.label,
+                    fmt_num(rc.ratio_of_totals, 3),
+                    fmt_num(rc.mean_of_ratios, 3),
+                    rc.n
+                ));
+            }
         }
         if gs.groups.len() == 2 {
             let g0 = &gs.groups[0];
@@ -300,8 +305,8 @@ fn try_build_tabular_aggregate(input: &AggregateInput<'_>) -> Option<StructuredA
             let n0 = g0.indices.len();
             let n1 = g1.indices.len();
             let mut delta_parts: Vec<String> = Vec::new();
-            for &(col_idx, v0, m0, _) in &g0.metric_stats {
-                if let Some(&(_, v1, m1, _)) =
+            for &(col_idx, v0, m0, s0) in &g0.metric_stats {
+                if let Some(&(_, v1, m1, s1)) =
                     g1.metric_stats.iter().find(|&&(c, _, _, _)| c == col_idx)
                 {
                     let diff = m0 - m1;
@@ -320,8 +325,17 @@ fn try_build_tabular_aggregate(input: &AggregateInput<'_>) -> Option<StructuredA
                     } else {
                         String::new()
                     };
+                    let sum_guard = if n0 != n1
+                        && !is_non_additive_metric_col(&schema[col_idx])
+                        && (s1 - s0).is_finite()
+                        && (s1 - s0).abs() >= 0.01
+                    {
+                        format!(" (sum diff {:.2} is total across n={n0} vs {n1}, not avg)", (s1 - s0).abs())
+                    } else {
+                        String::new()
+                    };
                     delta_parts.push(format!(
-                        "{}: {dir}{valid_note}",
+                        "{}: {dir}{valid_note}{sum_guard}",
                         col_label(&schema[col_idx])
                     ));
                 }
@@ -343,35 +357,39 @@ fn try_build_tabular_aggregate(input: &AggregateInput<'_>) -> Option<StructuredA
                 && let (Some(r0), Some(r1)) = (
                     compute_ratio(&assembled.rows, &g0.indices, rs.num_col, rs.den_col),
                     compute_ratio(&assembled.rows, &g1.indices, rs.num_col, rs.den_col),
-                ) {
-                    let d_tot = r0.ratio_of_totals - r1.ratio_of_totals;
-                    let d_mor = r0.mean_of_ratios - r1.mean_of_ratios;
-                    if d_tot.is_finite() && d_mor.is_finite() {
-                        let d_tot = if d_tot.abs() < 0.0005 { 0.0 } else { d_tot };
-                        let d_mor = if d_mor.abs() < 0.0005 { 0.0 } else { d_mor };
-                        core_lines.push(format!(
-                            "Ratio delta ({}-{}): total/total={:+.3}, mean_of_ratios={:+.3}",
-                            g0.label,
-                            g1.label,
-                            d_tot,
-                            d_mor
-                        ));
-                    }
+                )
+            {
+                let d_tot = r0.ratio_of_totals - r1.ratio_of_totals;
+                let d_mor = r0.mean_of_ratios - r1.mean_of_ratios;
+                if d_tot.is_finite() && d_mor.is_finite() {
+                    let d_tot = if d_tot.abs() < 0.0005 { 0.0 } else { d_tot };
+                    let d_mor = if d_mor.abs() < 0.0005 { 0.0 } else { d_mor };
+                    core_lines.push(format!(
+                        "Ratio delta ({}-{}): total/total={:+.3}, mean_of_ratios={:+.3}",
+                        g0.label,
+                        g1.label,
+                        d_tot,
+                        d_mor
+                    ));
                 }
+            }
         }
     } else if let Some(rs) = &ratio_spec
-        && let Some(rc) = compute_ratio(&assembled.rows, &scoped_indices, rs.num_col, rs.den_col) {
-            emitted_metric_cols.insert(rs.num_col);
-            emitted_metric_cols.insert(rs.den_col);
-            core_lines.push(format!(
-                "Derived ratio {} (scoped n={}): total/total={} (sum/sum), mean_of_ratios={} (avg/rec, valid n={})",
-                rs.label,
-                scoped_indices.len(),
-                fmt_num(rc.ratio_of_totals, 3),
-                fmt_num(rc.mean_of_ratios, 3),
-                rc.n
-            ));
-        }
+        && let Some(rc) = compute_ratio(&assembled.rows, &scoped_indices, rs.num_col, rs.den_col)
+    {
+        emitted_metric_cols.insert(rs.num_col);
+        emitted_metric_cols.insert(rs.den_col);
+        core_lines.push(format!(
+            "Derived ratio {} (scoped n={}): total/total={} (sum/sum) [{}/{}], mean_of_ratios={} (avg/rec, valid n={}) [per-row ratio avg, not sum/sum]",
+            rs.label,
+            scoped_indices.len(),
+            fmt_num(rc.ratio_of_totals, 3),
+            fmt_num(rc.sum_num, 2),
+            fmt_num(rc.sum_den, 2),
+            fmt_num(rc.mean_of_ratios, 3),
+            rc.n
+        ));
+    }
 
     // Overall scoped metric summary (when no group comparison covers them, or for
     // explicit total/average queries without groups).
@@ -380,13 +398,22 @@ fn try_build_tabular_aggregate(input: &AggregateInput<'_>) -> Option<StructuredA
         for &col_idx in &relevant_num_cols {
             if let Some((n, sum, mean)) = col_stats(&assembled.rows, &scoped_indices, col_idx) {
                 emitted_metric_cols.insert(col_idx);
-                parts.push(format!(
-                    "{} mean={} sum={} (n={})",
-                    col_label(&schema[col_idx]),
-                    fmt_num(mean, 2),
-                    fmt_num(sum, 2),
-                    n
-                ));
+                if is_non_additive_metric_col(&schema[col_idx]) {
+                    parts.push(format!(
+                        "{} mean={} (n={})",
+                        col_label(&schema[col_idx]),
+                        fmt_num(mean, 2),
+                        n
+                    ));
+                } else {
+                    parts.push(format!(
+                        "{} mean={} sum={} (n={})",
+                        col_label(&schema[col_idx]),
+                        fmt_num(mean, 2),
+                        fmt_num(sum, 2),
+                        n
+                    ));
+                }
             }
         }
         if !parts.is_empty() {
@@ -411,18 +438,26 @@ fn try_build_tabular_aggregate(input: &AggregateInput<'_>) -> Option<StructuredA
         if tod.unparsed_rows > 0 {
             hdr.push_str(&format!(", unparsed={}", tod.unparsed_rows));
         }
-        hdr.push_str("; mean=per-rec, sum=bucket total):");
+        if tod.emit_bucket_sums {
+            hdr.push_str("; mean=per-rec, sum=bucket total):");
+        } else {
+            hdr.push_str("; mean=per-rec):");
+        }
         core_lines.push(hdr);
         for b in &tod.buckets {
             let mut parts: Vec<String> = vec![format!("n={}", b.count)];
             for &(col_idx, valid_n, mean, sum) in &b.metric_stats {
                 emitted_metric_cols.insert(col_idx);
-                let mut m = format!(
-                    "{} mean={} sum={}",
-                    col_label(&schema[col_idx]),
-                    fmt_num(mean, 2),
-                    fmt_num(sum, 2)
-                );
+                let mut m = if tod.emit_bucket_sums && !is_non_additive_metric_col(&schema[col_idx]) {
+                    format!(
+                        "{} mean={} sum={}",
+                        col_label(&schema[col_idx]),
+                        fmt_num(mean, 2),
+                        fmt_num(sum, 2)
+                    )
+                } else {
+                    format!("{} mean={}", col_label(&schema[col_idx]), fmt_num(mean, 2))
+                };
                 if valid_n != b.count {
                     m.push_str(&format!(" (valid n={valid_n})"));
                 }
@@ -499,6 +534,45 @@ fn try_build_tabular_aggregate(input: &AggregateInput<'_>) -> Option<StructuredA
         final_lines.retain(|l| !l.starts_with("  Highest sum:"));
         if estimate_tokens(&final_lines.join("\n")) > agg_budget {
             return None;
+        }
+    }
+
+    if group_stats.is_none()
+        && let Some(cat_bd) = compute_explicit_categorical_breakdown(
+            input.query,
+            &schema,
+            &assembled.rows,
+            &scoped_indices,
+            &scope_filters,
+            &numeric_cols,
+        )
+    {
+        let mut cat_lines = Vec::with_capacity(cat_bd.buckets.len() + 1);
+        cat_lines.push(format!("Breakdown by {}:", cat_bd.col_name));
+        for b in &cat_bd.buckets {
+            let mut parts = vec![format!("n={}", b.count)];
+            for &(mc, vn, mean, sum) in &b.metric_stats {
+                let mut m = if is_non_additive_metric_col(&schema[mc]) {
+                    format!("{} mean={}", col_label(&schema[mc]), fmt_num(mean, 2))
+                } else {
+                    format!(
+                        "{} mean={} sum={}",
+                        col_label(&schema[mc]),
+                        fmt_num(mean, 2),
+                        fmt_num(sum, 2)
+                    )
+                };
+                if vn != b.count {
+                    m.push_str(&format!(" (valid n={vn})"));
+                }
+                parts.push(m);
+            }
+            cat_lines.push(format!("- {}: {}", b.display_val, parts.join("; ")));
+        }
+        let mut trial = final_lines.clone();
+        trial.extend(cat_lines.iter().cloned());
+        if estimate_tokens(&trial.join("\n")) <= agg_budget {
+            final_lines = trial;
         }
     }
 
@@ -1986,6 +2060,40 @@ fn col_label(col: &ColInfo) -> String {
     }
 }
 
+/// Returns true for intensive, per-record average, rate, power, or percentage columns
+/// (such as `Avg. Watts`, `Avg. Resistance (%)`, `Avg. Cadence`, `Mean Speed`) whose
+/// cross-record arithmetic sum is physically or statistically invalid.
+fn is_non_additive_metric_col(col: &ColInfo) -> bool {
+    let base_words = header_base_words(&col.name);
+    if base_words.first().is_some_and(|w| {
+        matches!(
+            w.as_str(),
+            "avg" | "average" | "mean" | "median" | "pct" | "percent" | "percentage"
+        )
+    }) {
+        return true;
+    }
+    if base_words.iter().any(|w| {
+        matches!(
+            w.as_str(),
+            "watt" | "watts" | "cadence" | "resistance" | "bpm" | "rpm" | "heartrate" | "percentage"
+        )
+    }) && !base_words.iter().any(|w| matches!(w.as_str(), "total" | "sum" | "cumulative"))
+    {
+        return true;
+    }
+    if let Some(ref u) = col.unit {
+        let ul = u.trim().to_ascii_lowercase();
+        if matches!(
+            ul.as_str(),
+            "%" | "w" | "watt" | "watts" | "bpm" | "rpm" | "mph" | "kph" | "km/h"
+        ) {
+            return true;
+        }
+    }
+    false
+}
+
 /// Parse a numeric cell, extracting optional currency prefix or unit suffix.
 fn parse_numeric_cell(raw: &str) -> Option<(f64, Option<String>)> {
     let mut s = raw.trim();
@@ -2614,6 +2722,8 @@ struct RatioSpec {
 
 struct RatioResult {
     n: usize,
+    sum_num: f64,
+    sum_den: f64,
     ratio_of_totals: f64,
     mean_of_ratios: f64,
 }
@@ -2741,6 +2851,8 @@ fn compute_ratio(
     }
     Some(RatioResult {
         n,
+        sum_num,
+        sum_den,
         ratio_of_totals: sum_num / sum_den,
         mean_of_ratios: sum_ratio / n as f64,
     })
@@ -3041,9 +3153,120 @@ struct TodStats {
     parsed_rows: usize,
     tz_unknown_rows: usize,
     unparsed_rows: usize,
+    emit_bucket_sums: bool,
     buckets: Vec<TodBucket>,
     highest_mean: Vec<(usize, &'static str, f64, usize)>,
     highest_sum: Vec<(usize, &'static str, f64, usize)>,
+}
+
+
+struct CatValueStats {
+    display_val: String,
+    count: usize,
+    metric_stats: Vec<(usize, usize, f64, f64)>,
+}
+
+struct CatBreakdown {
+    col_name: String,
+    buckets: Vec<CatValueStats>,
+}
+
+/// Strictly guarded unquoted low-cardinality categorical breakdown:
+/// Triggers ONLY when `group_stats.is_none()`, a non-timestamp text column has 2..=8
+/// distinct values in `scoped_indices`, is not already narrowed to 1 value by `scope_filters`,
+/// and at least 2 distinct column values appear verbatim in `query` (e.g. `us-east` and `us-west`).
+fn compute_explicit_categorical_breakdown(
+    query: &str,
+    schema: &[ColInfo],
+    rows: &[Vec<String>],
+    scoped_indices: &[usize],
+    scope_filters: &[ScopeFilter],
+    numeric_cols: &[usize],
+) -> Option<CatBreakdown> {
+    if scoped_indices.len() < 2 || numeric_cols.is_empty() {
+        return None;
+    }
+    let q_norm = normalize_phrase(query);
+    if q_norm.is_empty() {
+        return None;
+    }
+    let metrics = {
+        let m = select_relevant_numeric_cols(query, schema, numeric_cols, 2);
+        if m.is_empty() {
+            vec![numeric_cols[0]]
+        } else {
+            m
+        }
+    };
+
+    type CategoricalCandidate = (usize, usize, Vec<(String, String, Vec<usize>)>);
+    let mut best_col: Option<CategoricalCandidate> = None;
+    for (ci, col) in schema.iter().enumerate() {
+        if matches!(col.kind, ColKind::Numeric | ColKind::Timestamp) {
+            continue;
+        }
+        if scope_filters.iter().any(|sf| sf.col_name == col.name) {
+            continue;
+        }
+        let mut by_val: Vec<(String, String, Vec<usize>)> = Vec::new();
+        let mut pos_map: HashMap<String, usize> = HashMap::new();
+        let mut too_many = false;
+        for &ri in scoped_indices {
+            let raw = rows[ri].get(ci).map(String::as_str).unwrap_or("").trim();
+            if raw.is_empty() || raw.len() > 32 {
+                continue;
+            }
+            let norm = normalize_phrase(raw);
+            if norm.len() < 2 {
+                continue;
+            }
+            if let Some(&idx) = pos_map.get(&norm) {
+                by_val[idx].2.push(ri);
+            } else {
+                if by_val.len() >= 8 {
+                    too_many = true;
+                    break;
+                }
+                let idx = by_val.len();
+                pos_map.insert(norm.clone(), idx);
+                by_val.push((norm, raw.to_string(), vec![ri]));
+            }
+        }
+        if too_many || by_val.len() < 2 {
+            continue;
+        }
+        let matched_vals = by_val
+            .iter()
+            .filter(|(norm, _, _)| !is_generic_stopword(norm) && phrase_in_words(&q_norm, norm))
+            .count();
+        if matched_vals >= 2
+            && best_col
+                .as_ref()
+                .is_none_or(|(_, best_m, _)| matched_vals > *best_m)
+        {
+            best_col = Some((ci, matched_vals, by_val));
+        }
+    }
+
+    let (ci, _, by_val) = best_col?;
+    let mut buckets = Vec::with_capacity(by_val.len());
+    for (_, display_val, idxs) in by_val {
+        let mut mstats = Vec::new();
+        for &mc in &metrics {
+            if let Some((vn, sum, mean)) = col_stats(rows, &idxs, mc) {
+                mstats.push((mc, vn, mean, sum));
+            }
+        }
+        buckets.push(CatValueStats {
+            display_val,
+            count: idxs.len(),
+            metric_stats: mstats,
+        });
+    }
+    Some(CatBreakdown {
+        col_name: schema[ci].name.clone(),
+        buckets,
+    })
 }
 
 fn compute_time_of_day_stats(
@@ -3159,6 +3382,22 @@ fn compute_time_of_day_stats(
         });
     }
 
+    let tod_words = split_words_lower(tod_sentence);
+    let explicit_tod_sum = tod_words.iter().any(|w| {
+        matches!(
+            w.as_str(),
+            "total" | "totals" | "sum" | "sums" | "cumulative" | "volume"
+        )
+    });
+    // Avoid bloated 4-column Time-of-Day tables on multi-metric intensity queries
+    // (e.g. "(watts/calories) generally higher during morning, afternoon, or evening"):
+    // emit bucket sums on multi-metric ToD only when the ToD sentence explicitly requests totals/sums.
+    // Single-metric additive ToD keeps compact `mean=... sum=...` without `Highest sum:` bloat unless requested.
+    let any_additive = tod_metrics
+        .iter()
+        .any(|&ci| !is_non_additive_metric_col(&schema[ci]));
+    let emit_bucket_sums = any_additive && (tod_metrics.len() == 1 || explicit_tod_sum);
+
     let mut highest_mean = Vec::new();
     let mut highest_sum = Vec::new();
     for &ci in &tod_metrics {
@@ -3174,15 +3413,17 @@ fn compute_time_of_day_stats(
         {
             highest_mean.push((ci, bname, val, vn));
         }
-        if let Some((bname, val, vn)) = buckets
-            .iter()
-            .filter_map(|b| {
-                b.metric_stats
-                    .iter()
-                    .find(|&&(c, _, _, _)| c == ci)
-                    .map(|&(_, vn, _, sum)| (b.name, sum, vn))
-            })
-            .max_by(|a, b| a.1.total_cmp(&b.1))
+        if explicit_tod_sum
+            && !is_non_additive_metric_col(&schema[ci])
+            && let Some((bname, val, vn)) = buckets
+                .iter()
+                .filter_map(|b| {
+                    b.metric_stats
+                        .iter()
+                        .find(|&&(c, _, _, _)| c == ci)
+                        .map(|&(_, vn, _, sum)| (b.name, sum, vn))
+                })
+                .max_by(|a, b| a.1.total_cmp(&b.1))
         {
             highest_sum.push((ci, bname, val, vn));
         }
@@ -3194,6 +3435,7 @@ fn compute_time_of_day_stats(
         parsed_rows,
         tz_unknown_rows,
         unparsed_rows,
+        emit_bucket_sums,
         buckets,
         highest_mean,
         highest_sum,
