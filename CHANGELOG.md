@@ -5,6 +5,31 @@ All notable changes to Thaladex are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [1.0.0-rc.1] - Unreleased
+
+### Added
+
+- **Production DX (C8-L4)**: Runnable Rust examples (`examples/embedded_memory.rs`, `examples/http_client_workflow.rs`), POSIX `scripts/install-local.sh` (user-prefix install, SHA-256 verification, dry-run, uninstall), `configs/v10-*.toml`, `docs/V10-CONTRACTS.md`, and populated upgrade verification (`scripts/test_c8_l4_dx_upgrade.py` outside the repo root).
+- **v1.0 contract documentation**: Stable CLI, HTTP, MCP (23 tools), and completeness semantics frozen in `docs/V10-CONTRACTS.md` with schema user_version `8` unchanged.
+
+### Changed
+
+- **Deployment units**: `deploy/thaladex-memory-{http,index}.service` document loopback-only pure-Rust operation, starter `MemoryMax=4G`, and sizing notes in `docs/UPGRADE-AND-ROLLBACK.md`.
+- **Upgrade path**: `docs/UPGRADE-AND-ROLLBACK.md` adds v0.6.0 to v1.0.0-rc.1 steps with `VACUUM INTO` backups, binary restore rollback, and optional `git revert -m 1` packaging guidance.
+
+### Capability baseline (Cycles 1 through 8, evidence-grounded)
+
+- **Cycles 1 to 3 (shipped v0.3.x through v0.4.x)**: Hybrid lexical/vector retrieval, bi-temporal facts, DiskANN scale, Cadence v2.0 reranking path, zero-compile release packaging (see `[0.4.0]` and `[0.3.3]` history below).
+- **Cycle 4 (v0.5.0)**: Schema v8 `store_gen` triggers, compile LRU cache, selective Cadence margin gating (`23.53%` skip rate on 153-QA per `[0.5.0]`), persistence chaos suite, packaged context proxy.
+- **Cycle 5 (v0.5.1)**: Deterministic triple parsing hardening, batch ingest proxy upgrades (documented in `[0.5.1]`).
+- **Cycle 6 (v0.6.0 / v0.6.1)**: Combined default profile, durable `source_ref_tombstones`, completeness diagnostics, reader-state propagation, security hardening (`[0.6.0]`, `[0.6.1]`).
+- **Cycles 7 to 8 (v1.0 RC track)**: Native Rust `serve-proxy`, cold `blob:sha256:` payloads, `memory_expand_span` / `memory_recall_occurrences`, maintenance/sleep passes, shipped-config validation tests, and operator upgrade guides (this release).
+
+### Benchmarks
+
+- **RC.1 competitive shootout slot**: Pending locked post-RC reproduction per `docs/COMPETITIVE-BENCHMARK-PLAN.md` (no new unmeasured headline deltas claimed here).
+- **Carried v0.6.0 qualification facts** (unchanged for schema v8): LoCoMo `62/93` (`66.67%`), LongMemEval `36/60` (`60.00%`), CL-Bench 27 `288/376` (`76.60%`, `-13.76%` reader tokens vs `v0.5.1` on the combined profile) per `[0.6.0]`.
+
 ## [0.6.1] - 2026-12-28
 
 - Added deterministic evidence eligibility checks and structured completeness reports for compile and search over HTTP and MCP.

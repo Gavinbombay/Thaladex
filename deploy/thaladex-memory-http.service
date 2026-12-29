@@ -1,4 +1,7 @@
 # Staged example only. No unit has been installed or enabled.
+# Expect config.toml bind = 127.0.0.1:<port> (loopback only). Pure Rust binary; no Python.
+# Sizing notes (operator baseline): 2 CPU cores, 4 GiB RAM, 10 GiB state disk for typical
+# single-tenant dev workloads. Raise MemoryMax for large vault indexes or payload archives.
 [Unit]
 Description=Thaladex Memory HTTP + Viewer Service
 After=network-online.target
@@ -18,6 +21,7 @@ ExecStart=/usr/local/bin/thaladex-memory /etc/thaladex-memory/config.toml serve-
 Restart=on-failure
 RestartSec=3
 TimeoutStopSec=15
+MemoryMax=4G
 NoNewPrivileges=yes
 PrivateTmp=yes
 PrivateDevices=yes
