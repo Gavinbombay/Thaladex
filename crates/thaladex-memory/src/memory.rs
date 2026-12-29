@@ -49,6 +49,70 @@ const RRF_K: f64 = 60.0;
 pub const DEFAULT_BLOCK_MAX_CHARS: usize = 4_096;
 pub const MAX_BLOCK_CHARS_CAP: usize = 16_384;
 pub const MAX_BATCH_INGEST_ITEMS: usize = 500;
+pub const MAX_SPAN_CHUNKS: usize = 32;
+pub const MAX_SPAN_CHARS: usize = 65_536;
+pub const MAX_SOURCE_REF_CHARS: usize = 512;
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ExpandSpanRequest {
+    pub source_ref: String,
+    pub chunk_start: Option<i64>,
+    pub chunk_end: Option<i64>,
+    pub layer: Option<String>,
+    pub corpus: Option<String>,
+    pub verify_sha256: Option<bool>,
+}
+
+impl ExpandSpanRequest {
+    fn bounds(&self) -> Result<(i64, i64)> {
+        ensure!(
+            !self.source_ref.trim().is_empty()
+                && !self.source_ref.chars().any(char::is_control)
+                && self.source_ref.chars().count() <= MAX_SOURCE_REF_CHARS,
+            "invalid source_ref"
+        );
+        if let Some(layer) = &self.layer {
+            validate_label(layer, "layer")?;
+        }
+        if let Some(corpus) = &self.corpus {
+            validate_label(corpus, "corpus")?;
+        }
+        let start = self.chunk_start.unwrap_or(0);
+        let cap = start.saturating_add(MAX_SPAN_CHUNKS as i64 - 1);
+        let end = self.chunk_end.unwrap_or(cap);
+        ensure!(start >= 0 && end >= start, "invalid chunk range");
+        Ok((start, end.min(cap)))
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct ExpandedChunk {
+    pub episode_id: i64,
+    pub chunk_pos: i64,
+    pub title: String,
+    /// Verbatim stored text. Escape provenance markers only when rendering it.
+    pub content: String,
+    pub content_sha256: String,
+    pub event_time: Option<String>,
+    pub source_time_basis: Option<String>,
+    pub role: Option<String>,
+    pub revision: Option<i64>,
+}
+
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+pub struct ExpandSpanResult {
+    pub source_ref: String,
+    pub chunks: Vec<ExpandedChunk>,
+    pub missing_chunk_positions: Vec<i64>,
+    pub withdrawn_chunk_positions: Vec<i64>,
+    pub total_known_chunks: usize,
+    pub has_more_before: bool,
+    pub has_more_after: bool,
+    pub truncated: bool,
+    pub withdrawn: bool,
+    pub completeness_status: String,
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct LayerSummary {
@@ -4655,6 +4719,150 @@ impl MemoryStore {
         Ok(usize::try_from(count).unwrap_or(0))
     }
 
+    /// Read tombstones, coordinates and bodies from one SQLite snapshot. Only
+    /// fetch bodies by ID after checking visibility and the first withdrawal.
+    pub fn expand_span(&self, req: &ExpandSpanRequest) -> Result<ExpandSpanResult> {
+        let (start, end) = req.bounds()?;
+        let source_ref = req.source_ref.trim();
+        let tx = self.conn.unchecked_transaction()?;
+        let scope = params![source_ref, req.layer, req.corpus];
+        let withdrawn: bool = tx.query_row(
+            "SELECT EXISTS(
+                 SELECT 1 FROM source_ref_tombstones
+                 WHERE source_ref = ?1
+                   AND (?2 IS NULL OR scope_layer = '' OR scope_layer = ?2)
+                   AND (?3 IS NULL OR scope_corpus = '' OR scope_corpus = ?3)
+             )",
+            scope,
+            |row| row.get(0),
+        )?;
+        let mut result = ExpandSpanResult {
+            source_ref: source_ref.to_owned(),
+            withdrawn,
+            completeness_status: if withdrawn { "withdrawn" } else { "not_found" }.into(),
+            ..Default::default()
+        };
+        if withdrawn {
+            return Ok(result);
+        }
+
+        let mut coordinates = tx.prepare(
+            "SELECT e.id, COALESCE(e.chunk_pos, 0) AS pos, e.layer, e.corpus,
+                    EXISTS(SELECT 1 FROM v06_sources s WHERE s.episode_id = e.id AND s.withdrawn = 1)
+                    OR EXISTS(SELECT 1 FROM event_tombstones t
+                              WHERE t.producer_id = e.producer_id AND t.event_id = e.event_id)
+                    OR EXISTS(SELECT 1 FROM facts f WHERE f.episode_id = e.id AND f.status = 'retracted')
+             FROM episodes e
+             WHERE COALESCE(e.source_ref, e.source) = ?1
+               AND (?2 IS NULL OR e.layer = ?2)
+               AND (?3 IS NULL OR e.corpus = ?3)
+             ORDER BY pos ASC, e.id ASC",
+        )?;
+        let mut rows = coordinates.query(scope)?;
+        let mut known = [false; MAX_SPAN_CHUNKS];
+        let mut candidates = Vec::new();
+        let mut resolved_scope = None;
+        let mut max_pos = None;
+        while let Some(row) = rows.next()? {
+            let row_scope = (row.get::<_, String>(2)?, row.get::<_, String>(3)?);
+            ensure!(
+                resolved_scope.as_ref().is_none_or(|s| s == &row_scope),
+                "ambiguous source_ref: layer and corpus required"
+            );
+            resolved_scope = Some(row_scope);
+            let pos: i64 = row.get(1)?;
+            max_pos = Some(pos);
+            let in_window = (start..=end).contains(&pos);
+            if in_window {
+                known[(pos - start) as usize] = true;
+            }
+            if row.get::<_, bool>(4)? {
+                if in_window && result.withdrawn_chunk_positions.last() != Some(&pos) {
+                    result.withdrawn_chunk_positions.push(pos);
+                }
+                continue;
+            }
+            result.total_known_chunks += 1;
+            if pos < start {
+                result.has_more_before = true;
+            } else if pos > end {
+                result.has_more_after = true;
+                result.truncated |= req.chunk_end.is_none();
+            } else if candidates.len() == MAX_SPAN_CHUNKS {
+                // Multiple episode IDs can share one position.
+                result.truncated = true;
+            } else {
+                candidates.push((pos, row.get::<_, i64>(0)?));
+            }
+        }
+        let Some(max_pos) = max_pos else {
+            return Ok(result);
+        };
+        result.missing_chunk_positions = (start..=end.min(max_pos))
+            .filter(|pos| !known[(pos - start) as usize])
+            .collect();
+        result.truncated |= req.chunk_end.is_some_and(|requested| requested > end);
+
+        // Schema 8's event_identities.payload_digest covers the entire ingest
+        // payload including facts. Only a content digest can verify this body.
+        let has_hash = req.verify_sha256.unwrap_or(true)
+            && tx.query_row(
+                "SELECT EXISTS(SELECT 1 FROM pragma_table_info('episodes') WHERE name = 'content_sha256')",
+                [],
+                |row| row.get::<_, bool>(0),
+            )?;
+        let hash_column = if has_hash { "content_sha256" } else { "NULL" };
+        let mut body = tx.prepare(&format!(
+            "SELECT title, content, event_time, source_time_basis, role, revision, {hash_column}
+             FROM episodes WHERE id = ?1"
+        ))?;
+        let mut remaining = MAX_SPAN_CHARS;
+        for (chunk_pos, episode_id) in candidates {
+            // Never join across a withdrawn position, even if another revision
+            // occupies the same coordinate. A later window may resume beyond it.
+            if result.withdrawn_chunk_positions.first().is_some_and(|&gap| chunk_pos >= gap) {
+                result.has_more_after = true;
+                break;
+            }
+            let mut bodies = body.query([episode_id])?;
+            let row = bodies.next()?.context("missing span episode")?;
+            let content: String = row.get(1)?;
+            let Some(left) = remaining.checked_sub(content.chars().count()) else {
+                result.truncated = true;
+                break;
+            };
+            remaining = left;
+            let content_sha256 = format!("{:x}", Sha256::digest(content.as_bytes()));
+            if let Some(stored) = row.get::<_, Option<String>>(6)? {
+                ensure!(stored.eq_ignore_ascii_case(&content_sha256), "content SHA-256 mismatch");
+            }
+            result.chunks.push(ExpandedChunk {
+                episode_id,
+                chunk_pos,
+                title: row.get(0)?,
+                content,
+                content_sha256,
+                event_time: row.get(2)?,
+                source_time_basis: row.get(3)?,
+                role: row.get(4)?,
+                revision: row.get(5)?,
+            });
+        }
+        result.has_more_after |= result.truncated;
+        result.completeness_status = if result.truncated
+            || !result.missing_chunk_positions.is_empty()
+            || !result.withdrawn_chunk_positions.is_empty()
+            || (req.chunk_end.is_none() && result.has_more_after)
+        {
+            "partial"
+        } else if result.chunks.is_empty() {
+            "not_found"
+        } else {
+            "complete"
+        }.into();
+        Ok(result)
+    }
+
     pub fn episode_status_by_prefix(
         &self,
         title_prefix: &str,
@@ -8398,7 +8606,7 @@ impl MemoryStore {
         corpus: Option<&str>,
         as_of: Option<&str>,
         strict_valid_time: bool,
-    ) -> Result<Vec<crate::completeness::PartialSourceSpan>> {
+    ) -> Result<crate::completeness::PartialDiagnostics> {
         let now_str = canonical_utc_rfc3339(Utc::now());
         let as_of_canon = as_of
             .filter(|s| !s.is_empty())
@@ -8408,7 +8616,7 @@ impl MemoryStore {
         let historical: i64 = if as_of_canon.is_some() { 1 } else { 0 };
         let strict_flag: i64 = if strict_valid_time { 1 } else { 0 };
 
-        let mut partials = Vec::new();
+        let mut partials = crate::completeness::PartialDiagnostics::default();
         let mut all_ep_ids: std::collections::BTreeSet<i64> =
             covered_fact_ids_by_ep.keys().copied().collect();
         for &eid in whole_episodes_selected {
@@ -8438,7 +8646,7 @@ impl MemoryStore {
                 let total = total_active.max(0) as usize;
                 let covered = covered_set.len();
                 if total > 1 && covered < total {
-                    partials.push(crate::completeness::PartialSourceSpan {
+                    partials.spans.push(crate::completeness::PartialSourceSpan {
                         container_id: format!("episode:{ep_id}"),
                         container_kind: "episode".to_string(),
                         retrieved_spans: covered.max(1),
@@ -8469,7 +8677,7 @@ impl MemoryStore {
                     ))
                 {
                     let mut sib_stmt = self.conn.prepare(
-                        "SELECT e.id
+                        "SELECT e.id, e.chunk_pos
                          FROM episodes e
                          WHERE e.layer = ?1
                            AND e.corpus = ?2
@@ -8480,23 +8688,26 @@ impl MemoryStore {
                          ORDER BY e.chunk_pos ASC, e.id ASC
                          LIMIT 512",
                     )?;
-                    let sib_ids: Vec<i64> = sib_stmt
-                        .query_map(params![elayer, ecorpus, sref_trimmed, ref_time], |r| r.get(0))?
+                    let siblings: Vec<(i64, i64)> = sib_stmt
+                        .query_map(params![elayer, ecorpus, sref_trimmed, ref_time], |r| Ok((r.get(0)?, r.get(1)?)))?
                         .collect::<std::result::Result<Vec<_>, _>>()?;
-                    if sib_ids.len() > 1 {
-                        let covered_sibs = sib_ids
-                            .iter()
-                            .filter(|sid| all_ep_ids.contains(sid))
-                            .count();
-                        if covered_sibs < sib_ids.len() {
-                            let anchor_ep = sib_ids[0];
-                            partials.push(crate::completeness::PartialSourceSpan {
-                                container_id: format!("source_episode_group:{anchor_ep}"),
-                                container_kind: "source_ref".to_string(),
-                                retrieved_spans: covered_sibs.max(1),
-                                total_spans: sib_ids.len(),
-                            });
+                    if siblings.len() > 1
+                        && let Some(&(_, start)) = siblings.iter().find(|(id, _)| !all_ep_ids.contains(id))
+                    {
+                        let container_id = format!("source_episode_group:{}", siblings[0].0);
+                        let last = siblings[siblings.len() - 1].1;
+                        if let Some(call) = crate::completeness::span_call(
+                            sref_trimmed, start, last, Some((&elayer, &ecorpus)),
+                        ) {
+                            partials.source_calls.insert(container_id.clone(), call);
                         }
+                        let covered = siblings.iter().filter(|(id, _)| all_ep_ids.contains(id)).count();
+                        partials.spans.push(crate::completeness::PartialSourceSpan {
+                            container_id,
+                            container_kind: "source_ref".to_string(),
+                            retrieved_spans: covered.max(1),
+                            total_spans: siblings.len(),
+                        });
                     }
                 }
             }

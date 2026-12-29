@@ -247,7 +247,7 @@ endpoints = []
 # llm_model = "qwen2.5:7b"
 
 # MCP tool catalog profile:
-#   "full" = all 18 tools (default)
+#   "full" = all tools (default)
 #   "lean" = 5 essential tools for smaller local LLMs
 mcp_profile = "full"
 

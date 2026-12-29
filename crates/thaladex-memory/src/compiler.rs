@@ -1271,13 +1271,22 @@ fn sanitize_item_text(text: &str, format: PackFormat) -> std::borrow::Cow<'_, st
     } else {
         text
     };
+    escape_body_markers(text, format == PackFormat::Markdown, format == PackFormat::Compact)
+}
+
+// MCP previews can be read as either Markdown or compact citations.
+pub(crate) fn sanitize_span_preview(text: &str) -> std::borrow::Cow<'_, str> {
+    escape_body_markers(text, true, true)
+}
+
+fn escape_body_markers(text: &str, markdown: bool, compact: bool) -> std::borrow::Cow<'_, str> {
     let needs_escape = |line: &str| {
         let trimmed = line.trim_start();
         trimmed.starts_with("[CURRENT")
             || trimmed.starts_with("[SUPERSEDED")
             || trimmed.starts_with("[INCOMPLETE_MEMORY")
-            || (format == PackFormat::Markdown && trimmed.starts_with("## ["))
-            || (format == PackFormat::Compact && starts_with_bracket_digits(trimmed))
+            || (markdown && trimmed.starts_with("## ["))
+            || (compact && starts_with_bracket_digits(trimmed))
     };
     let lines = text.split_inclusive(['\r', '\n', '\u{85}', '\u{2028}', '\u{2029}']);
     if !lines.clone().any(needs_escape) {
@@ -5749,16 +5758,15 @@ pub(crate) fn compile_context_with_build(
             }
         }
 
-        if let Ok(db_partials) = store.diagnose_partial_containers(
+        let db_partials = store.diagnose_partial_containers(
             &covered_fact_ids_by_ep,
             &whole_episodes_selected,
             layer,
             corpus,
             as_of,
             strict_valid_time,
-        ) {
-            partials.extend(db_partials);
-        }
+        ).unwrap_or_default();
+        partials.extend(db_partials.spans);
 
         let mut selected_vault_counts: std::collections::BTreeMap<String, usize> =
             std::collections::BTreeMap::new();
@@ -5813,10 +5821,11 @@ pub(crate) fn compile_context_with_build(
             }
         }
         response.completeness.finalize(!response.selected.is_empty());
-        crate::completeness::apply_actionable_recovery_hints(
+        crate::completeness::apply_scoped_recovery_hints(
             &mut response.completeness,
             response.token_budget,
             response.tokens_used,
+            &db_partials.source_calls,
         );
     }
 

@@ -44,6 +44,23 @@ fn tool_catalog(max_payload_bytes: usize) -> Value {
         json!({"name":"recent_changes","description":"List pages by modification time","inputSchema":{"type":"object","properties":{"limit":{"type":"integer","minimum":1,"maximum":100}},"additionalProperties":false}}),
         json!({"name":"append_log","description":"Append timestamped text under Notes/History; never overwrite existing bytes","inputSchema":{"type":"object","properties":{"path":{"type":"string"},"text":{"type":"string"}},"required":["path","text"],"additionalProperties":false}}),
         json!({
+            "name": "memory_expand_span",
+            "description": "Read an inclusive source chunk range, up to 32 chunks and 65536 content characters. Supply layer and corpus for shared references. Stops at a withdrawal. Full verbatim chunks and gaps are in structuredContent.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "source_ref": {"type": "string", "minLength": 1, "maxLength": memory::MAX_SOURCE_REF_CHARS},
+                    "chunk_start": {"type": "integer", "minimum": 0, "maximum": i64::MAX, "default": 0},
+                    "chunk_end": {"type": "integer", "minimum": 0, "maximum": i64::MAX, "description": "Inclusive, defaults to chunk_start + 31."},
+                    "layer": {"type": "string", "minLength": 1, "maxLength": memory::MAX_LABEL_CHARS},
+                    "corpus": {"type": "string", "minLength": 1, "maxLength": memory::MAX_LABEL_CHARS},
+                    "verify_sha256": {"type": "boolean", "default": true, "description": "Check stored content hashes when available."}
+                },
+                "required": ["source_ref"],
+                "additionalProperties": false
+            }
+        }),
+        json!({
             "name": "memory_add_episode",
             "description": "Record an episodic memory in a cognitive layer with pre-write secret redaction and optional LLM OpenIE fact extraction",
             "inputSchema": {
@@ -754,16 +771,15 @@ fn attach_memory_search(
                 &empty_joined,
             ),
         );
-        if let Ok(db_partials) = store.diagnose_partial_containers(
+        let db_partials = store.diagnose_partial_containers(
             &covered_by_ep,
             &whole_eps,
             layer,
             corpus,
             as_of,
             false,
-        ) {
-            completeness.partial_containers.extend(db_partials);
-        }
+        ).unwrap_or_default();
+        completeness.partial_containers.extend(db_partials.spans);
         if layer.is_some() || corpus.is_some() {
             let selected_texts: Vec<&str> =
                 in_mem_items.iter().map(|(_, _, _, txt, _, _, _)| txt.as_str()).collect();
@@ -796,10 +812,11 @@ fn attach_memory_search(
         }
         completeness.finalize(has_any_hits);
         let search_faux_budget = limit.saturating_mul(96).max(256);
-        crate::completeness::apply_actionable_recovery_hints(
+        crate::completeness::apply_scoped_recovery_hints(
             &mut completeness,
             search_faux_budget,
             0,
+            &db_partials.source_calls,
         );
 
         if (memory_used_vectors && obj.get("mode").and_then(Value::as_str) == Some("keyword-only"))
@@ -840,6 +857,10 @@ pub(crate) fn call_with_build(
         .unwrap_or(20)
         .clamp(1, 100) as usize;
     match name {
+        "memory_expand_span" => {
+            let req = serde_json::from_value(args.clone()).context("invalid expand_span arguments")?;
+            Ok(serde_json::to_value(MemoryStore::open(&config.state_root)?.expand_span(&req)?)?)
+        }
         "read_page" => {
             let path = string(args, "path")?;
             let text = String::from_utf8(index::read_bounded(
@@ -1263,6 +1284,28 @@ pub(crate) fn call_with_build(
     }
 }
 
+fn span_preview(value: &Value) -> String {
+    use std::fmt::Write;
+    let chunks = value["chunks"].as_array().expect("serialized span chunks");
+    let mut text = format!(
+        "Span {}. Returned {} of {} active chunks. Missing positions {}. Withdrawn positions {}.",
+        value["completeness_status"].as_str().unwrap_or_default(),
+        chunks.len(),
+        value["total_known_chunks"],
+        value["missing_chunk_positions"],
+        value["withdrawn_chunk_positions"],
+    );
+    for chunk in chunks {
+        let body = chunk["content"].as_str().unwrap_or_default();
+        let end = body.char_indices().nth(240).map_or(body.len(), |(i, _)| i);
+        let _ = write!(text, "\nChunk {}\n{}", chunk["chunk_pos"], compiler::sanitize_span_preview(&body[..end]));
+        if end < body.len() {
+            text.push_str("...");
+        }
+    }
+    text
+}
+
 pub fn dispatch(config: &Config, request: &Value) -> Option<Value> {
     let id = request.get("id")?.clone();
     let method = request.get("method").and_then(Value::as_str).unwrap_or("");
@@ -1280,6 +1323,10 @@ pub fn dispatch(config: &Config, request: &Value) -> Option<Value> {
                 &params["arguments"],
             );
             match outcome {
+                Ok(value) if params["name"] == "memory_expand_span" => {
+                    let preview = span_preview(&value);
+                    json!({"structuredContent":value,"content":[{"type":"text","text":preview}],"isError":false})
+                }
                 Ok(value) => {
                     json!({"content":[{"type":"text","text":value.to_string()}],"isError":false})
                 }

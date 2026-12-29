@@ -72,6 +72,14 @@ pub struct PartialSourceSpan {
     pub total_spans: usize,
 }
 
+/// Keep public container IDs stable and retain the scoped call only until
+/// finalize has deduplicated and bounded the partial containers.
+#[derive(Default)]
+pub(crate) struct PartialDiagnostics {
+    pub spans: Vec<PartialSourceSpan>,
+    pub source_calls: BTreeMap<String, String>,
+}
+
 /// Backward-compatible structured completeness diagnostic block attached to
 /// `/v1/context/compile`, `/v1/search`, and MCP compile/search responses.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -535,6 +543,52 @@ pub fn apply_actionable_recovery_hints(
     token_budget: usize,
     tokens_used: usize,
 ) {
+    apply_scoped_recovery_hints(report, token_budget, tokens_used, &BTreeMap::new());
+}
+
+pub(crate) fn apply_scoped_recovery_hints(
+    report: &mut CompletenessReport,
+    token_budget: usize,
+    tokens_used: usize,
+    source_calls: &BTreeMap<String, String>,
+) {
+    apply_base_recovery_hints(report, token_budget, tokens_used);
+    if let Some(hint) = &mut report.recovery_hint
+        && let Some(call) = report.partial_containers.iter()
+            .filter(|p| p.container_kind == "source_ref")
+            .find_map(|p| {
+                if let Some(call) = source_calls.get(&p.container_id) {
+                    return Some(call.clone());
+                }
+                // Direct callers can supply the source reference as the ID.
+                if p.container_id.starts_with("source_episode_group:") {
+                    return None;
+                }
+                span_call(&p.container_id, 0, p.total_spans.saturating_sub(1) as i64, None)
+            })
+    {
+        hint.push_str(&format!(" Retrieve omitted chunks with {call}."));
+    }
+}
+
+pub(crate) fn span_call(source: &str, start: i64, last: i64, scope: Option<(&str, &str)>) -> Option<String> {
+    if source.trim().is_empty()
+        || source.chars().count() > crate::memory::MAX_SOURCE_REF_CHARS
+        || source.chars().any(char::is_control)
+        || source.contains(['\u{2028}', '\u{2029}'])
+        || crate::redaction::check_secrets(source).is_err()
+    {
+        return None;
+    }
+    let source = serde_json::to_string(source).ok()?;
+    let end = last.min(start.saturating_add(crate::memory::MAX_SPAN_CHUNKS as i64 - 1));
+    let filters = scope.map_or_else(String::new, |(layer, corpus)| {
+        format!(", layer=\"{layer}\", corpus=\"{corpus}\"")
+    });
+    Some(format!("memory_expand_span(source_ref={source}, chunk_start={start}, chunk_end={end}{filters})"))
+}
+
+fn apply_base_recovery_hints(report: &mut CompletenessReport, token_budget: usize, tokens_used: usize) {
     let preserve_broaden_scope =
         report.recommended_action.as_deref() == Some("retry_broaden_scope");
 
