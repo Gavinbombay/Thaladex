@@ -11,7 +11,7 @@
 **Thaladex is a portable, single-binary, `#![forbid(unsafe_code)]` Rust memory engine (`v0.6.0`) built to make the AI resources you already have go further, without demanding bigger context windows, bigger GPUs, or extra LLM calls.** Its core memory engine requires `0 B` GPU VRAM (running locally on CPU or Intel NPU/iGPU; optional inference backends vary), delivers `0.224 ms` p50 compiled-context cache hits (`2.34 ms` warm p50 ANN at `1M` vectors), and works with both local models and MCP clients including Claude, Gemini, Codex, Cursor, and OpenCode. It combines Markdown/code vault indexing with SQLite-backed episodic and bi-temporal factual memory, hybrid lexical/vector retrieval with selective Stage-2 reranking (upgraded pure-Rust heuristic + companion [Cadence v2.0](https://github.com/Gavinbombay/Cadence)), multi-hop graph expansion, a token-budget context compiler, a tamper-evident SHA-256 audit ledger, and an embedded zero-CDN web explorer.
 
 
-> **v1.0.0 Candidate Status (`d15bca8`):** Cycle 9 qualification complete (`577` passed / `0` failed / `3` ignored, `LUNA_AUDIT_V10_FINAL: PASS` 0/0/0/0, native Rust `serve-proxy`, zero Python runtime deps, `MEMORY_SCHEMA_VERSION = 8`). Awaiting operator approval to merge/tag; see [CHANGELOG.md](CHANGELOG.md) and [BENCHMARKS.md](BENCHMARKS.md).
+> **v1.0.0 Candidate Status (`d15bca8`):** Cycle 9 qualification complete (`577` passed / `0` failed / `3` ignored, `LUNA_AUDIT_V10_FINAL: PASS` 0/0/0/0/0, native Rust `serve-proxy`, zero Python runtime deps, `MEMORY_SCHEMA_VERSION = 8`). Awaiting operator approval to merge/tag; see [CHANGELOG.md](CHANGELOG.md) and [BENCHMARKS.md](BENCHMARKS.md).
 
 ### 3-Command Quickstart
 

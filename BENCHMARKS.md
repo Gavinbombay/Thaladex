@@ -528,18 +528,23 @@ Same LoCoMo (`conv-26`, 93 QA including 20 Cat 5 Adversarial) and LongMemEval (`
 
 ## 2.0-v1.0 Cycle 9 Qualification Summary (`d15bca8`, binary `bea490fecb...`)
 
-All Cycle 9 runs used frozen `v0.6.0` (`10a1b2f7cc11`) vs `release/v1.0.0-candidate` (`d15bca8`, SHA-256 `bea490fecb34fa94417c700e4c8ab2a32558c0ffc3dc8484e5f840c3293b58da`) with identical Echo `Qwen3-30B-A3B-Instruct-2507-Q4_K_M` reader and judge (`seed=42`, `temp=0.0`, Empty-KV double-erase) and `$0.00` cloud spend.
+Candidate binary for all Cycle 9 lanes: `release/v1.0.0-candidate` (`d15bca8`, SHA-256 `bea490fecb34fa94417c700e4c8ab2a32558c0ffc3dc8484e5f840c3293b58da`). Per-lane baseline and model matrix (local-only execution, `$0.00` cloud spend asserted with no external billing ledger attached):
+- `C9-L1` & `Q08`: frozen `v0.6.0` (`10a1b2f7cc11`) vs `bea490fecb`, Echo `qwen3-30b-instruct-q4km` reader & judge (`seed=42`, `temp=0.0`, Empty-KV double-erase).
+- `P01`: `c6_cand` (`a6ec264a`) vs `bea490fecb`, Echo `qwen3-30b-instruct-q4km`.
+- `32K` `N02` & `V02`: `c6_cand` (`a6ec264a`) vs `bea490fecb`, Echo `qwen3-30b-instruct-iq2xxs` at `ctx_size=32768`.
+- `C9-L2`: `Qwen3-8B` (`Q8_0`, `Q4_K_M`) and `Qwen3-30B-A3B` (`UD-IQ2_XXS`, `Q4_K_M`) answering models, pinned `qwen3-30b-instruct-q4km` judge.
+- `C9-L3`: native Rust proxy (`bea490fecb`) vs legacy Python proxy with benchmark-only authenticated withdrawal adapter.
 
 ### Clean Event-Time Traditional Benchmarks (`529` items, 0 fake `January 1, 2026` notes)
 
 | Profile | Benchmark | v0.6.0 | v1.0 | Delta (pp) | F->P / P->F | McNemar p | Tokens (v0.6.0 -> v1.0) |
 | --- | --- | --- | --- | ---: | --- | ---: | --- |
-| `combined` | LoCoMo-93 | 65/93 (69.89%) | 64/93 (68.82%) | -1.08 | 2 / 3 | 1.000 | 406,397 -> 409,322 (QA) |
-| `combined` | LongMemEval-60 | 35/60 (58.33%) | 33/60 (55.00%) | -3.33 | 0 / 2 | 0.500 | 406,397 -> 409,322 (QA) |
+| `combined` | LoCoMo-93 | 65/93 (69.89%) | 64/93 (68.82%) | -1.08 | 2 / 3 | 1.000 | 216,400 -> 219,057 (pooled QA 406,397 -> 409,322) |
+| `combined` | LongMemEval-60 | 35/60 (58.33%) | 33/60 (55.00%) | -3.33 | 0 / 2 | 0.500 | 189,997 -> 190,265 (pooled QA 406,397 -> 409,322) |
 | `combined` | CL-Bench-27 (376) | 289/376 (76.86%) | 291/376 (77.39%) | +0.53 | 7 / 5 | 0.774 | 108,280 -> 107,045 |
 | `combined` | Pooled (529) | 389/529 (73.53%) | 388/529 (73.35%) | -0.19 | 9 / 10 | 1.000 | 514,677 -> 516,367 |
-| `rust_only` | LoCoMo-93 | 62/93 (66.67%) | 62/93 (66.67%) | +0.00 | 2 / 2 | 1.000 | 405,211 -> 408,556 (QA) |
-| `rust_only` | LongMemEval-60 | 35/60 (58.33%) | 36/60 (60.00%) | +1.67 | 1 / 0 | 1.000 | 405,211 -> 408,556 (QA) |
+| `rust_only` | LoCoMo-93 | 62/93 (66.67%) | 62/93 (66.67%) | +0.00 | 2 / 2 | 1.000 | 217,194 -> 219,802 (pooled QA 405,211 -> 408,556) |
+| `rust_only` | LongMemEval-60 | 35/60 (58.33%) | 36/60 (60.00%) | +1.67 | 1 / 0 | 1.000 | 188,017 -> 188,754 (pooled QA 405,211 -> 408,556) |
 | `rust_only` | CL-Bench-27 (376) | 268/376 (71.28%) | 273/376 (72.61%) | +1.33 | 5 / 0 | 0.0625 | 108,875 -> 107,708 |
 | `rust_only` | Pooled (529) | 365/529 (69.00%) | 371/529 (70.13%) | +1.13 | 8 / 2 | 0.109 | 514,086 -> 516,264 |
 
@@ -555,6 +560,6 @@ Cold start `11.29` vs `145.21 ms` (`12.9x`), steady/peak RSS `12.11/18.87` vs `5
 
 ### Final-Binary Agent Showcases (`bea490fecb...`)
 
-- `Q08`: `v0.6.0` `0/2` (`3` calls, `9,455` tok) -> `v1.0` `2/2` (`1` call, `3,723` tok, `-60.6%` tokens, `ENGINE_ATTRIBUTABLE`).
-- `P01`: `C6` `1/5` (`6` calls, `30,759` tok) -> `v1.0` `5/5` (`3` calls, `14,777` tok, `-52.0%` tokens, `ENGINE_ATTRIBUTABLE`).
-- `N02` (`32K`, `UD-IQ2_XXS`): `C6` `0/4` (`94,389` tok, `err=1`) -> `v1.0` `2/4` (`26,203` tok, `err=0`, `-72.2%` tokens, `ENGINE_ATTRIBUTABLE`). `V02` baseline overflowed `32K` at `39,354` tokens.
+- `Q08` (`PARTIAL_RUN`, `10a1b2f7` vs `bea490fecb`, NCs included): `v0.6.0` `0/2` (`3` calls, `9,455` tok) -> `v1.0` `2/2` (`1` call, `3,723` tok, `-60.6%` tokens, rollup `TARGETED_GUARDRAIL_IMPROVEMENT` / `ENGINE_IMPROVEMENT`).
+- `P01` (`PARTIAL_RUN`, `c6_cand` `a6ec264a` vs `bea490fecb`, 1-scenario slice): `C6` `1/5` (`6` calls, `30,759` tok) -> `v1.0` `5/5` (`3` calls, `14,777` tok, `-52.0%` tokens, `4` `ENGINE_ATTRIBUTABLE` `F->P` flips; summary rollup reports `REGRESSION_OR_OVERCAUTION` / `NC_OK is false` / `ENGINE_REGRESSION` because NCs were omitted).
+- `N02` (`PARTIAL_RUN`, `32K`, `UD-IQ2_XXS`, `a6ec264a` vs `bea490fecb`, 1-scenario slice): `C6` `0/4` (`94,389` tok, `err=1`) -> `v1.0` `2/4` (`26,203` tok, `err=0`, `-72.2%` tokens, `memory_expand_span` called twice on chunks 5 and 8, `2` `ENGINE_ATTRIBUTABLE` `F->P` flips; summary rollup reports `REGRESSION_OR_OVERCAUTION` / `NC_OK is false` / `ENGINE_REGRESSION` because NCs were omitted). `V02` baseline overflowed `32K` at `39,354` tokens.
