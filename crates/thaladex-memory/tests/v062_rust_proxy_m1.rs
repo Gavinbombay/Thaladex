@@ -184,6 +184,10 @@ fn health_reports_native_rust_proxy_mode() {
     let (status, body) = http_get_json(px_port, "/health");
     assert_eq!(status, 200);
     assert_eq!(body["mode"], "native-rust-proxy");
+    assert!(body.get("tombstone_epoch").is_none());
+    assert!(body.get("store_gen").is_none());
+    let (status, body) = http_get_json(px_port, "/v1/proxy/status");
+    assert_eq!(status, 200);
     assert!(body.get("tombstone_epoch").is_some());
     assert!(body.get("store_gen").is_some());
 }
@@ -258,8 +262,8 @@ fn withdraw_returns_fast_while_upstream_stalled() {
     let cfg = test_config(dir.path(), up_port);
     let (px_port, _join) = start_proxy_server(cfg, up_port);
 
-    let (_, health_before) = http_get_json(px_port, "/health");
-    let epoch_before = health_before["tombstone_epoch"].as_u64().unwrap();
+    let (_, status_before) = http_get_json(px_port, "/v1/proxy/status");
+    let epoch_before = status_before["tombstone_epoch"].as_u64().unwrap();
 
     let chat_port = px_port;
     let chat = thread::spawn(move || {
@@ -285,9 +289,9 @@ fn withdraw_returns_fast_while_upstream_stalled() {
     );
   eprintln!("measured_stalled_upstream_withdraw_ms={withdraw_ms:.3}");
 
-    let (_, health_after) = http_get_json(px_port, "/health");
+    let (_, status_after) = http_get_json(px_port, "/v1/proxy/status");
     assert!(
-        health_after["tombstone_epoch"].as_u64().unwrap() > epoch_before,
+        status_after["tombstone_epoch"].as_u64().unwrap() > epoch_before,
         "tombstone_epoch should increase after withdraw"
     );
 

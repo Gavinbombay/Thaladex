@@ -184,9 +184,24 @@ async fn health(State(state): State<AppState>) -> Json<Value> {
         "uptime": state.started.elapsed().as_secs(),
         "version": PROXY_VERSION,
         "mode": "native-rust-proxy",
+    }))
+}
+
+async fn proxy_status(State(state): State<AppState>, headers: HeaderMap) -> Response {
+    if let Err(code) = validate_loopback_headers(&headers)
+        .and_then(|_| check_bearer_auth(&headers, state.proxy.auth_token.as_deref()))
+    {
+        return generic_error(code);
+    }
+    Json(json!({
+        "ok": true,
+        "uptime": state.started.elapsed().as_secs(),
+        "version": PROXY_VERSION,
+        "mode": "native-rust-proxy",
         "tombstone_epoch": state.session.tombstone_epoch(),
         "store_gen": state.session.store_gen(),
     }))
+    .into_response()
 }
 
 async fn models(State(state): State<AppState>, headers: HeaderMap) -> Response {
@@ -703,6 +718,7 @@ pub fn router(
     };
     Ok(Router::new()
         .route("/health", get(health))
+        .route("/v1/proxy/status", get(proxy_status))
         .route("/v1/models", get(models))
         .route("/v1/chat/completions", post(chat_completions))
         .route("/v1/memory/withdraw", post(memory_withdraw))

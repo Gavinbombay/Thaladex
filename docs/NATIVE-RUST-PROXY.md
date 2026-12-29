@@ -12,7 +12,7 @@ thaladex-memory configs/v10-proxy.toml serve-proxy
 
 For systemd, install the binary at `/usr/local/bin/thaladex-memory`, copy `deploy/thaladex-proxy.toml.example` to `/etc/thaladex-memory/thaladex-proxy.toml` (root:thaladex-memory, 0640) and use `deploy/thaladex-context-proxy.service`. Provision the thaladex-memory user and group and create the private directory `/var/lib/thaladex-context-proxy` and its `vault` subdirectory owned by that account with mode 0700 before starting. The vault may be empty. The process builds its index at startup. Use one proxy owner per state directory. Back up the state, payloads and checkpoint together. Python owner checkpoints have a different format. Do not substitute them or assume legacy withdrawals have migrated.
 
-The example listens on `127.0.0.1:18641`. Check `GET /health` for local readiness. This does not probe the chat server. Set `proxy.auth_token` for bearer authentication on chat, model discovery and withdrawal if local callers are untrusted. Health is public. The incoming bearer token is stripped. Set top-level `llm_api_key_env` to the name of an environment variable for a separate upstream key.
+The example listens on `127.0.0.1:18641`. Check `GET /health` for local readiness (`ok`, `uptime`, `version`, `mode` only). This does not probe the chat server. Set `proxy.auth_token` for bearer authentication on chat, model discovery, withdrawal, and `GET /v1/proxy/status` when local callers are untrusted. `GET /v1/proxy/status` always requires loopback `Host` / `Origin` checks (same as other JSON routes) and returns internal `tombstone_epoch` and `store_gen` when authorized. `GET /health` stays public and never exposes those counters. The incoming bearer token is stripped before upstream forwarding. Set top-level `llm_api_key_env` to the name of an environment variable for a separate upstream key.
 
 ## Parity matrix
 
@@ -28,7 +28,7 @@ The example listens on `127.0.0.1:18641`. Check `GET /health` for local readines
 | Compaction | Conversation projection, tail and archive | Archive displaced user, assistant and tool text via MemoryStore::ingest_batch before scoped compilation. Preserve system and developer messages, latest query and recent tail including tool call boundaries. Short turns pass through without history ingestion. |
 | Large outputs | Archive and substitute a compact reference | Large assistant and tool strings use in-process store_payload. Expand the returned blob reference with memory_expand_span in the same store and scope. No child process. |
 | Isolation | Session identity and scoped events | Request-local layer and corpus filters on compilation, history, replies and offload. Scoped withdrawal headers supported. No shared conversation buffer. |
-| Utility routes | Generic GET forwarding | GET /v1/models on the same pinned origin and local GET /health with ok, version, mode, uptime in seconds, store_gen and tombstone_epoch. Other paths return 404. |
+| Utility routes | Generic GET forwarding | GET /v1/models on the same pinned origin, public GET /health (ok, version, mode, uptime only), and authenticated GET /v1/proxy/status (adds store_gen and tombstone_epoch). Other paths return 404. |
 
 ### Scope and limits
 

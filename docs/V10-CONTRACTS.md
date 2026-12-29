@@ -22,7 +22,18 @@ thaladex-memory <CONFIG_PATH> serve-proxy
 
 `serve` runs MCP stdio with periodic background index refresh. `serve-http` rebuilds the index once then serves the Axum HTTP + viewer stack on the configured loopback `bind` address. `serve-proxy` requires a `[proxy]` table in the config and runs the native Rust context proxy.
 
-## HTTP API (loopback bind enforced at config validation)
+## HTTP API (`serve-proxy`, loopback bind enforced at config validation)
+
+| Method | Path | Purpose |
+| :--- | :--- | :--- |
+| GET | `/health` | Public liveness (`ok`, `uptime`, `version`, `mode`; no internal counters) |
+| GET | `/v1/proxy/status` | Loopback headers required; bearer auth when `proxy.auth_token` is set; returns `tombstone_epoch` and `store_gen` |
+| GET | `/v1/models` | Pinned upstream model list (loopback headers + optional bearer) |
+| POST | `/v1/chat/completions` | Context proxy chat (loopback headers + optional bearer) |
+| POST | `/v1/memory/withdraw` | Scoped withdrawal alias |
+| POST | `/v1/memory/withdraw_source` | Scoped withdrawal |
+
+## HTTP API (`serve-http`, loopback bind enforced at config validation)
 
 | Method | Path | Purpose |
 | :--- | :--- | :--- |

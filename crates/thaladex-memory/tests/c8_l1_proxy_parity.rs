@@ -56,7 +56,7 @@ async fn serve(app: Router) -> String {
     url
 }
 impl Fixture {
-    async fn new() -> Self {
+    async fn new(auth_token: Option<&str>) -> Self {
         let release = Arc::new(Notify::new());
         let gate = release.clone();
         let chat = move |headers: HeaderMap, Json(body): Json<Value>| {
@@ -103,6 +103,9 @@ impl Fixture {
         cfg.oversized_payload_bytes = 512;
         let p = cfg.proxy.as_mut().unwrap();
         p.upstream_url = Some(url.clone());
+        if let Some(token) = auth_token {
+            p.auth_token = Some(token.into());
+        }
         p.ctx_size = 1024;
         p.tail_msgs = 1;
         cfg.proxy_reader.as_mut().unwrap().thinking =
@@ -150,6 +153,16 @@ impl Fixture {
             .await
             .unwrap()
     }
+    async fn proxy_status(&self, auth: Option<&str>) -> (reqwest::StatusCode, Value) {
+        let mut req = self.client.get(format!("{}/v1/proxy/status", self.base));
+        if let Some(token) = auth {
+            req = req.header("Authorization", format!("Bearer {token}"));
+        }
+        let resp = req.send().await.unwrap();
+        let status = resp.status();
+        let body: Value = resp.json().await.unwrap_or(json!({}));
+        (status, body)
+    }
     fn texts(&self, layer: &str, corpus: &str) -> Vec<String> {
         self.session
             .with_store(|s| s.list_episodes(Some(layer), Some(corpus), 50))
@@ -162,11 +175,18 @@ impl Fixture {
 
 #[tokio::test]
 async fn incremental_sse_withdrawal_and_health() {
-    let f = Fixture::new().await;
+    let f = Fixture::new(None).await;
     let health = f.health().await;
     assert_eq!(health["mode"], "native-rust-proxy");
+    assert!(health.get("tombstone_epoch").is_none());
+    assert!(health.get("store_gen").is_none());
+    for k in ["uptime", "ok", "version"] {
+        assert!(health.get(k).is_some());
+    }
+    let (status, status_body) = f.proxy_status(None).await;
+    assert_eq!(status, 200);
     for k in ["uptime", "tombstone_epoch", "store_gen"] {
-        assert!(health[k].is_u64())
+        assert!(status_body[k].is_u64())
     }
     for route in ["withdraw", "withdraw_source", ""] {
         let mut response = f
@@ -191,12 +211,31 @@ async fn incremental_sse_withdrawal_and_health() {
         assert_eq!(response.text().await.unwrap(), END);
     }
     assert_eq!(f.texts("agent_memory", "task"), ["streamed"]);
-    assert!(f.health().await["tombstone_epoch"].as_u64().unwrap() >= 2);
+    let (_, after) = f.proxy_status(None).await;
+    assert!(after["tombstone_epoch"].as_u64().unwrap() >= 2);
+}
+
+#[tokio::test]
+async fn proxy_status_requires_bearer_when_auth_token_configured() {
+    const TOKEN: &str = "c8-l1-proxy-status-test-token";
+    let f = Fixture::new(Some(TOKEN)).await;
+    for auth in [None, Some("wrong-token")] {
+        let (status, _) = f.proxy_status(auth).await;
+        assert_eq!(
+            status,
+            reqwest::StatusCode::UNAUTHORIZED,
+            "expected 401 for auth={auth:?}"
+        );
+    }
+    let (status, body) = f.proxy_status(Some(TOKEN)).await;
+    assert_eq!(status, 200);
+    assert!(body["tombstone_epoch"].is_u64());
+    assert!(body["store_gen"].is_u64());
 }
 
 #[tokio::test]
 async fn adaptive_budget_history_and_reader_overrides() {
-    let f = Fixture::new().await;
+    let f = Fixture::new(None).await;
     let mut body = json!({"reader_profile":"small","reader_model":"local","max_completion_tokens":600,"messages":[
         {"role":"system","content":"Keep this instruction"},
         {"role":"user","content":"The orchid color is violet."},
@@ -239,7 +278,7 @@ async fn adaptive_budget_history_and_reader_overrides() {
 
 #[tokio::test]
 async fn tool_pointer_expands_in_process() {
-    let f = Fixture::new().await;
+    let f = Fixture::new(None).await;
     let text = "tool output ".repeat(100);
     let r: Value = f
         .chat(json!({"messages":[{"role":"tool","content":text}]}))
@@ -273,7 +312,7 @@ async fn tool_pointer_expands_in_process() {
 
 #[tokio::test]
 async fn concurrent_scoped_capture_and_retrieval() {
-    let f = Fixture::new().await;
+    let f = Fixture::new(None).await;
     let run = |i: usize, compile: bool| {
         let mut messages = vec![json!({"role":"user","content":"orchid color"})];
         if compile {
@@ -319,7 +358,7 @@ async fn concurrent_scoped_capture_and_retrieval() {
 
 #[tokio::test]
 async fn models_uses_pinned_upstream() {
-    let f = Fixture::new().await;
+    let f = Fixture::new(None).await;
     let r: Value = f
         .client
         .get(format!("{}/v1/models", f.base))
