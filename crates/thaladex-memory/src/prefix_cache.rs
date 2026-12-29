@@ -200,7 +200,7 @@ pub fn canonical_stable_prefix_bytes(store: &MemoryStore, corpus: Option<&str>) 
     Ok(lines.concat().into_bytes())
 }
 
-/// Count withdrawn episodes and event tombstones in `(layer, corpus)` scope.
+/// Count withdrawn episodes, retracted facts, and source tombstones in `(layer, corpus)` scope.
 pub fn scope_live_tombstone_count(
     store: &MemoryStore,
     layer: Option<&str>,
@@ -209,22 +209,31 @@ pub fn scope_live_tombstone_count(
     store
         .connection()
         .query_row(
-            "SELECT COUNT(*) FROM episodes e
-              WHERE (?1 IS NULL OR e.layer = ?1)
-                AND (?2 IS NULL OR e.corpus = ?2)
-                AND (
-                  EXISTS (
-                    SELECT 1 FROM v06_sources s
-                     WHERE s.episode_id = e.id AND s.withdrawn = 1
-                  )
-                  OR (
-                    e.producer_id IS NOT NULL AND e.event_id IS NOT NULL
-                    AND EXISTS (
-                      SELECT 1 FROM event_tombstones t
-                       WHERE t.producer_id = e.producer_id AND t.event_id = e.event_id
+            "SELECT
+              (SELECT COUNT(*) FROM episodes e
+                WHERE (?1 IS NULL OR e.layer = ?1)
+                  AND (?2 IS NULL OR e.corpus = ?2)
+                  AND (
+                    EXISTS (
+                      SELECT 1 FROM v06_sources s
+                       WHERE s.episode_id = e.id AND s.withdrawn = 1
                     )
-                  )
-                )",
+                    OR (
+                      e.producer_id IS NOT NULL AND e.event_id IS NOT NULL
+                      AND EXISTS (
+                        SELECT 1 FROM event_tombstones t
+                         WHERE t.producer_id = e.producer_id AND t.event_id = e.event_id
+                      )
+                    )
+                  ))
+              + (SELECT COUNT(*) FROM facts f
+                  INNER JOIN episodes e ON e.id = f.episode_id
+                 WHERE (?1 IS NULL OR e.layer = ?1)
+                   AND (?2 IS NULL OR e.corpus = ?2)
+                   AND f.status = 'retracted')
+              + (SELECT COUNT(*) FROM source_ref_tombstones st
+                 WHERE (?1 IS NULL OR st.scope_layer = ?1 OR st.scope_layer = '')
+                   AND (?2 IS NULL OR st.scope_corpus = ?2 OR st.scope_corpus = ''))",
             rusqlite::params![layer, corpus],
             |r| r.get(0),
         )

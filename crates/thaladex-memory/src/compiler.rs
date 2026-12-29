@@ -1122,6 +1122,8 @@ pub struct PackOptions {
     pub provenance: HashMap<String, ItemProvenance>,
     /// Optional explicit `as_of` timestamp for historical vs current supersession handling.
     pub as_of: Option<String>,
+    /// When true (adaptive budgeting), do not raise the pack budget to [`MIN_TOKEN_BUDGET`].
+    pub allow_sub_min_token_budget: bool,
 }
 
 /// Trusted provenance metadata read strictly from SQLite columns (never inferred from prose).
@@ -2915,7 +2917,11 @@ pub fn compile_candidates_with_options(
     let min_items = opts.min_items.unwrap_or(DEFAULT_MIN_ITEMS);
     let effective_lp_mode =
         resolve_length_penalty_mode(opts.length_penalty_mode.unwrap_or_default(), query);
-    let budget = token_budget.clamp(MIN_TOKEN_BUDGET, MAX_TOKEN_BUDGET);
+    let budget = if opts.allow_sub_min_token_budget {
+        token_budget.min(MAX_TOKEN_BUDGET)
+    } else {
+        token_budget.clamp(MIN_TOKEN_BUDGET, MAX_TOKEN_BUDGET)
+    };
     let lambda = if diversity_lambda.is_finite() {
         diversity_lambda.clamp(0.0, 1.0)
     } else {
@@ -5256,6 +5262,7 @@ pub(crate) fn compile_context_with_build(
         item_token_counts: req.item_token_counts.clone(),
         provenance: item_provenance.clone(),
         as_of: as_of.map(ToString::to_string),
+        allow_sub_min_token_budget: req.adaptive_budget,
     };
 
     let adaptive_decision = if req.adaptive_budget || req.context_window_tokens.is_some() {
@@ -5288,9 +5295,7 @@ pub(crate) fn compile_context_with_build(
 
     let compile_token_budget = if let Some(ref decision) = adaptive_decision {
         if req.adaptive_budget {
-            decision
-                .effective_budget
-                .clamp(MIN_TOKEN_BUDGET, MAX_TOKEN_BUDGET)
+            decision.effective_budget.min(MAX_TOKEN_BUDGET)
         } else {
             req.token_budget
         }

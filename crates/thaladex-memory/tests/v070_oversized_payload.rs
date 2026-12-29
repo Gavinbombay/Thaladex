@@ -718,18 +718,19 @@ fn stdio_rejects_oversized_search_with_embedded_store_payload_name() {
         r#"{{"jsonrpc":"2.0","id":8,"method":"tools/call","params":{{"name":"memory_store_payload","name":"search","arguments":{{"query":"{padding}"}}}}}}"#
     );
     assert!(line.len() > MCP_LIMIT);
-    assert!(mcp::stdio_line_qualifies_for_payload_body(
-        line.as_bytes().get(..1_048_577).unwrap_or(line.as_bytes())
-    ));
     let request: Value = serde_json::from_str(&line).unwrap();
     assert_eq!(request["params"]["name"], "search");
+    let header_len = line.find(r#""arguments""#).unwrap().saturating_add(64);
+    assert!(mcp::stdio_extended_read_must_abort(
+        line.as_bytes().get(..header_len).unwrap()
+    ));
+    assert!(!mcp::stdio_line_qualifies_for_payload_body(
+        line.as_bytes().get(..header_len).unwrap()
+    ));
     let mut child = spawn_stdio(&file);
     writeln!(child.stdin.take().unwrap(), "{line}").unwrap();
     let output = child.wait_with_output().unwrap();
-    assert!(output.status.success());
-    let stdout = String::from_utf8(output.stdout).unwrap();
-    let response: Value = serde_json::from_str(stdout.lines().next().unwrap()).unwrap();
-    assert_eq!(response["error"]["message"], "line exceeds maximum size");
+    assert!(!output.status.success());
     let store = MemoryStore::open(&cfg.state_root).unwrap();
     let count: i64 = store
         .connection()
@@ -748,13 +749,42 @@ fn stdio_rejects_oversized_memory_compile_context_with_embedded_store_payload_na
         r#"{{"jsonrpc":"2.0","id":10,"method":"tools/call","params":{{"name":"memory_store_payload","name":"memory_compile_context","arguments":{{"query":"{padding}","token_budget":512}}}}}}"#
     );
     assert!(line.len() > MCP_LIMIT);
+    let header_len = line.find(r#""arguments""#).unwrap().saturating_add(64);
+    assert!(mcp::stdio_extended_read_must_abort(
+        line.as_bytes().get(..header_len).unwrap()
+    ));
+    assert!(!mcp::stdio_line_qualifies_for_payload_body(
+        line.as_bytes().get(..header_len).unwrap()
+    ));
     let mut child = spawn_stdio(&file);
     writeln!(child.stdin.take().unwrap(), "{line}").unwrap();
     let output = child.wait_with_output().unwrap();
-    assert!(output.status.success());
-    let stdout = String::from_utf8(output.stdout).unwrap();
-    let response: Value = serde_json::from_str(stdout.lines().next().unwrap()).unwrap();
-    assert_eq!(response["error"]["message"], "line exceeds maximum size");
+    assert!(!output.status.success());
+}
+
+#[test]
+fn stdio_rejects_nested_arguments_name_bait_without_extended_read() {
+    const MCP_LIMIT: usize = 1_048_576;
+    let dir = tempdir().unwrap();
+    let (cfg, file) = write_stdio_config(&dir);
+    let bait_tail = "z".repeat(8 * 1024 * 1024);
+    let line = format!(
+        r#"{{"jsonrpc":"2.0","id":21,"method":"tools/call","params":{{"name":"search","arguments":{{"name":"memory_store_payload","query":"{bait_tail}"}}}}}}"#
+    );
+    assert!(line.len() > MCP_LIMIT);
+    let header_len = line.find(r#""arguments""#).unwrap().saturating_add(80);
+    assert!(
+        mcp::stdio_extended_read_must_abort(line.as_bytes().get(..header_len).unwrap()),
+        "params.name=search must abort before buffering nested arguments.name bait"
+    );
+    assert!(!mcp::stdio_line_qualifies_for_payload_body(
+        line.as_bytes().get(..header_len).unwrap()
+    ));
+    let mut child = spawn_stdio(&file);
+    writeln!(child.stdin.take().unwrap(), "{line}").unwrap();
+    let output = child.wait_with_output().unwrap();
+    assert!(!output.status.success());
+    let _ = cfg;
 }
 
 #[test]

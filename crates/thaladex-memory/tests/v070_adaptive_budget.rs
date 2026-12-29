@@ -325,6 +325,57 @@ fn compile_adaptive_round_trip_and_http_mcp_accept_params() {
 }
 
 #[test]
+fn adaptive_evidence_ceiling_16_never_raises_token_budget_above_16() {
+    let tmp = TempDir::new().unwrap();
+    let cfg = test_config(&tmp);
+    seed_adaptive_corpus(&cfg);
+    let resp = compile_context(
+        &cfg,
+        &CompileRequest {
+            query: "adaptive budgeting alpha beta gamma".to_string(),
+            layer: Some("project".to_string()),
+            corpus: Some("adp_budget".to_string()),
+            token_budget: 64,
+            adaptive_budget: true,
+            context_window_tokens: Some(8192),
+            evidence_budget_ceiling: Some(16),
+            include_vault: false,
+            include_core_blocks: false,
+            expand_neighbors: false,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert!(resp.token_budget <= 16);
+}
+
+#[test]
+fn adaptive_tiny_ctx_publishes_zero_token_budget_not_floor_64() {
+    let tmp = TempDir::new().unwrap();
+    let cfg = test_config(&tmp);
+    seed_adaptive_corpus(&cfg);
+    let resp = compile_context(
+        &cfg,
+        &CompileRequest {
+            query: "adaptive budgeting alpha beta gamma".to_string(),
+            layer: Some("project".to_string()),
+            corpus: Some("adp_budget".to_string()),
+            token_budget: 64,
+            adaptive_budget: true,
+            context_window_tokens: Some(8),
+            used_prompt_tokens: Some(4),
+            generation_reserve: Some(4),
+            include_vault: false,
+            include_core_blocks: false,
+            expand_neighbors: false,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(resp.token_budget, 0);
+}
+
+#[test]
 fn adaptive_decision_serializes_expected_fields() {
     let d = AdaptiveBudgetDecision {
         adaptive_budget_applied: true,

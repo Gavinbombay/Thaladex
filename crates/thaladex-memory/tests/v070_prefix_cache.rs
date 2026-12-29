@@ -234,6 +234,50 @@ fn withdrawal_invalidates_pack_and_excludes_content_from_layout() {
 }
 
 #[test]
+fn fact_retraction_bumps_tombstone_count_and_changes_pack_sha256() {
+    let (_dir, cfg, store) = fixture();
+    let ep = store
+        .add_episode(&NewEpisode {
+            layer: "project".into(),
+            corpus: "demo".into(),
+            title: "Retract".into(),
+            content: "episode shell for retraction".into(),
+            source: "test".into(),
+        })
+        .unwrap();
+    store
+        .add_fact(&NewFact {
+            episode_id: ep.id,
+            statement: "RETRACT_ME_FACT lives in prefix cache layout.".into(),
+            confidence: 0.9,
+            ..Default::default()
+        })
+        .unwrap();
+    let before = compile(&cfg, &store, "RETRACT_ME_FACT", true);
+    let fp_before = before.fingerprint.clone().unwrap();
+    assert_eq!(fp_before.tombstone_count, 0);
+    assert!(before.compiled_text.contains("RETRACT_ME_FACT"));
+    store
+        .connection()
+        .execute(
+            "UPDATE facts SET status = 'retracted' WHERE statement LIKE 'RETRACT_ME_FACT%'",
+            [],
+        )
+        .unwrap();
+    let after = compile(&cfg, &store, "RETRACT_ME_FACT", true);
+    let fp_after = after.fingerprint.clone().unwrap();
+    assert!(fp_after.tombstone_count > fp_before.tombstone_count);
+    assert_ne!(fp_before.pack_sha256, fp_after.pack_sha256);
+    let layout = format!(
+        "{}{}",
+        after.prefix_text.as_deref().unwrap_or(""),
+        after.dynamic_text.as_deref().unwrap_or("")
+    );
+    assert!(!layout.contains("RETRACT_ME_FACT"));
+    assert!(!after.compiled_text.contains("RETRACT_ME_FACT"));
+}
+
+#[test]
 fn superseded_fact_invalidates_pack_fingerprint() {
     let (_dir, cfg, store) = fixture();
     let ep = store

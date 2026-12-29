@@ -66,6 +66,75 @@ fn read_json_string_value(buf: &[u8], value_quote: usize) -> Option<&[u8]> {
     Some(&buf[value_quote + 1..end])
 }
 
+fn literal_json_key(raw: &[u8], expected: &[u8]) -> bool {
+  raw == expected && !raw.contains(&b'\\')
+}
+
+fn decode_json_string_value(raw: &[u8]) -> Option<Vec<u8>> {
+    if !raw.contains(&b'\\') {
+        return Some(raw.to_vec());
+    }
+    let mut out = Vec::with_capacity(raw.len());
+    let mut idx = 0usize;
+    while idx < raw.len() {
+        let byte = raw[idx];
+        if byte != b'\\' {
+            out.push(byte);
+            idx += 1;
+            continue;
+        }
+        idx += 1;
+        if idx >= raw.len() {
+            return None;
+        }
+        match raw[idx] {
+            b'"' | b'\\' | b'/' => out.push(raw[idx]),
+            b'b' => out.push(0x08),
+            b'f' => out.push(0x0c),
+            b'n' => out.push(b'\n'),
+            b'r' => out.push(b'\r'),
+            b't' => out.push(b'\t'),
+            b'u' => {
+                if idx + 4 >= raw.len() {
+                    return None;
+                }
+                let hex = std::str::from_utf8(&raw[idx + 1..idx + 5]).ok()?;
+                let code = u16::from_str_radix(hex, 16).ok()?;
+                let ch = char::from_u32(u32::from(code))?;
+                let mut enc = [0u8; 4];
+                out.extend_from_slice(ch.encode_utf8(&mut enc).as_bytes());
+                idx += 4;
+            }
+            _ => return None,
+        }
+        idx += 1;
+    }
+    Some(out)
+}
+
+fn tool_name_classification(raw_value: &[u8]) -> Option<NameKeyValue> {
+    const STORE: &[u8] = b"memory_store_payload";
+    let decoded = decode_json_string_value(raw_value)?;
+    if decoded == STORE {
+        Some(NameKeyValue::StorePayload)
+    } else {
+        Some(NameKeyValue::Other)
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum ObjKind {
+    Root,
+    Params,
+    Nested,
+}
+
+#[derive(Clone, Copy)]
+struct ObjectFrame {
+    kind: ObjKind,
+    expecting_key: bool,
+}
+
 fn scan_top_level_method(buf: &[u8]) -> TopLevelMethod {
     const KEY: &[u8] = b"method";
     let mut idx = 0usize;
@@ -92,7 +161,7 @@ fn scan_top_level_method(buf: &[u8]) -> TopLevelMethod {
         let Some(value_bytes) = read_json_string_value(buf, cursor) else {
             return TopLevelMethod::NotYet;
         };
-        if key == KEY {
+        if literal_json_key(key, KEY) {
             if value_bytes == b"tools/call" {
                 return TopLevelMethod::ToolsCall;
             }
@@ -104,41 +173,96 @@ fn scan_top_level_method(buf: &[u8]) -> TopLevelMethod {
 }
 
 fn scan_name_key_values(buf: &[u8]) -> NameKeyValue {
-    const KEY: &[u8] = b"name";
-    const STORE: &[u8] = b"memory_store_payload";
+    const NAME_KEY: &[u8] = b"name";
+    const PARAMS_KEY: &[u8] = b"params";
     let mut idx = 0usize;
+    let mut stack: Vec<ObjectFrame> = Vec::new();
+    let mut pending_key: Option<Vec<u8>> = None;
+    let mut pending_params_object = false;
+    let mut last_params_name = NameKeyValue::NotYet;
+
     while idx < buf.len() {
-        if buf[idx] != b'"' {
-            idx += 1;
-            continue;
-        }
-        let key_end = match read_json_string_end(buf, idx) {
-            Some(end) => end,
-            None => return NameKeyValue::NotYet,
-        };
-        let key = &buf[idx + 1..key_end];
-        let mut cursor = skip_ascii_ws(buf, key_end + 1);
-        if cursor >= buf.len() || buf[cursor] != b':' {
-            idx += 1;
-            continue;
-        }
-        cursor = skip_ascii_ws(buf, cursor + 1);
-        if cursor >= buf.len() || buf[cursor] != b'"' {
-            idx += 1;
-            continue;
-        }
-        let Some(value_bytes) = read_json_string_value(buf, cursor) else {
-            return NameKeyValue::NotYet;
-        };
-        if key == KEY {
-            if value_bytes == STORE {
-                return NameKeyValue::StorePayload;
+        if buf[idx] == b'"' {
+            let str_end = match read_json_string_end(buf, idx) {
+                Some(end) => end,
+                None => return last_params_name,
+            };
+            let raw = &buf[idx + 1..str_end];
+            let cursor = skip_ascii_ws(buf, str_end + 1);
+            let expecting_key = stack.last().is_some_and(|f| f.expecting_key);
+            if expecting_key {
+                if stack.last().is_some_and(|f| f.kind == ObjKind::Root)
+                    && literal_json_key(raw, PARAMS_KEY)
+                {
+                    pending_params_object = true;
+                }
+                if stack.last().is_some_and(|f| f.kind == ObjKind::Params)
+                    && literal_json_key(raw, NAME_KEY)
+                {
+                    pending_key = Some(raw.to_vec());
+                }
+                if let Some(frame) = stack.last_mut() {
+                    frame.expecting_key = false;
+                }
+            } else if let Some(frame) = stack.last() {
+                if frame.kind == ObjKind::Params && pending_key.is_some() {
+                    if let Some(classified) = tool_name_classification(raw) {
+                        last_params_name = classified;
+                    }
+                    pending_key = None;
+                }
+                stack.last_mut().expect("frame").expecting_key = true;
             }
-            return NameKeyValue::Other;
+            if cursor < buf.len() && buf[cursor] == b'"' {
+                idx = cursor + 1;
+                continue;
+            }
+            idx = cursor;
+            continue;
         }
-        idx = cursor + 1;
+
+        let byte = buf[idx];
+        if byte.is_ascii_whitespace() {
+            idx += 1;
+            continue;
+        }
+
+        match byte {
+            b'{' => {
+                let kind = if stack.is_empty() {
+                    ObjKind::Root
+                } else if pending_params_object {
+                    pending_params_object = false;
+                    ObjKind::Params
+                } else {
+                    ObjKind::Nested
+                };
+                stack.push(ObjectFrame {
+                    kind,
+                    expecting_key: true,
+                });
+                pending_key = None;
+            }
+            b'}' => {
+                stack.pop();
+                pending_key = None;
+            }
+            b',' => {
+                if let Some(frame) = stack.last_mut() {
+                    frame.expecting_key = true;
+                }
+                pending_key = None;
+            }
+            b':' => {
+                if let Some(frame) = stack.last_mut() {
+                    frame.expecting_key = false;
+                }
+            }
+            _ => {}
+        }
+        idx += 1;
     }
-    NameKeyValue::NotYet
+    last_params_name
 }
 
 fn ends_inside_json_string(buf: &[u8]) -> bool {
@@ -171,7 +295,11 @@ fn incomplete_store_payload_name_suffix(buf: &[u8]) -> bool {
 fn stdio_line_deferred_store_payload_candidate(buf: &[u8]) -> bool {
     match serde_json::from_slice::<Value>(buf) {
         Ok(request) => oversized_stdio_line_permitted(&request),
-        Err(_) => !incomplete_store_payload_name_suffix(buf),
+        Err(_) => match scan_name_key_values(buf) {
+            NameKeyValue::Other => false,
+            NameKeyValue::StorePayload => true,
+            NameKeyValue::NotYet => !incomplete_store_payload_name_suffix(buf),
+        },
     }
 }
 
@@ -1553,7 +1681,7 @@ pub fn dispatch(config: &Config, request: &Value) -> Option<Value> {
 
 #[cfg(test)]
 mod stdio_limit_tests {
-    use super::stdio_line_qualifies_for_payload_body;
+    use super::{stdio_extended_read_must_abort, stdio_line_qualifies_for_payload_body};
 
     #[test]
     fn only_store_payload_tool_calls_qualify_for_extended_stdio_reads() {
@@ -1583,6 +1711,12 @@ mod stdio_limit_tests {
         ));
         assert!(!stdio_line_qualifies_for_payload_body(
             r#"{"method":"tools/call","params":{"name":"memory_store_payload"#.as_bytes(),
+        ));
+        assert!(stdio_extended_read_must_abort(
+            br#"{"method":"tools/call","params":{"name":"memory_store_payload","name":"search","arguments":{"query":"x"}}}"#,
+        ));
+        assert!(!stdio_line_qualifies_for_payload_body(
+            br#"{"method":"tools/call","params":{"name":"search","arguments":{"name":"memory_store_payload","query":"bait"}}}"#,
         ));
     }
 
