@@ -722,8 +722,9 @@ fn contradictory_covers_conflicting_triples_superseded_claims_and_vault_conflict
         },
     )
     .unwrap();
-    assert!(sup_active.completeness.contradictory);
-    assert_eq!(sup_active.completeness.completeness_status, "contradictory");
+    assert!(!sup_active.completeness.contradictory);
+    assert!(sup_active.completeness.has_superseded_history);
+    assert!(!sup_active.completeness.resolved_supersessions.is_empty());
 
     let sup_obsolete_only = compiler::compile_context(
         &cfg,

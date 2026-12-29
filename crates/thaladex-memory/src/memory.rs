@@ -7902,7 +7902,82 @@ impl MemoryStore {
         Ok(groups.values().filter(|objs| objs.len() >= 2).count())
     }
 
+    /// List clean explicit supersession links for facts present in a compile/search pack.
+    pub(crate) fn list_resolved_supersessions_for_pack(
+        &self,
+        pack_fact_ids: &[i64],
+    ) -> Result<Vec<crate::completeness::ResolvedSupersession>> {
+        if pack_fact_ids.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut out = Vec::new();
+        let mut stmt = self.conn.prepare(
+            "SELECT cur.id, old.id,
+                    printf('episode:%d#fact:%d', cur.episode_id, cur.id),
+                    printf('episode:%d#fact:%d', old.episode_id, old.id)
+             FROM facts cur
+             JOIN facts old ON old.id = cur.supersedes_fact_id
+             WHERE cur.id = ?1
+               AND cur.status = 'active'
+               AND old.status = 'superseded'
+               AND cur.layer = old.layer
+               AND cur.corpus = old.corpus
+               AND NOT EXISTS(SELECT 1 FROM v06_sources s WHERE s.episode_id = old.episode_id AND s.withdrawn = 1)",
+        )?;
+        let mut seen: HashSet<(i64, i64)> = HashSet::new();
+        for &fid in pack_fact_ids.iter().take(256) {
+            let row = stmt.query_row(params![fid], |r| {
+                Ok((
+                    r.get::<_, i64>(0)?,
+                    r.get::<_, i64>(1)?,
+                    r.get::<_, String>(2)?,
+                    r.get::<_, String>(3)?,
+                ))
+            });
+            if let Ok((active_id, pred_id, active_cite, pred_cite)) = row
+                && seen.insert((active_id, pred_id))
+            {
+                out.push(crate::completeness::ResolvedSupersession {
+                    active_fact_id: active_id,
+                    superseded_fact_id: pred_id,
+                    active_citation: active_cite,
+                    superseded_citation: pred_cite,
+                });
+            }
+        }
+        out.sort_by(|a, b| {
+            a.active_fact_id
+                .cmp(&b.active_fact_id)
+                .then(a.superseded_fact_id.cmp(&b.superseded_fact_id))
+        });
+        Ok(out)
+    }
+
+    /// Fetch a non-withdrawn superseded predecessor for history surfacing.
+    pub(crate) fn get_history_superseded_predecessor(
+        &self,
+        pred_id: i64,
+        layer: Option<&str>,
+        corpus: Option<&str>,
+    ) -> Result<Option<Fact>> {
+        let mut stmt = self.conn.prepare(
+            "SELECT f.id, f.episode_id, f.layer, f.corpus, f.statement, f.confidence, f.status,
+                    f.valid_from, f.valid_until, f.ingested_at, f.supersedes_fact_id,
+                    f.access_count, f.last_accessed_at
+             FROM facts f
+             WHERE f.id = ?1
+               AND f.status = 'superseded'
+               AND (?2 IS NULL OR f.layer = ?2)
+               AND (?3 IS NULL OR f.corpus = ?3)
+               AND NOT EXISTS(SELECT 1 FROM v06_sources s WHERE s.episode_id = f.episode_id AND s.withdrawn = 1)",
+        )?;
+        stmt.query_row(params![pred_id, layer, corpus], Self::row_to_fact)
+            .optional()
+            .map_err(Into::into)
+    }
+
     /// Count active facts in `fact_ids` that supersede a non-withdrawn predecessor in SQLite.
+    #[allow(dead_code)]
     pub(crate) fn count_non_withdrawn_superseding_facts(&self, fact_ids: &[i64]) -> Result<usize> {
         if fact_ids.is_empty() {
             return Ok(0);

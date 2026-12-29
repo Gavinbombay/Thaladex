@@ -616,7 +616,6 @@ fn attach_memory_search(
         let mut covered_by_ep: std::collections::BTreeMap<i64, std::collections::BTreeSet<i64>> =
             std::collections::BTreeMap::new();
         let mut whole_eps: std::collections::HashSet<i64> = std::collections::HashSet::new();
-        let mut sup_hits = 0usize;
         let mut in_mem_items: Vec<(String, String, String, String, Option<String>)> = Vec::new();
 
         for h in &mem_hits {
@@ -635,9 +634,6 @@ fn attach_memory_search(
                 .and_then(Value::as_str)
                 .unwrap_or("")
                 .to_string();
-            if h.get("status").and_then(Value::as_str) == Some("superseded") {
-                sup_hits += 1;
-            }
             if rtype == "episode" && rec_id > 0 {
                 whole_eps.insert(rec_id);
                 in_mem_items.push((
@@ -662,14 +658,14 @@ fn attach_memory_search(
                 ));
             }
         }
-        completeness.add_contradiction("superseded_candidates", sup_hits);
         if let Ok(tc) = store.count_conflicting_candidate_triples(&cand_fids) {
             completeness.add_contradiction("conflicting_active_triples", tc);
         }
-        if as_of.is_none()
-            && let Ok(sp) = store.count_non_withdrawn_superseding_facts(&cand_fids)
-        {
-            completeness.add_contradiction("superseded_in_store", sp);
+        if as_of.is_none() {
+            let resolved = store
+                .list_resolved_supersessions_for_pack(&cand_fids)
+                .unwrap_or_default();
+            completeness.apply_resolved_supersessions(resolved, has_any_hits);
         }
 
         let empty_joined = std::collections::BTreeMap::new();

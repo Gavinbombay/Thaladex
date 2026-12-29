@@ -5,11 +5,53 @@
 //! contradictory or superseded candidate claims, budget/limit-displaced evidence, and
 //! degraded backend fallbacks without mutating rendered `compiled_text`.
 
-use std::collections::{BTreeMap, BTreeSet, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use serde::{Deserialize, Serialize};
 
 /// Maximum number of per-container partial-span entries emitted in a single response.
 pub const MAX_PARTIAL_CONTAINERS: usize = 16;
+
+/// One cleanly resolved explicit `supersedes_fact_id` link present in the retrieval pack.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ResolvedSupersession {
+    pub active_fact_id: i64,
+    pub superseded_fact_id: i64,
+    pub active_citation: String,
+    pub superseded_citation: String,
+}
+
+/// True when the query likely asks about replacement, prior values, or change history.
+pub fn query_signals_replacement_history(query: &str) -> bool {
+    let lower = query.trim().to_ascii_lowercase();
+    if lower.is_empty() {
+        return false;
+    }
+    const PHRASES: &[&str] = &[
+        "changed from",
+        "what changed",
+        "handover",
+    ];
+    if PHRASES.iter().any(|p| lower.contains(p)) {
+        return true;
+    }
+    const TOKENS: &[&str] = &[
+        "replaced",
+        "replace",
+        "previous",
+        "prior",
+        "former",
+        "earlier",
+        "old",
+        "history",
+        "before",
+        "supersede",
+        "superseded",
+        "audit",
+    ];
+    lower
+        .split(|c: char| !c.is_ascii_alphanumeric())
+        .any(|w| TOKENS.contains(&w))
+}
 
 /// Summary of a multi-part container (episode, chunked fact series, multi-episode source,
 /// multi-chunk vault/code file, or structured aggregate series) where some spans were
@@ -79,6 +121,12 @@ pub struct CompletenessReport {
     /// True when embedding or external rerank sidecars fell back during retrieval.
     #[serde(default)]
     pub degraded: bool,
+    /// True when at least one clean explicit supersession chain touches returned evidence.
+    #[serde(default)]
+    pub has_superseded_history: bool,
+    /// Clean supersession pairs (active successor plus non-withdrawn superseded predecessor).
+    #[serde(default)]
+    pub resolved_supersessions: Vec<ResolvedSupersession>,
 }
 
 impl Default for CompletenessReport {
@@ -101,6 +149,8 @@ impl Default for CompletenessReport {
             budget_displaced_count: 0,
             budget_displaced_tokens: 0,
             degraded: false,
+            has_superseded_history: false,
+            resolved_supersessions: Vec::new(),
         }
     }
 }
@@ -215,6 +265,73 @@ impl CompletenessReport {
             self.contradiction_count = self.contradiction_count.saturating_add(count);
         }
     }
+
+    /// Attach resolved chains and strip false-positive supersession contradiction flags.
+    pub fn apply_resolved_supersessions(&mut self, resolved: Vec<ResolvedSupersession>, has_items: bool) {
+        self.has_superseded_history = !resolved.is_empty();
+        self.resolved_supersessions = resolved;
+        if !has_items || self.resolved_supersessions.is_empty() {
+            return;
+        }
+        if self
+            .contradiction_reasons
+            .iter()
+            .any(|r| r == "superseded_in_store" || r == "superseded_candidates")
+        {
+            self.contradiction_reasons.retain(|r| {
+                r != "superseded_in_store" && r != "superseded_candidates"
+            });
+            dedup_preserve_order(&mut self.contradiction_reasons);
+            if self.contradiction_reasons.is_empty() {
+                self.contradiction_count = 0;
+                self.contradictory = false;
+            } else if self.contradiction_count <= self.contradiction_reasons.len() {
+                self.contradiction_count = self.contradiction_reasons.len();
+                self.contradictory = true;
+            } else {
+                self.contradictory = true;
+            }
+        }
+    }
+}
+
+/// Build per-item line prefixes for supersession rendering. Empty when no superseded
+/// fact is present in `selected`, preserving legacy `compiled_text` byte identity.
+pub fn build_supersession_line_prefixes(
+    selected_ids: &HashSet<String>,
+    resolved: &[ResolvedSupersession],
+) -> HashMap<String, String> {
+    let superseded_in_pack = resolved.iter().any(|r| {
+        selected_ids.contains(&format!("fact:{}", r.superseded_fact_id))
+    });
+    if !superseded_in_pack {
+        return HashMap::new();
+    }
+    let mut out = HashMap::new();
+    for link in resolved {
+        let active_id = format!("fact:{}", link.active_fact_id);
+        let pred_id = format!("fact:{}", link.superseded_fact_id);
+        let active_selected = selected_ids.contains(&active_id);
+        let pred_selected = selected_ids.contains(&pred_id);
+        if active_selected {
+            out.insert(
+                active_id.clone(),
+                format!(
+                    "[CURRENT, supersedes {}] ",
+                    link.superseded_citation
+                ),
+            );
+        }
+        if pred_selected {
+            let pfx = if active_selected {
+                format!("[SUPERSEDED by {}] ", link.active_citation)
+            } else {
+                "[SUPERSEDED] ".to_string()
+            };
+            out.insert(pred_id, pfx);
+        }
+    }
+    out
 }
 
 fn dedup_preserve_order(items: &mut Vec<String>) {
