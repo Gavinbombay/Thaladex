@@ -15,6 +15,7 @@ pub mod http;
 pub mod index;
 pub mod kv_records;
 pub mod ledger;
+pub mod lifecycle;
 pub mod log;
 pub mod mcp;
 pub mod memory;

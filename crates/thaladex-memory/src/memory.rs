@@ -8,10 +8,17 @@ use crate::{
     cognitive,
     config::Config,
     embedding::Embedder,
+    lifecycle::{self, store_hot_span_cache, try_hot_span_cache_hit},
     payload_store,
     ppr::personalized_pagerank,
     redaction::{self, RedactionBlocked},
     search,
+};
+
+pub use crate::lifecycle::{
+    classify_fact_lifecycle, clear_hot_span_cache, hot_span_cache_configure_for_tests,
+    hot_span_cache_serial_guard, hot_span_cache_stats, span_payload_bytes, HotSpanCacheStats,
+    SpanLifecycle, DEFAULT_HOT_SPAN_MAX_BYTES, DEFAULT_HOT_SPAN_MAX_ENTRIES,
 };
 use anyhow::{Context, Result, ensure};
 use chrono::{DateTime, Utc};
@@ -3373,6 +3380,25 @@ impl MemoryStore {
             .map_err(Into::into)
     }
 
+    pub fn is_source_ref_tombstoned(
+        &self,
+        source_ref: &str,
+        layer: Option<&str>,
+        corpus: Option<&str>,
+    ) -> Result<bool> {
+        self.conn.query_row(
+            "SELECT EXISTS(
+                 SELECT 1 FROM source_ref_tombstones
+                 WHERE source_ref = ?1
+                   AND (?2 IS NULL OR scope_layer = '' OR scope_layer = ?2)
+                   AND (?3 IS NULL OR scope_corpus = '' OR scope_corpus = ?3)
+             )",
+            params![source_ref, layer, corpus],
+            |row| row.get(0),
+        )
+        .map_err(Into::into)
+    }
+
     pub fn connection(&self) -> &Connection {
         &self.conn
     }
@@ -4935,6 +4961,21 @@ impl MemoryStore {
         if let Some(canonical) = self.resolve_payload_expand_source(source_ref, &req.layer, &req.corpus)? {
             return self.expand_payload_span(req, &canonical, start, end);
         }
+        let (store_gen, tombstone_count) = lifecycle::hot_span_snapshot_for_request(
+            self,
+            req.layer.as_deref(),
+            req.corpus.as_deref(),
+        )?;
+        if let Some(cached) = try_hot_span_cache_hit(
+            self,
+            req,
+            start,
+            end,
+            store_gen,
+            tombstone_count,
+        )? {
+            return Ok(cached);
+        }
         let tx = self.conn.unchecked_transaction()?;
         let scope = params![source_ref, req.layer, req.corpus];
         let withdrawn: bool = tx.query_row(
@@ -4954,6 +4995,7 @@ impl MemoryStore {
             ..Default::default()
         };
         if withdrawn {
+            lifecycle::hot_span_remove_for_request(self, req, start, end);
             return Ok(result);
         }
 
@@ -5071,6 +5113,7 @@ impl MemoryStore {
         } else {
             "complete"
         }.into();
+        store_hot_span_cache(self, req, start, end, store_gen, tombstone_count, &result);
         Ok(result)
     }
 
