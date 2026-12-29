@@ -4,7 +4,7 @@ use crate::{
     embedding::{Embedder, QueryBusy},
     index, mcp,
     memory::{
-        BatchIngestRequest, MemoryStore, NewFact, UpsertMemoryBlock,
+        BatchIngestRequest, MaintenancePassRequest, MemoryStore, NewFact, UpsertMemoryBlock,
         is_redaction_blocked, is_version_conflict,
     },
     scenes::{self, NewForesightState, RecordTrajectoryRequest},
@@ -577,6 +577,16 @@ struct ConsolidateRequest {
     safe: bool,
     #[serde(default)]
     preview_only: bool,
+    #[serde(default)]
+    cursor_fact_id: Option<i64>,
+    #[serde(default)]
+    max_items: Option<usize>,
+    #[serde(default)]
+    dry_run: Option<bool>,
+    #[serde(default)]
+    run_wal_optimize: Option<bool>,
+    #[serde(default)]
+    maintenance: bool,
 }
 
 #[derive(Debug, Default, Deserialize)]
@@ -653,6 +663,22 @@ async fn memory_sleep(
             Err(_) => return error(StatusCode::BAD_REQUEST),
         }
     };
+    let wants_maintenance = req.maintenance
+        || req.cursor_fact_id.is_some()
+        || req.max_items.is_some()
+        || req.dry_run.is_some()
+        || req.run_wal_optimize.is_some();
+    if wants_maintenance {
+        let maint = MaintenancePassRequest {
+            layer: req.layer,
+            corpus: req.corpus,
+            cursor_fact_id: req.cursor_fact_id,
+            max_items: req.max_items,
+            dry_run: req.dry_run,
+            run_wal_optimize: req.run_wal_optimize,
+        };
+        return memory_maintenance_run(config, permit, maint).await;
+    }
     let layer = req.layer.filter(|s| !s.is_empty());
     let corpus = req.corpus.filter(|s| !s.is_empty());
     let compact_disk_ann = req.compact_disk_ann && !req.preview_only;
@@ -689,6 +715,45 @@ async fn memory_sleep(
     .await
     {
         Ok(Ok(report)) => Json(report).into_response(),
+        Ok(Err(err)) => error(classify_store_error(&err)),
+        Err(_) => error(StatusCode::INTERNAL_SERVER_ERROR),
+    }
+}
+
+async fn memory_maintenance(
+    State(config): State<Shared>,
+    Extension(permit): Extension<WorkPermit>,
+    request: Request,
+) -> Response {
+    let bytes = match to_bytes(request.into_body(), BODY_LIMIT).await {
+        Ok(b) => b,
+        Err(_) => return error(StatusCode::PAYLOAD_TOO_LARGE),
+    };
+    let req: MaintenancePassRequest = if bytes.is_empty() {
+        MaintenancePassRequest::default()
+    } else {
+        match serde_json::from_slice(&bytes) {
+            Ok(v) => v,
+            Err(_) => return error(StatusCode::BAD_REQUEST),
+        }
+    };
+    memory_maintenance_run(config, permit, req).await
+}
+
+async fn memory_maintenance_run(
+    config: Shared,
+    permit: WorkPermit,
+    req: MaintenancePassRequest,
+) -> Response {
+    match tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        let store = MemoryStore::open(&config.state_root)?;
+        let receipt = store.run_maintenance_pass(&req)?;
+        Ok::<_, anyhow::Error>(receipt)
+    })
+    .await
+    {
+        Ok(Ok(receipt)) => Json(receipt).into_response(),
         Ok(Err(err)) => error(classify_store_error(&err)),
         Err(_) => error(StatusCode::INTERNAL_SERVER_ERROR),
     }
@@ -1483,6 +1548,7 @@ pub fn router(config: Config) -> anyhow::Result<Router> {
         .route("/v1/memory/facts", get(memory_list_facts).post(memory_add_fact))
         .route("/v1/memory/consolidate", post(memory_consolidate))
         .route("/v1/memory/sleep", post(memory_sleep))
+        .route("/v1/memory/maintenance", post(memory_maintenance))
         .route("/v1/memory/ann/compact", post(memory_ann_compact))
         .route("/v1/memory/blocks", get(memory_list_blocks).put(memory_set_block))
         .route("/v1/memory/ingest/batch", post(memory_ingest_batch))

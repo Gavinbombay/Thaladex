@@ -391,6 +391,89 @@ pub struct SleepPolicy {
     pub preview_only: bool,
 }
 
+/// Request for a resumable, zero-LLM maintenance pass over stored facts.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct MaintenancePassRequest {
+    #[serde(default)]
+    pub layer: Option<String>,
+    #[serde(default)]
+    pub corpus: Option<String>,
+    #[serde(default)]
+    pub cursor_fact_id: Option<i64>,
+    #[serde(default)]
+    pub max_items: Option<usize>,
+    #[serde(default)]
+    pub dry_run: Option<bool>,
+    #[serde(default)]
+    pub run_wal_optimize: Option<bool>,
+}
+
+impl MaintenancePassRequest {
+    /// True when a `memory_sleep` caller asked for the maintenance runner.
+    pub fn requested_by_sleep_args(args: &Value) -> bool {
+        args.get("maintenance").and_then(Value::as_bool) == Some(true)
+            || args.get("cursor_fact_id").is_some()
+            || args.get("max_items").is_some()
+            || args.get("dry_run").is_some()
+            || args.get("run_wal_optimize").is_some()
+    }
+
+    /// Build a maintenance request from `memory_sleep` arguments, ignoring sleep-only keys.
+    pub fn from_sleep_args(args: &Value) -> Self {
+        Self {
+            layer: args
+                .get("layer")
+                .and_then(Value::as_str)
+                .map(str::to_string),
+            corpus: args
+                .get("corpus")
+                .and_then(Value::as_str)
+                .map(str::to_string),
+            cursor_fact_id: args.get("cursor_fact_id").and_then(Value::as_i64),
+            max_items: args
+                .get("max_items")
+                .and_then(Value::as_u64)
+                .map(|n| n as usize),
+            dry_run: args.get("dry_run").and_then(Value::as_bool),
+            run_wal_optimize: args.get("run_wal_optimize").and_then(Value::as_bool),
+        }
+    }
+}
+
+/// Structured contradiction flag. Original facts stay unmodified.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct MaintenanceContradictionFlag {
+    pub layer: String,
+    pub corpus: String,
+    pub subject: String,
+    pub predicate: String,
+    pub fact_id_a: i64,
+    pub fact_id_b: i64,
+    pub object_a: String,
+    pub object_b: String,
+    pub valid_from_a: String,
+    pub valid_from_b: String,
+    pub ingested_at_a: String,
+    pub ingested_at_b: String,
+}
+
+/// Receipt returned by [`MemoryStore::run_maintenance_pass`].
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct MaintenancePassReceipt {
+    pub scanned_facts: usize,
+    pub missing_embeddings: usize,
+    pub contradictions_found: usize,
+    pub contradiction_pairs: Vec<MaintenanceContradictionFlag>,
+    pub consolidated_count: usize,
+    pub next_cursor_fact_id: i64,
+    pub has_more: bool,
+    pub wal_optimized: bool,
+    pub dry_run: bool,
+    pub elapsed_ms: u64,
+    pub store_gen: i64,
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 pub struct BatchIngestRequest {
     #[serde(default)]
@@ -9810,6 +9893,364 @@ impl MemoryStore {
             "expired_foresight_count": expired_foresight_count,
             "disk_ann_compacted": disk_ann_compacted
         }))
+    }
+
+    /// Resumable, idempotent, zero-LLM maintenance over stored facts.
+    ///
+    /// Pages active facts after `cursor_fact_id`, counts missing embeddings without
+    /// inventing vectors, flags active triple contradictions without modifying
+    /// originals, optionally applies near-duplicate supersession, and optionally
+    /// runs a passive WAL checkpoint plus `PRAGMA optimize`. Withdrawn episodes
+    /// and retracted facts are never treated as active, resurrected, or consolidated.
+    pub fn run_maintenance_pass(
+        &self,
+        req: &MaintenancePassRequest,
+    ) -> Result<MaintenancePassReceipt> {
+        let started = Instant::now();
+        let layer = req
+            .layer
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let corpus = req
+            .corpus
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        if let Some(l) = layer {
+            validate_label(l, "layer")?;
+        }
+        if let Some(c) = corpus {
+            validate_label(c, "corpus")?;
+        }
+        let cursor = req.cursor_fact_id.unwrap_or(0).max(0);
+        let max_items = req.max_items.unwrap_or(100).clamp(1, 1000);
+        let dry_run = req.dry_run.unwrap_or(false);
+        let run_wal_optimize = req.run_wal_optimize.unwrap_or(true);
+
+        struct PageFact {
+            id: i64,
+            status: String,
+            withdrawn: bool,
+        }
+
+        let mut page_rows: Vec<PageFact> = {
+            let mut stmt = self.conn.prepare(
+                "SELECT f.id, f.status,
+                        CASE WHEN EXISTS(
+                            SELECT 1 FROM v06_sources s
+                            WHERE s.episode_id = f.episode_id AND s.withdrawn = 1
+                        ) THEN 1 ELSE 0 END
+                 FROM facts f
+                 WHERE f.id > ?1
+                   AND (?2 IS NULL OR f.layer = ?2)
+                   AND (?3 IS NULL OR f.corpus = ?3)
+                 ORDER BY f.id ASC
+                 LIMIT ?4",
+            )?;
+            stmt.query_map(
+                params![cursor, layer, corpus, (max_items as i64) + 1],
+                |r| {
+                    Ok(PageFact {
+                        id: r.get(0)?,
+                        status: r.get(1)?,
+                        withdrawn: r.get::<_, i64>(2)? != 0,
+                    })
+                },
+            )?
+            .collect::<std::result::Result<Vec<_>, _>>()?
+        };
+
+        let has_more = page_rows.len() > max_items;
+        if has_more {
+            page_rows.truncate(max_items);
+        }
+        let next_cursor_fact_id = page_rows.last().map(|row| row.id).unwrap_or(cursor);
+
+        let eligible = |row: &PageFact| row.status == "active" && !row.withdrawn;
+        let active_page: Vec<&PageFact> = page_rows.iter().filter(|row| eligible(row)).collect();
+        let scanned_facts = active_page.len();
+        let page_active_ids: HashSet<i64> = active_page.iter().map(|row| row.id).collect();
+
+        let mut missing_embeddings = 0usize;
+        for row in &active_page {
+            let has_vector: bool = self.conn.query_row(
+                "SELECT EXISTS(
+                    SELECT 1 FROM memory_vectors
+                    WHERE record_type = 'fact' AND record_id = ?1
+                 )",
+                params![row.id],
+                |r| r.get(0),
+            )?;
+            if !has_vector {
+                missing_embeddings += 1;
+            }
+        }
+
+        struct TripleFact {
+            id: i64,
+            layer: String,
+            corpus: String,
+            subject: String,
+            predicate: String,
+            object: String,
+            valid_from: String,
+            ingested_at: String,
+        }
+        let scoped_triples: Vec<TripleFact> = {
+            let mut stmt = self.conn.prepare(
+                "SELECT f.id, f.layer, f.corpus, e.canonical_name, t.predicate, t.object_value,
+                        f.valid_from, f.ingested_at
+                 FROM facts f
+                 JOIN fact_triples t ON t.fact_id = f.id
+                 JOIN entities e ON e.id = t.subject_entity_id
+                 WHERE f.status = 'active'
+                   AND (?1 IS NULL OR f.layer = ?1)
+                   AND (?2 IS NULL OR f.corpus = ?2)
+                   AND NOT EXISTS(
+                        SELECT 1 FROM v06_sources s
+                        WHERE s.episode_id = f.episode_id AND s.withdrawn = 1
+                   )
+                 ORDER BY f.id ASC",
+            )?;
+            stmt.query_map(params![layer, corpus], |r| {
+                Ok(TripleFact {
+                    id: r.get(0)?,
+                    layer: r.get(1)?,
+                    corpus: r.get(2)?,
+                    subject: r.get(3)?,
+                    predicate: r.get(4)?,
+                    object: r.get(5)?,
+                    valid_from: r.get(6)?,
+                    ingested_at: r.get(7)?,
+                })
+            })?
+            .collect::<std::result::Result<Vec<_>, _>>()?
+        };
+
+        let mut grouped: BTreeMap<(String, String, String, String), Vec<&TripleFact>> =
+            BTreeMap::new();
+        for triple in &scoped_triples {
+            grouped
+                .entry((
+                    triple.layer.clone(),
+                    triple.corpus.clone(),
+                    triple.subject.clone(),
+                    triple.predicate.clone(),
+                ))
+                .or_default()
+                .push(triple);
+        }
+
+        let mut contradiction_pairs = Vec::new();
+        let mut seen_pairs: HashSet<(i64, i64)> = HashSet::new();
+        for group in grouped.values() {
+            if group.len() < 2 {
+                continue;
+            }
+            for i in 0..group.len() {
+                for other in group.iter().skip(i + 1) {
+                    let left = group[i];
+                    if left.object == other.object {
+                        continue;
+                    }
+                    if !page_active_ids.contains(&left.id) && !page_active_ids.contains(&other.id) {
+                        continue;
+                    }
+                    let (a, b) = if left.id < other.id {
+                        (left, *other)
+                    } else {
+                        (*other, left)
+                    };
+                    if !seen_pairs.insert((a.id, b.id)) {
+                        continue;
+                    }
+                    contradiction_pairs.push(MaintenanceContradictionFlag {
+                        layer: a.layer.clone(),
+                        corpus: a.corpus.clone(),
+                        subject: a.subject.clone(),
+                        predicate: a.predicate.clone(),
+                        fact_id_a: a.id,
+                        fact_id_b: b.id,
+                        object_a: a.object.clone(),
+                        object_b: b.object.clone(),
+                        valid_from_a: a.valid_from.clone(),
+                        valid_from_b: b.valid_from.clone(),
+                        ingested_at_a: a.ingested_at.clone(),
+                        ingested_at_b: b.ingested_at.clone(),
+                    });
+                }
+            }
+        }
+        contradiction_pairs.sort_by_key(|pair| (pair.fact_id_a, pair.fact_id_b));
+        let contradictions_found = contradiction_pairs.len();
+
+        let consolidated_count = if dry_run {
+            0
+        } else {
+            self.maintenance_near_duplicate_cleanup(layer, corpus, &page_active_ids)?
+        };
+
+        let mut wal_optimized = false;
+        if run_wal_optimize && !dry_run {
+            let _: (i64, i64, i64) = self.conn.query_row(
+                "PRAGMA wal_checkpoint(PASSIVE)",
+                [],
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+            )?;
+            self.conn.execute_batch("PRAGMA optimize;")?;
+            wal_optimized = true;
+        }
+
+        Ok(MaintenancePassReceipt {
+            scanned_facts,
+            missing_embeddings,
+            contradictions_found,
+            contradiction_pairs,
+            consolidated_count,
+            next_cursor_fact_id,
+            has_more,
+            wal_optimized,
+            dry_run,
+            elapsed_ms: started.elapsed().as_millis() as u64,
+            store_gen: self.store_gen()?,
+        })
+    }
+
+    /// Near-duplicate supersession for maintenance. Originals are superseded, never deleted.
+    fn maintenance_near_duplicate_cleanup(
+        &self,
+        layer: Option<&str>,
+        corpus: Option<&str>,
+        page_active_ids: &HashSet<i64>,
+    ) -> Result<usize> {
+        if page_active_ids.is_empty() {
+            return Ok(0);
+        }
+        struct FactVecRow {
+            id: i64,
+            layer: String,
+            corpus: String,
+            valid_from: String,
+            supersedes_fact_id: Option<i64>,
+            model: String,
+            dim: i64,
+            blob: Vec<u8>,
+            statement: String,
+        }
+        let fact_vecs: Vec<FactVecRow> = {
+            let mut stmt = self.conn.prepare(
+                "SELECT f.id, f.layer, f.corpus, f.valid_from, f.supersedes_fact_id,
+                        mv.model, mv.dim, mv.vector, f.statement
+                 FROM facts f
+                 JOIN memory_vectors mv
+                   ON mv.record_type = 'fact' AND mv.record_id = f.id
+                 WHERE f.status = 'active'
+                   AND (?1 IS NULL OR f.layer = ?1)
+                   AND (?2 IS NULL OR f.corpus = ?2)
+                   AND NOT EXISTS(
+                        SELECT 1 FROM v06_sources s
+                        WHERE s.episode_id = f.episode_id AND s.withdrawn = 1
+                   )
+                 ORDER BY f.valid_from ASC, f.id ASC",
+            )?;
+            stmt.query_map(params![layer, corpus], |r| {
+                Ok(FactVecRow {
+                    id: r.get(0)?,
+                    layer: r.get(1)?,
+                    corpus: r.get(2)?,
+                    valid_from: r.get(3)?,
+                    supersedes_fact_id: r.get(4)?,
+                    model: r.get(5)?,
+                    dim: r.get(6)?,
+                    blob: r.get(7)?,
+                    statement: r.get(8)?,
+                })
+            })?
+            .collect::<std::result::Result<Vec<_>, _>>()?
+        };
+
+        let mut dedup_groups: BTreeMap<(String, String, String, i64), Vec<FactVecRow>> =
+            BTreeMap::new();
+        for row in fact_vecs {
+            dedup_groups
+                .entry((
+                    row.layer.clone(),
+                    row.corpus.clone(),
+                    row.model.clone(),
+                    row.dim,
+                ))
+                .or_default()
+                .push(row);
+        }
+
+        let mut superseded_ids: HashSet<i64> = HashSet::new();
+        let mut applied = 0usize;
+        let tx = self.begin_immediate_tx()?;
+        for group in dedup_groups.values() {
+            if group.len() < 2 {
+                continue;
+            }
+            for i in 0..(group.len() - 1) {
+                let older = &group[i];
+                if superseded_ids.contains(&older.id) {
+                    continue;
+                }
+                if is_passive_event_statement(&older.statement) {
+                    continue;
+                }
+                for newer in &group[(i + 1)..] {
+                    if is_passive_event_statement(&newer.statement) {
+                        continue;
+                    }
+                    if !page_active_ids.contains(&older.id) && !page_active_ids.contains(&newer.id)
+                    {
+                        continue;
+                    }
+                    if compare_timestamps(&newer.valid_from, &older.valid_from)
+                        != std::cmp::Ordering::Greater
+                    {
+                        continue;
+                    }
+                    if let Some(sim) = cosine_similarity_le_blobs(&older.blob, &newer.blob)
+                        && sim >= 0.95
+                    {
+                        superseded_ids.insert(older.id);
+                        if let CloseOutcome::Closed { .. } = Self::close_fact_interval_on(
+                            &tx,
+                            older.id,
+                            &newer.layer,
+                            &newer.corpus,
+                            &newer.valid_from,
+                            CloseMode::AutoOrConsolidate,
+                        )? {
+                            if newer.supersedes_fact_id.is_none() {
+                                tx.execute(
+                                    "UPDATE facts SET supersedes_fact_id = COALESCE(supersedes_fact_id, ?1)
+                                     WHERE id = ?2",
+                                    params![older.id, newer.id],
+                                )?;
+                            }
+                            Self::record_audit_on(
+                                &tx,
+                                "maintenance_dedup_supersede",
+                                &newer.layer,
+                                &newer.corpus,
+                                &format!("fact:{}", newer.id),
+                                &format!(
+                                    "Superseded near-duplicate fact:{} (cosine={sim:.3})",
+                                    older.id
+                                ),
+                            )?;
+                            applied += 1;
+                        }
+                        break;
+                    }
+                }
+            }
+        }
+        tx.commit()?;
+        Ok(applied)
     }
 
     /// List pinned Letta/MemGPT-style Core Memory Blocks filtered by optional namespace / block_key.

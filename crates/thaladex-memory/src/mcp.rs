@@ -4,7 +4,10 @@ use crate::{
     config::{Config, McpProfile},
     embedding::Embedder,
     index,
-    memory::{self, BatchIngestRequest, MemoryStore, NewEpisode, NewFact, UpsertMemoryBlock},
+    memory::{
+        self, BatchIngestRequest, MaintenancePassRequest, MemoryStore, NewEpisode, NewFact,
+        UpsertMemoryBlock,
+    },
     scenes::{self, NewForesightState, RecordTrajectoryRequest},
     search,
 };
@@ -477,13 +480,18 @@ fn tool_catalog(max_payload_bytes: usize) -> Value {
         }),
         json!({
             "name": "memory_sleep",
-            "description": "Run sleep-time consolidation: deterministic supersession, vector and entity synonymy backfill, near-duplicate cleanup, and opt-in LLM semantic reflection",
+            "description": "Run sleep-time consolidation: deterministic supersession, vector and entity synonymy backfill, near-duplicate cleanup, and opt-in LLM semantic reflection. Optional maintenance fields run a resumable zero-LLM pass instead.",
             "inputSchema": {
                 "type": "object",
                 "properties": {
                     "layer": {"type": "string", "maxLength": memory::MAX_LABEL_CHARS},
                     "corpus": {"type": "string", "maxLength": memory::MAX_LABEL_CHARS},
-                    "apply": {"type": "boolean", "default": false}
+                    "apply": {"type": "boolean", "default": false},
+                    "maintenance": {"type": "boolean", "default": false},
+                    "cursor_fact_id": {"type": "integer", "minimum": 0, "default": 0},
+                    "max_items": {"type": "integer", "minimum": 1, "maximum": 1000, "default": 100},
+                    "dry_run": {"type": "boolean", "default": false},
+                    "run_wal_optimize": {"type": "boolean", "default": true}
                 },
                 "additionalProperties": false
             }
@@ -1308,6 +1316,11 @@ pub(crate) fn call_with_build(
             store.consolidate(layer, corpus, apply)
         }
         "memory_sleep" => {
+            let store = MemoryStore::open(&config.state_root)?;
+            if MaintenancePassRequest::requested_by_sleep_args(args) {
+                let req = MaintenancePassRequest::from_sleep_args(args);
+                return Ok(serde_json::to_value(store.run_maintenance_pass(&req)?)?);
+            }
             let layer = args
                 .get("layer")
                 .and_then(Value::as_str)
@@ -1319,7 +1332,6 @@ pub(crate) fn call_with_build(
             let apply = args.get("apply").and_then(Value::as_bool).unwrap_or(false);
             let safe = args.get("safe").and_then(Value::as_bool).unwrap_or(false);
             let preview_only = args.get("preview_only").and_then(Value::as_bool).unwrap_or(false);
-            let store = MemoryStore::open(&config.state_root)?;
             let embedder = Embedder::new(config).ok();
             store.sleep_consolidate_with_policy(
                 config,
