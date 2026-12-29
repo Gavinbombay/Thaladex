@@ -694,6 +694,55 @@ fn shift_year_month(year: i32, month: u32, delta_months: i32) -> Option<(i32, u3
     (1900..=2100).contains(&new_year).then_some((new_year, new_month))
 }
 
+fn is_past_relative_suffix(tok: Option<&str>) -> bool {
+    matches!(tok, Some("ago" | "earlier"))
+}
+
+/// Subtract `n` calendar units from `anchor` (days, weeks, months, years, weekends).
+fn resolve_n_units_before_anchor(
+    anchor: NaiveDate,
+    n: i64,
+    unit: &str,
+) -> Option<(String, String)> {
+    match unit {
+        "day" | "days" => {
+            let d = anchor - Duration::days(n);
+            Some((
+                d.format("%Y-%m-%d").to_string(),
+                format_readable_date(d),
+            ))
+        }
+        "weekend" | "weekends" => {
+            let sat =
+                most_recent_completed_weekend_start(anchor) - Duration::days((n - 1) * 7);
+            Some((
+                sat.format("%Y-%m-%d").to_string(),
+                format_weekend_readable(sat),
+            ))
+        }
+        "week" | "weeks" => {
+            let d = anchor - Duration::days(n * 7);
+            Some((
+                d.format("%Y-%m-%d").to_string(),
+                format_readable_date(d),
+            ))
+        }
+        "month" | "months" => shift_year_month(anchor.year(), anchor.month(), -(n as i32)).map(
+            |(y, m)| {
+                (
+                    format!("{y:04}-{m:02}"),
+                    format!("{} {y}", month_full_name(m)),
+                )
+            },
+        ),
+        "year" | "years" => {
+            let y = anchor.year() - (n as i32);
+            (1900..=2100).contains(&y).then_some((format!("{y:04}"), format!("{y}")))
+        }
+        _ => None,
+    }
+}
+
 fn parse_anchor_naive_date(anchor_rfc3339: &str) -> Option<NaiveDate> {
     let s = anchor_rfc3339.trim();
     if s.len() < 10 {
@@ -987,6 +1036,7 @@ fn resolve_relative_dates_from_naive(statement: &str, anchor: NaiveDate) -> Vec<
         let t1 = tokens.get(i + 1).map(String::as_str);
         let t2 = tokens.get(i + 2).map(String::as_str);
         let t3 = tokens.get(i + 3).map(String::as_str);
+        let t4 = tokens.get(i + 4).map(String::as_str);
 
         // "day before yesterday"
         if t0 == "day" && t1 == Some("before") && t2 == Some("yesterday") {
@@ -1220,135 +1270,43 @@ fn resolve_relative_dates_from_naive(statement: &str, anchor: NaiveDate) -> Vec<
                 _ => {}
             }
         }
-        // "couple of <unit> ago"
-        if t0 == "couple" && t1 == Some("of") && t3 == Some("ago") {
-            match t2 {
-                Some("days") => {
-                    let d = anchor - Duration::days(2);
-                    push_unique_date(
-                        &mut out,
-                        "couple of days ago".into(),
-                        d.format("%Y-%m-%d").to_string(),
-                        format_readable_date(d),
-                    );
-                    i += 4;
-                    continue;
-                }
-                Some("weekends") => {
-                    let sat = most_recent_completed_weekend_start(anchor) - Duration::days(7);
-                    push_unique_date(
-                        &mut out,
-                        "couple of weekends ago".into(),
-                        sat.format("%Y-%m-%d").to_string(),
-                        format_weekend_readable(sat),
-                    );
-                    i += 4;
-                    continue;
-                }
-                Some("weeks") => {
-                    let d = anchor - Duration::days(14);
-                    push_unique_date(
-                        &mut out,
-                        "couple of weeks ago".into(),
-                        d.format("%Y-%m-%d").to_string(),
-                        format_readable_date(d),
-                    );
-                    i += 4;
-                    continue;
-                }
-                Some("months") => {
-                    if let Some((y, m)) = shift_year_month(anchor.year(), anchor.month(), -2) {
-                        push_unique_date(
-                            &mut out,
-                            "couple of months ago".into(),
-                            format!("{y:04}-{m:02}"),
-                            format!("{} {y}", month_full_name(m)),
-                        );
-                    }
-                    i += 4;
-                    continue;
-                }
-                Some("years") => {
-                    let y = anchor.year() - 2;
-                    if (1900..=2100).contains(&y) {
-                        push_unique_date(
-                            &mut out,
-                            "couple of years ago".into(),
-                            format!("{y:04}"),
-                            format!("{y}"),
-                        );
-                    }
-                    i += 4;
-                    continue;
-                }
-                _ => {}
-            }
-        }
-        // "<N> <day|week|month|year>(s) ago"
-        if let Some(n) = parse_small_count(t0)
-            && t2 == Some("ago")
+        // "couple of <unit> ago|earlier" / "a couple of <unit> ago|earlier"
+        if t0 == "couple"
+            && t1 == Some("of")
+            && is_past_relative_suffix(t3)
+            && let Some(unit) = t2
+            && let Some(suffix) = t3
+            && let Some((iso, readable)) = resolve_n_units_before_anchor(anchor, 2, unit)
         {
-            match t1 {
-                Some("day" | "days") => {
-                    let d = anchor - Duration::days(n);
-                    push_unique_date(
-                        &mut out,
-                        format!("{t0} {} ago", t1.unwrap_or("")),
-                        d.format("%Y-%m-%d").to_string(),
-                        format_readable_date(d),
-                    );
-                    i += 3;
-                    continue;
-                }
-                Some("weekend" | "weekends") => {
-                    let sat = most_recent_completed_weekend_start(anchor) - Duration::days((n - 1) * 7);
-                    push_unique_date(
-                        &mut out,
-                        format!("{t0} {} ago", t1.unwrap_or("")),
-                        sat.format("%Y-%m-%d").to_string(),
-                        format_weekend_readable(sat),
-                    );
-                    i += 3;
-                    continue;
-                }
-                Some("week" | "weeks") => {
-                    let d = anchor - Duration::days(n * 7);
-                    push_unique_date(
-                        &mut out,
-                        format!("{t0} {} ago", t1.unwrap_or("")),
-                        d.format("%Y-%m-%d").to_string(),
-                        format_readable_date(d),
-                    );
-                    i += 3;
-                    continue;
-                }
-                Some("month" | "months") => {
-                    if let Some((y, m)) = shift_year_month(anchor.year(), anchor.month(), -(n as i32)) {
-                        push_unique_date(
-                            &mut out,
-                            format!("{t0} {} ago", t1.unwrap_or("")),
-                            format!("{y:04}-{m:02}"),
-                            format!("{} {y}", month_full_name(m)),
-                        );
-                    }
-                    i += 3;
-                    continue;
-                }
-                Some("year" | "years") => {
-                    let y = anchor.year() - (n as i32);
-                    if (1900..=2100).contains(&y) {
-                        push_unique_date(
-                            &mut out,
-                            format!("{t0} {} ago", t1.unwrap_or("")),
-                            format!("{y:04}"),
-                            format!("{y}"),
-                        );
-                    }
-                    i += 3;
-                    continue;
-                }
-                _ => {}
-            }
+            let phrase = format!("couple of {unit} {suffix}");
+            push_unique_date(&mut out, phrase, iso, readable);
+            i += 4;
+            continue;
+        }
+        if t0 == "a"
+            && t1 == Some("couple")
+            && t2 == Some("of")
+            && is_past_relative_suffix(t4)
+            && let Some(unit) = t3
+            && let Some(suffix) = t4
+            && let Some((iso, readable)) = resolve_n_units_before_anchor(anchor, 2, unit)
+        {
+            let phrase = format!("a couple of {unit} {suffix}");
+            push_unique_date(&mut out, phrase, iso, readable);
+            i += 5;
+            continue;
+        }
+        // "<N> <day|week|month|year>(s) ago|earlier"
+        if let Some(n) = parse_small_count(t0)
+            && is_past_relative_suffix(t2)
+            && let Some(unit) = t1
+            && let Some(suffix) = t2
+            && let Some((iso, readable)) = resolve_n_units_before_anchor(anchor, n, unit)
+        {
+            let phrase = format!("{t0} {unit} {suffix}");
+            push_unique_date(&mut out, phrase, iso, readable);
+            i += 3;
+            continue;
         }
         // "in <N> <day|week|month|year>(s)"
         if t0 == "in"

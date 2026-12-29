@@ -4,7 +4,10 @@ use std::fs;
 use std::path::Path;
 use tempfile::tempdir;
 use thaladex_memory::{
-    cognitive::{format_resolved_date_note_for_fact, resolve_relative_dates_for_fact},
+    cognitive::{
+        format_resolved_date_note_for_fact, resolve_relative_dates, resolve_relative_dates_for_fact,
+        resolve_relative_dates_opt,
+    },
     compiler::{compile_context, CompileRequest, PackFormat},
     config::Config,
     index,
@@ -281,4 +284,106 @@ fn non_temporal_compile_pack_unchanged_without_relative_phrases() {
     let second = compile_context(&cfg, &req).unwrap();
     assert_eq!(first.compiled_text, second.compiled_text);
     assert!(!first.compiled_text.contains("[resolved dates:"));
+}
+
+#[test]
+fn relative_earlier_phrases_share_ago_date_math() {
+    let anchor = "2025-07-20T12:00:00Z";
+    let cases: &[(&str, &str, &str)] = &[
+        ("2 days earlier", "2 days earlier", "2025-07-18"),
+        ("two days earlier", "two days earlier", "2025-07-18"),
+        ("a week earlier", "a week earlier", "2025-07-13"),
+        ("three weeks earlier", "three weeks earlier", "2025-06-29"),
+        ("two months earlier", "two months earlier", "2025-05"),
+        ("one year earlier", "one year earlier", "2024"),
+        ("a couple of days earlier", "a couple of days earlier", "2025-07-18"),
+        ("couple of weeks earlier", "couple of weeks earlier", "2025-07-06"),
+        ("two days ago", "two days ago", "2025-07-18"),
+        ("ten days ago", "ten days ago", "2025-07-10"),
+    ];
+    for (stmt, phrase, iso) in cases {
+        let resolved = resolve_relative_dates(stmt, anchor);
+        assert_eq!(
+            resolved.len(),
+            1,
+            "statement {stmt:?} -> {resolved:?}"
+        );
+        assert_eq!(resolved[0].phrase, *phrase, "statement {stmt:?}");
+        assert_eq!(resolved[0].iso_date, *iso, "statement {stmt:?}");
+    }
+}
+
+#[test]
+fn relative_earlier_inline_anchor_switches_with_explicit_date() {
+    let stmt = "On 2025-07-20 the gauge calibrated. Two days earlier the lens was cleaned.";
+    let resolved = resolve_relative_dates_opt(stmt, None);
+    assert!(
+        resolved
+            .iter()
+            .any(|r| r.phrase == "two days earlier" && r.iso_date == "2025-07-18"),
+        "{resolved:?}"
+    );
+}
+
+#[test]
+fn undated_episode_never_fabricates_relative_earlier_dates() {
+    let ingested = "2026-04-10T08:00:00Z";
+    let resolved = resolve_relative_dates_for_fact(
+        "Technician: Two days earlier we replaced the seal.",
+        ingested,
+        ingested,
+        Some("2025-07-20T10:00:00Z"),
+        Some("ingest"),
+    );
+    assert!(
+        resolved.is_empty(),
+        "ingest-only basis must not anchor world event_time: {resolved:?}"
+    );
+    let no_basis = resolve_relative_dates_for_fact(
+        "Two days earlier the firmware rolled back.",
+        ingested,
+        ingested,
+        Some("2025-07-20T10:00:00Z"),
+        None,
+    );
+    assert!(
+        no_basis.is_empty(),
+        "missing source_time_basis must not fabricate dates: {no_basis:?}"
+    );
+}
+
+#[test]
+fn relative_earlier_month_and_leap_boundaries() {
+    let march_end = resolve_relative_dates(
+        "Calibration drift noted one month earlier.",
+        "2024-03-31T09:00:00Z",
+    );
+    assert!(
+        march_end
+            .iter()
+            .any(|r| r.phrase == "one month earlier" && r.iso_date == "2024-02"),
+        "{march_end:?}"
+    );
+
+    let leap_day = resolve_relative_dates(
+        "Two days earlier the relay tested clean.",
+        "2024-03-02T09:00:00Z",
+    );
+    assert!(
+        leap_day
+            .iter()
+            .any(|r| r.phrase == "two days earlier" && r.iso_date == "2024-02-29"),
+        "{leap_day:?}"
+    );
+
+    let year_edge = resolve_relative_dates(
+        "On 2025-01-05 stocktake closed. Two days earlier bins were reconciled.",
+        "2025-12-01T00:00:00Z",
+    );
+    assert!(
+        year_edge
+            .iter()
+            .any(|r| r.phrase == "two days earlier" && r.iso_date == "2025-01-03"),
+        "{year_edge:?}"
+    );
 }
