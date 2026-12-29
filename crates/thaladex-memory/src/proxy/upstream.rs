@@ -7,6 +7,8 @@ use axum::{
 use reqwest::Client;
 use std::time::Duration;
 
+const MAX_RESPONSE_BYTES: usize = 16 * 1024 * 1024;
+
 const HOP_BY_HOP: &[&str] = &[
     "connection",
     "keep-alive",
@@ -27,6 +29,10 @@ pub struct UpstreamClient {
     api_key: Option<String>,
 }
 
+fn bad_gateway(message: &'static str) -> (StatusCode, String) {
+    (StatusCode::BAD_GATEWAY, message.to_owned())
+}
+
 impl UpstreamClient {
     pub fn new(
         config: &crate::config::Config,
@@ -37,6 +43,8 @@ impl UpstreamClient {
         config.validate_chat_endpoint(endpoint)?;
         let client = Client::builder()
             .no_proxy()
+            .redirect(reqwest::redirect::Policy::none())
+            .tcp_nodelay(true)
             .timeout(timeout)
             .connect_timeout(Duration::from_secs(5))
             .pool_max_idle_per_host(4)
@@ -80,11 +88,11 @@ impl UpstreamClient {
             req = req.bearer_auth(key);
         }
         req = Self::copy_forward_headers(in_headers, req);
-        let upstream = req
+        let mut upstream = req
             .body(body.to_vec())
             .send()
             .await
-            .map_err(|e| (StatusCode::BAD_GATEWAY, format!("upstream request failed: {e}")))?;
+            .map_err(|_| bad_gateway("upstream request failed"))?;
 
         let status =
             StatusCode::from_u16(upstream.status().as_u16()).unwrap_or(StatusCode::BAD_GATEWAY);
@@ -102,44 +110,35 @@ impl UpstreamClient {
             }
         }
 
-        let content_type = upstream
+        let is_sse = upstream
             .headers()
             .get(header::CONTENT_TYPE)
             .and_then(|v| v.to_str().ok())
-            .unwrap_or("")
-            .to_ascii_lowercase();
-        let is_sse = content_type.contains("text/event-stream")
-            || upstream
-                .headers()
-                .get("transfer-encoding")
-                .and_then(|v| v.to_str().ok())
-                .is_some_and(|v| v.to_ascii_lowercase().contains("chunked"))
-                && content_type.contains("event-stream");
+            .and_then(|v| v.split(';').next())
+            .is_some_and(|mime| mime.trim().eq_ignore_ascii_case("text/event-stream"));
 
-        if is_sse {
-            let stream = upstream.bytes_stream();
-            use futures_util::StreamExt;
-            let body_stream = stream.map(|chunk| {
-                chunk
-                    .map(|b| axum::body::Bytes::from(b.to_vec()))
-                    .map_err(|e| std::io::Error::other(e.to_string()))
-            });
-            let mut response = Response::new(Body::from_stream(body_stream));
-            *response.status_mut() = status;
-            *response.headers_mut() = resp_headers;
-            if !response.headers().contains_key(header::CONTENT_TYPE) {
-                response
-                    .headers_mut()
-                    .insert(header::CONTENT_TYPE, HeaderValue::from_static("text/event-stream"));
+        let body = if is_sse {
+            use futures_util::TryStreamExt;
+            Body::from_stream(
+                upstream
+                    .bytes_stream()
+                    .map_err(|_| std::io::Error::other("upstream body read failed")),
+            )
+        } else {
+            let mut bytes = Vec::new();
+            while let Some(chunk) = upstream
+                .chunk()
+                .await
+                .map_err(|_| bad_gateway("upstream body read failed"))?
+            {
+                if chunk.len() > MAX_RESPONSE_BYTES - bytes.len() {
+                    return Err(bad_gateway("upstream response too large"));
+                }
+                bytes.extend_from_slice(&chunk);
             }
-            return Ok(response);
-        }
-
-        let bytes = upstream
-            .bytes()
-            .await
-            .map_err(|e| (StatusCode::BAD_GATEWAY, format!("upstream body read failed: {e}")))?;
-        let mut response = Response::new(Body::from(bytes));
+            Body::from(bytes)
+        };
+        let mut response = Response::new(body);
         *response.status_mut() = status;
         *response.headers_mut() = resp_headers;
         Ok(response)

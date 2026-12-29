@@ -1,3 +1,5 @@
+#![forbid(unsafe_code)]
+
 use serde_json::{Value, json};
 use std::{
     io::{Read, Write},
@@ -49,6 +51,28 @@ fn start_mock_upstream(
     sleep_ms: u64,
     capture: Arc<AtomicU64>,
 ) -> (thread::JoinHandle<()>, u16, Arc<AtomicBool>) {
+    start_mock_with_response(capture, move |stream| {
+        thread::sleep(Duration::from_millis(sleep_ms));
+        let body = json!({
+            "id": "mock-1",
+            "object": "chat.completion",
+            "choices": [{"index":0,"message":{"role":"assistant","content":"ok"},"finish_reason":"stop"}],
+            "usage": {"prompt_tokens": 8, "completion_tokens": 1, "total_tokens": 9}
+        });
+        let payload = serde_json::to_vec(&body).unwrap();
+        let response = format!(
+            "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+            payload.len()
+        );
+        stream.write_all(response.as_bytes())?;
+        stream.write_all(&payload)
+    })
+}
+
+fn start_mock_with_response(
+    capture: Arc<AtomicU64>,
+    respond: impl FnOnce(&mut std::net::TcpStream) -> std::io::Result<()> + Send + 'static,
+) -> (thread::JoinHandle<()>, u16, Arc<AtomicBool>) {
     let seen = Arc::new(AtomicBool::new(false));
     let seen_flag = seen.clone();
     let listener = TcpListener::bind("127.0.0.1:0").unwrap();
@@ -62,22 +86,7 @@ fn start_mock_upstream(
                 let _ = stream.read(&mut buf);
                 capture.fetch_add(1, Ordering::Relaxed);
                 seen_flag.store(true, Ordering::Relaxed);
-                if sleep_ms > 0 {
-                    thread::sleep(Duration::from_millis(sleep_ms));
-                }
-                let body = json!({
-                    "id": "mock-1",
-                    "object": "chat.completion",
-                    "choices": [{"index":0,"message":{"role":"assistant","content":"ok"},"finish_reason":"stop"}],
-                    "usage": {"prompt_tokens": 8, "completion_tokens": 1, "total_tokens": 9}
-                });
-                let payload = serde_json::to_vec(&body).unwrap();
-                let response = format!(
-                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
-                    payload.len()
-                );
-                let _ = stream.write_all(response.as_bytes());
-                let _ = stream.write_all(&payload);
+                let _ = respond(&mut stream);
                 return;
             }
             thread::sleep(Duration::from_millis(5));
@@ -287,21 +296,176 @@ fn withdraw_returns_fast_while_upstream_stalled() {
 
 #[test]
 fn secret_payload_is_blocked_before_forward() {
+    let secret = format!("sk-{}", "a".repeat(48));
+    assert_blocked_before_forward(json!({"role":"user","content": secret}));
+}
+
+fn assert_blocked_before_forward(message: Value) {
     let dir = tempdir().unwrap();
     let capture = Arc::new(AtomicU64::new(0));
     let (_up, up_port, _) = start_mock_upstream(0, capture.clone());
-    thread::sleep(Duration::from_millis(20));
-    let cfg = test_config(dir.path(), up_port);
-    let (px_port, _join) = start_proxy_server(cfg, up_port);
-    let secret = format!("sk-{}", "a".repeat(48));
+    let (px_port, _join) = start_proxy_server(test_config(dir.path(), up_port), up_port);
     let req = json!({
         "model": "mock",
-        "messages": [{"role":"user","content": secret}]
+        "messages": [{"role":"user","content":"run the tool"}, message]
     });
     let (status, body) = http_post_json(px_port, "/v1/chat/completions", &req);
-    assert_eq!(status, 422);
-    assert_eq!(body["code"], "REDACTION_BLOCKED");
     assert_eq!(capture.load(Ordering::Relaxed), 0);
+    assert_eq!(status, 400);
+    assert_eq!(body["code"], "REDACTION_BLOCKED");
+}
+
+#[test]
+fn secret_in_tool_call_arguments_is_blocked_before_forward() {
+    let arguments = json!({"api_key": "a".repeat(32)}).to_string();
+    assert_blocked_before_forward(json!({
+        "role": "assistant", "content": null,
+        "tool_calls": [{"id": "call_1", "type": "function",
+            "function": {"name": "lookup", "arguments": arguments}}]
+    }));
+}
+
+#[test]
+fn secret_in_legacy_function_arguments_is_blocked_before_forward() {
+    let arguments = json!({"query": format!("sk-{}", "a".repeat(48))}).to_string();
+    assert_blocked_before_forward(json!({
+        "role": "assistant", "content": "checking",
+        "function_call": {"name": "lookup", "arguments": arguments}
+    }));
+}
+
+#[test]
+fn nested_content_and_split_text_secrets_are_blocked_before_forward() {
+    let secret = format!("sk-{}", "a".repeat(48));
+    assert_blocked_before_forward(json!({
+        "role": "user", "content": [{"text":"ok"}, {"metadata":{"values":[null, true, secret]}}]
+    }));
+    assert_blocked_before_forward(json!({
+        "role": "user", "content": [{"text":"sk-"}, {"text":"a".repeat(48)}]
+    }));
+}
+
+#[tokio::test]
+async fn passthrough_only_forwards_checked_fields() {
+    let dir = tempdir().unwrap();
+    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let echo = axum::Router::new().route(
+        "/v1/chat/completions",
+        axum::routing::post(|body: String| async move { body }),
+    );
+    tokio::spawn(async move { axum::serve(listener, echo).await.unwrap() });
+    let cfg = test_config(dir.path(), port);
+    let (px_port, _join) = tokio::task::spawn_blocking(move || start_proxy_server(cfg, port))
+        .await
+        .unwrap();
+    let secret = format!("sk-{}", "a".repeat(48));
+    let payload = format!(
+        r#"{{"model":"mock","messages":[{{"role":"user","content":"{secret}","content":"hello"}}]}}"#
+    );
+    let response = reqwest::Client::builder()
+        .no_proxy()
+        .build()
+        .unwrap()
+        .post(format!("http://127.0.0.1:{px_port}/v1/chat/completions"))
+        .header("Content-Type", "application/json")
+        .body(payload)
+        .send()
+        .await
+        .unwrap();
+    assert_eq!(response.status(), 200);
+    let forwarded = response.text().await.unwrap();
+    assert!(forwarded.contains("hello"));
+    assert!(!forwarded.contains(&secret));
+}
+
+fn post_to_mock(up_port: u16) -> (u16, Value) {
+    let dir = tempdir().unwrap();
+    let (px_port, _join) = start_proxy_server(test_config(dir.path(), up_port), up_port);
+    let req = json!({"model":"mock","messages":[{"role":"user","content":"hello"}]});
+    http_post_json(px_port, "/v1/chat/completions", &req)
+}
+
+#[test]
+fn upstream_redirect_is_not_followed() {
+    let redirected = Arc::new(AtomicU64::new(0));
+    let (_target, port, _) = start_mock_upstream(0, redirected.clone());
+    let (_up, up_port, _) = start_mock_with_response(Arc::default(), move |stream| {
+        write!(
+            stream,
+            "HTTP/1.1 302 Found\r\nLocation: http://127.0.0.1:{port}/redirected\r\nContent-Length: 0\r\nConnection: close\r\n\r\n"
+        )
+    });
+    let (status, _) = post_to_mock(up_port);
+    assert_eq!(redirected.load(Ordering::Relaxed), 0);
+    assert_eq!(status, 302);
+}
+
+fn mock_large_response(content_type: &'static str, extra_byte: bool) -> u16 {
+    let (_up, up_port, _) = start_mock_with_response(Arc::default(), move |stream| {
+        write!(
+            stream,
+            "HTTP/1.1 200 OK\r\nContent-Type: {content_type}\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n"
+        )?;
+        let chunk = vec![b' '; 64 * 1024];
+        for _ in 0..256 {
+            write!(stream, "{:x}\r\n", chunk.len())?;
+            stream.write_all(&chunk)?;
+            stream.write_all(b"\r\n")?;
+        }
+        if extra_byte {
+            stream.write_all(b"1\r\n0\r\n")?;
+        }
+        stream.write_all(b"0\r\n\r\n")
+    });
+    up_port
+}
+
+#[test]
+fn oversized_chunked_non_sse_response_returns_bad_gateway() {
+    let (status, body) = post_to_mock(mock_large_response("application/json", true));
+    assert_eq!(status, 502);
+    assert_eq!(
+        body,
+        json!({"error":{"message":"upstream response too large"}})
+    );
+}
+
+#[tokio::test]
+async fn response_limit_is_inclusive_and_exempts_sse() {
+    let dir = tempdir().unwrap();
+    let limit = 16 * 1024 * 1024;
+    for (content_type, extra_byte) in [
+        ("text/plain", false),
+        ("text/event-stream; charset=utf-8", true),
+    ] {
+        let port = mock_large_response(content_type, extra_byte);
+        let cfg = test_config(dir.path(), port);
+        let client = UpstreamClient::new(
+            &cfg,
+            cfg.llm_endpoint.as_deref().unwrap(),
+            Duration::from_secs(15),
+            None,
+        )
+        .unwrap();
+        let response = client
+            .forward_chat(&Default::default(), b"{}")
+            .await
+            .unwrap();
+        assert_eq!(response.status(), 200);
+        let bytes = axum::body::to_bytes(response.into_body(), limit + 1)
+            .await
+            .unwrap();
+        assert_eq!(bytes.len(), limit + usize::from(extra_byte));
+    }
+}
+
+#[test]
+fn upstream_transport_error_does_not_expose_endpoint() {
+    let (_up, up_port, _) = start_mock_with_response(Arc::default(), |_| Ok(()));
+    let (status, body) = post_to_mock(up_port);
+    assert_eq!(status, 502);
+    assert_eq!(body, json!({"error":{"message":"upstream request failed"}}));
 }
 
 #[test]

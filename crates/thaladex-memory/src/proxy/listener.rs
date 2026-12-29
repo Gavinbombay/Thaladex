@@ -268,11 +268,31 @@ fn estimate_messages_tokens(messages: &[Value]) -> usize {
         .sum()
 }
 
-fn check_messages_secrets(messages: &[Value]) -> Result<(), &'static str> {
+fn check_json_secrets(value: &Value) -> Result<(), redaction::RedactionBlocked> {
+    match value {
+        Value::String(text) => redaction::check_secrets(text)?,
+        Value::Array(items) => {
+            for item in items {
+                check_json_secrets(item)?;
+            }
+        }
+        Value::Object(fields) => {
+            for (name, field) in fields {
+                redaction::check_secrets(name)?;
+                check_json_secrets(field)?;
+            }
+        }
+        Value::Null | Value::Bool(_) | Value::Number(_) => {}
+    }
+    Ok(())
+}
+
+fn check_messages_secrets(messages: &[Value]) -> Result<(), redaction::RedactionBlocked> {
     for msg in messages {
-        let text = message_text(msg);
-        if let Err(blocked) = redaction::check_secrets(&text) {
-            return Err(blocked.rule);
+        check_json_secrets(msg)?;
+        // Compilation joins text parts, which can reconstruct a split secret.
+        if msg.get("content").is_some_and(Value::is_array) {
+            redaction::check_secrets(&message_text(msg))?;
         }
     }
     Ok(())
@@ -347,14 +367,14 @@ async fn chat_completions(State(state): State<AppState>, request: Request) -> Re
         Err(_) => return generic_error(StatusCode::BAD_REQUEST),
     };
     let messages = match payload.get("messages").and_then(Value::as_array) {
-        Some(m) if !m.is_empty() => m.clone(),
+        Some(m) if !m.is_empty() => m,
         _ => return generic_error(StatusCode::BAD_REQUEST),
     };
 
-    if let Err(rule) = check_messages_secrets(&messages) {
+    if let Err(blocked) = check_messages_secrets(messages) {
         return proxy_json_error(
-            StatusCode::UNPROCESSABLE_ENTITY,
-            json!({"error":"REDACTION_BLOCKED","code":"REDACTION_BLOCKED","rule":rule}),
+            StatusCode::BAD_REQUEST,
+            json!({"error":"REDACTION_BLOCKED","code":"REDACTION_BLOCKED","rule":blocked.rule}),
         );
     }
 
@@ -395,15 +415,15 @@ async fn chat_completions(State(state): State<AppState>, request: Request) -> Re
         Err(_) => return generic_error(StatusCode::BAD_REQUEST),
     };
 
-    let est_tokens = estimate_messages_tokens(&messages);
-    let do_compile = should_compile_messages(&messages, est_tokens, &resolved_reader, &state.proxy);
+    let est_tokens = estimate_messages_tokens(messages);
+    let do_compile = should_compile_messages(messages, est_tokens, &resolved_reader, &state.proxy);
 
-    let forward_body = if do_compile {
-        let Some(query) = last_user_query(&messages) else {
+    if do_compile {
+        let Some(query) = last_user_query(messages) else {
             return generic_error(StatusCode::BAD_REQUEST);
         };
         let query_for_compile = query.clone();
-        let tail = select_tail(&messages, state.proxy.tail_msgs);
+        let tail = select_tail(messages, state.proxy.tail_msgs);
         let cfg = state.config.clone();
         let proxy_cfg = state.proxy.clone();
         let compile_budget = proxy_cfg
@@ -435,8 +455,7 @@ async fn chat_completions(State(state): State<AppState>, request: Request) -> Re
                     .chat_compiled
                     .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
                 let new_messages = inject_compiled_messages(&compiled_text, &query, tail);
-                payload["messages"] = json!(new_messages);
-                serde_json::to_vec(&payload).unwrap_or(raw_body)
+                payload["messages"] = Value::Array(new_messages);
             }
             Ok(Err(err)) if err.is::<index::BuildBusy>() => {
                 return generic_error(StatusCode::SERVICE_UNAVAILABLE);
@@ -449,7 +468,12 @@ async fn chat_completions(State(state): State<AppState>, request: Request) -> Re
             .session
             .chat_passthrough
             .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-        raw_body
+    }
+
+    // Raw input may contain duplicate fields discarded before secret checks.
+    let forward_body = match serde_json::to_vec(&payload) {
+        Ok(body) => body,
+        Err(_) => return generic_error(StatusCode::INTERNAL_SERVER_ERROR),
     };
 
     match state
