@@ -1,6 +1,6 @@
 # Thaladex v1.0 Contract Surface
 
-Status: Documents the `1.0.0-rc.1` compatibility boundary (schema user_version `8` unchanged). The RC track name is `1.0.0-rc.1`; `thaladex-memory --version` and `/health` may still report `0.6.1` on pre-consolidation builds until the crate version is bumped.
+Status: Documents the `v0.7.0` compatibility boundary (schema `user_version = 8` unchanged, `thaladex-memory 0.7.0` reported by `--version` and `GET /health`). Final `v1.0.0` contract freeze remains open under [docs/ROADMAP.md](ROADMAP.md) (`v0.9` row `094` and `v1.0` rows `125`/`126`).
 
 Scope: Stable CLI entrypoints, HTTP routes, MCP tools, completeness diagnostics, and shipped configuration profiles for operators and integrators.
 

@@ -77,11 +77,11 @@ Systemd units set `MemoryMax=4G` as a conservative starter; raise it when indexe
    sudo -u thaladex-memory /usr/local/bin/thaladex-memory /etc/thaladex-memory/config.toml verify-ledger
    ```
 
-## Upgrading from v0.6.0 to v1.0.0-rc.1
+## Upgrading from v0.6.0 to v0.7.0 (Prior v1.0.0-rc.1 Track)
 
 Schema user_version stays `8`; the RC upgrades the binary and documentation contract without an in-place migration.
 
-The **1.0.0-rc.1** name is the consolidated release track (documentation, configs, operator guides). Individual integration lanes may still ship a crate and binary that report **`0.6.1`** via `thaladex-memory --version` and `/health` until C8-L5 bumps `Cargo.toml` to `1.0.0-rc.1`. Treat the RC as the compatibility boundary in docs, not the semver string on the binary, when they differ.
+The **`v0.7.0`** candidate (`release/v0.7.0-candidate` @ `71f5176`, binary `47a22f4f...`, schema `user_version = 8`) reports **`thaladex-memory 0.7.0`** via `--version` and `GET /health`. It supersedes the earlier `1.0.0-rc.1` doc track label; see `docs/ROADMAP.md` for the revised `v0.7 -> v0.8 -> v0.9 -> v1.0` milestone plan.
 
 1. Stop the running service cleanly so SQLite checkpoints the WAL:
    ```bash
@@ -117,7 +117,7 @@ The **1.0.0-rc.1** name is the consolidated release track (documentation, config
    scripts/install-local.sh --bin target/release/thaladex-memory --init-config
    ```
 
-## Rolling Back from v1.0.0-rc.1 to v0.6.0
+## Rolling Back from v0.7.0 to v0.6.0
 
 Rolling back requires restoring the pre-upgrade binary **and** state snapshot taken before the RC wrote new data.
 

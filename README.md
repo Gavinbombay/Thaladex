@@ -11,7 +11,7 @@
 **Thaladex is a portable, single-binary, `#![forbid(unsafe_code)]` Rust memory engine (`v0.6.0`) built to make the AI resources you already have go further, without demanding bigger context windows, bigger GPUs, or extra LLM calls.** Its core memory engine requires `0 B` GPU VRAM (running locally on CPU or Intel NPU/iGPU; optional inference backends vary), delivers `0.224 ms` p50 compiled-context cache hits (`2.34 ms` warm p50 ANN at `1M` vectors), and works with both local models and MCP clients including Claude, Gemini, Codex, Cursor, and OpenCode. It combines Markdown/code vault indexing with SQLite-backed episodic and bi-temporal factual memory, hybrid lexical/vector retrieval with selective Stage-2 reranking (upgraded pure-Rust heuristic + companion [Cadence v2.0](https://github.com/Gavinbombay/Cadence)), multi-hop graph expansion, a token-budget context compiler, a tamper-evident SHA-256 audit ledger, and an embedded zero-CDN web explorer.
 
 
-> **v1.0.0 Candidate Status (`d15bca8`):** Cycle 9 qualification complete (`577` passed / `0` failed / `3` ignored, `LUNA_AUDIT_V10_FINAL: PASS` 0/0/0/0/0, native Rust `serve-proxy`, zero Python runtime deps, `MEMORY_SCHEMA_VERSION = 8`). Awaiting operator approval to merge/tag; see [CHANGELOG.md](CHANGELOG.md) and [BENCHMARKS.md](BENCHMARKS.md).
+> **v0.7.0 Candidate Status (`71f5176`):** Qualified release candidate (`thaladex-memory 0.7.0`, binary `47a22f4f...`, `596` passed / `0` failed / `3` ignored, `LUNA_AUDIT_V070_FINAL: PASS` 0/0/0/0, native Rust `rust_only` recommended default, zero Python runtime deps, `MEMORY_SCHEMA_VERSION = 8`). Not `v1.0.0`: see the revised 126-row roadmap (`v0.7 -> v0.8 -> v0.9 -> v1.0`) in [docs/ROADMAP.md](docs/ROADMAP.md), plus [CHANGELOG.md](CHANGELOG.md) and [BENCHMARKS.md](BENCHMARKS.md). Awaiting explicit operator approval to merge/tag.
 
 ### 3-Command Quickstart
 
@@ -335,7 +335,7 @@ See [AUDIT.md](AUDIT.md) for the v0.6.0 4-wave Cloudflare Security Audit (0 conf
 
 ## Road to v1.0
 
-Thaladex follows a milestone-driven path to `v1.0.0`, keeping `0` default write-path LLM calls, safe Rust (`#![forbid(unsafe_code)]`), and transparent benchmark receipts at every step:
+Thaladex follows a four-stage path (`v0.7 -> v0.8 -> v0.9 -> v1.0`, see [docs/ROADMAP.md](docs/ROADMAP.md) for all `126` tracked commitments: `77` Implemented & Verified, `42` Incomplete, `2` Deliberately Deferred, `5` Superseded), keeping `0` default write-path LLM calls, safe Rust (`#![forbid(unsafe_code)]`), and transparent benchmark receipts at every step:
 
 | Version | Status | Delivered / Planned Scope |
 | :--- | :--- | :--- |
@@ -344,7 +344,10 @@ Thaladex follows a milestone-driven path to `v1.0.0`, keeping `0` default write-
 | **`v0.5.0`** | **Shipped (2026-12-12)** | Subtractive audit, schema v8 + `0.224 ms` compile LRU cache, selective Cadence margin gating (`-23.5%` calls), upgraded pure-Rust reranker, table-aware chunking, packaged context proxy (`24/32` held-out RTX 3060 coding, `0` overflows), `98.7%` 120-session replay token reduction, persistence chaos + live-verified `v0.4.0` rollback |
 | **`v0.6.0`** | **Shipped (2026-12-22)** | Combined default (`cand_margin015`), `+10.71%` LoCoMo / `+20.00%` LongMemEval / `+4.35%` CL-Bench 27 (`-13.76%` tokens vs `v0.5.1`), `16/16` live local RTX 3060 / dual-GPU OpenCode/LMX finalizers (`0` overflows), durable `source_ref_tombstones` (`409`), 7 security patches, 4-wave Cloudflare audit (`0` confirmed), hardened systemd packaging, and refreshed scientific-instrumentation release visuals |
 | **`v0.7.0`** | Next | Multi-message chronological event-date resolution, broader unseen generalization evaluation, `dirfd` + `O_NOFOLLOW` checkpoint locking, and duplicate-header rejection in `thaladex_proxy.py` |
-| **`v1.0.0`** | Target | Frozen API/schema/MCP compatibility contract, multi-client production hardening, and complete end-to-end reproducibility suite |
+| **`v0.7.0`** | Qualified RC (`71f5176`) | Corpus-local BM25 (`OPP-12`), structured-role hard authority (`eligibility.rs`), unseen `511`-item holdout (`rust_only` `308/511`), 5-trial proxy reconciliation, native Rust default |
+| **`v0.8.x`** | Open (`23` rows) | Memory intelligence & substantive architectural completion (role/structural scoring, additive `OPP-10` PPR, `OPP-11..18/21`, durable prefs, NOD A/B/C, HorizonKV A/B/C) |
+| **`v0.9.x`** | Open (`17` rows) | Remaining architecture closure, scalability, competitive benchmarking, interoperability, sustained validation, `.tseg` format freeze |
+| **`v1.0.0`** | Target (`2` rows: `125`, `126`) | Simplification, redundancy reduction, stability, documentation, final security & confidence qualification |
 
 ## License
 

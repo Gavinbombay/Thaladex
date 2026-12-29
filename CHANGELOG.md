@@ -5,9 +5,29 @@ All notable changes to Thaladex are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [1.0.0-rc.1] - Unreleased
+## [0.7.0] - Candidate (`71f5176`, Unreleased)
 
-Release track **1.0.0-rc.1** names the v1.0 compatibility boundary in docs and configs. `Cargo.toml` may remain `0.6.1` on this lane, so `thaladex-memory --version` can still print `0.6.1` until a later consolidation bump.
+Candidate version **`0.7.0`** (`Cargo.toml` and `Cargo.lock` bumped from `1.0.0-rc.1` to `0.7.0`, zero unrelated dependency changes; `thaladex-memory --version` and `GET /health` report `0.7.0`). `v0.7.0` is **not** `v1.0.0`: `v0.8`, `v0.9`, and `v1.0` milestones remain explicitly open in [docs/ROADMAP.md](docs/ROADMAP.md) (`77` Verified, `42` Incomplete, `2` Deferred, `5` Superseded across `126` rows).
+
+### Fixed (v0.7.0 Closure, Option B)
+
+- **Hard role-authority provenance (`eligibility.rs`)**: Closed the Cycle 10 Luna Low finding (`eligibility.rs:443`). Hard `RoleCondition::{UserAuthored, AssistantAuthored}` verification now requires structured `episodes.role` provenance (`resolve_structured_role`); inline speaker labels (`User:`, `Human:`, `Assistant:`, `AI:`) remain strictly limited to `SelectedItem.inferred_role` display and soft `1.12x` preference tie-breaking when `episodes.role` is absent, and never override structured roles. Added `tests/v070_role_authority_hardening.rs` (5/5 adversarial and legitimate regression tests).
+- **Corpus-local BM25 (`OPP-12`)**: Cycle 10 (`cbba612e`) isolated FTS5 Okapi BM25 IDF/`avgdl` per corpus and layer via snapshot-scoped temp tables invalidated on `store_gen`.
+- **History score-unit alignment & neighbor eligibility gate**: Aligned historical predecessor score units with active `0..1` blended scale and verified eligibility before neighbor attachment.
+- **Combined rerank pool & damping calibration**: Matched Stage-1 fetch width to `config.rerank_candidates` on Combined/External with post-rerank `truncate(max_candidates)`, narrow-spread external damping (`< 0.05`), and smooth `below_window_scale` tail floor.
+- **Version metadata**: `crates/thaladex-memory/Cargo.toml` and `Cargo.lock` (`thaladex-memory` entry only) updated to `0.7.0`.
+
+### Verified (v0.7.0 Binary `47a22f4f...`)
+
+- **Tests & Security**: `596` passed, `0` failed, `3` ignored (opt-in heavy/live benchmarks); `0` clippy warnings; `0` `.py` edits vs `5bd8fdc`; `MEMORY_SCHEMA_VERSION = 8`; `#![forbid(unsafe_code)]`; `crew-scan.py` `0` new findings; `LUNA_AUDIT_V070_FINAL: PASS` (`gpt-6-luna` high, `0` Critical/High/Medium/Low, `1` Info coverage note).
+- **Retrieval & Unseen `511`-item Cohort**: `108/108` CL-Bench tasks byte-identical to Cycle 10 `21d60d73`; all `65` changed QA tasks live-requalified on Echo (`36 -> 37`, `1 F->P` on `disc_rust 195a1a1b` preference, `0 P->F`). Recommended default **`rust_only` (`configs/v10-rust-only.toml`)** scored **`308/511` (`+2.74 pp`)** on unseen (`0/0` LoCoMo-94/LME-60 regressions, `199->213/357` CL-Bench-Unseen-27, `67.6 ms` CLB p50). Optional **`combined` (`configs/v10-recommended.toml`)** scored `288/511` (`-0.59 pp`: QA `+1.06/+1.67 pp`, CL-Bench `197->192`, strict `9->6`, `12x-20x` slower compile).
+- **Persistent-Agent Regressions**: `Q08` `0/2 -> 2/2 PASS` (`Q11-NC`/`Q12-NC` `2/2`, `NC_OK: True`); `P01` `5/5 PASS` (`1` `expand_span` recovery); `Temporal v2` `20/20 PASS` (`T01..T06-NC`, `NC_OK: True`).
+- **5-Trial Proxy Concurrency Reconciliation**: `>= 1000 ms` SYN-retransmit tail events: Rust `0`, Python `5` (`ThreadingHTTPServer` `request_queue_size=5`). Median (min..max): cold start `11.18 (10.58..12.31)` vs `134.47 (86.89..149.15) ms`; steady/peak RSS `11.79/18.86` vs `50.80/65.47 MiB`; SSE TTFT p50 `0.99 (0.60..1.31)` vs `11.04 (10.72..11.82) ms`; withdrawal `1.04 (0.65..2.44)` vs `3.76 (2.17..5.50) ms`; `c16` `1,860.04` vs `474.09 (14.85..1,153.09) RPS`; `c32` `1,418.73 (1,399.35..1,806.99)` vs `31.50 (25.94..1,620.47) RPS`.
+- **DX, Upgrade & Contracts**: `v0.6.0 -> v0.7.0` populated upgrade `ok: true`, `10/10` configs parse, `VACUUM INTO` SHA parity (`a52cbc82...`), `SIGTERM` WAL `0`, `SIGKILL` integrity `ok`, `23` MCP tools, `/health` returns only `mode, ok, uptime, version` (`"0.7.0"`), `/v1/proxy/status` `401/401/200`.
+
+### Historical Pre-0.7 Track Notes (Retained for Auditability)
+
+#### [Prior 1.0.0-rc.1 Track Label - Re-targeted to 0.7.0]
 
 ### Added
 
@@ -35,7 +55,7 @@ Release track **1.0.0-rc.1** names the v1.0 compatibility boundary in docs and c
 ### Cycle 9 Final Qualification Summary (`d15bca8`, binary `bea490fecb...`, awaiting release approval)
 
 - **Security (`LUNA_AUDIT_V10_FINAL: PASS`)**: Moved `tombstone_epoch` and `store_gen` off public `GET /health` to authenticated loopback `GET /v1/proxy/status` (Critical `0`, High `0`, Medium `0`, Low `0`, Info `0`).
-- **Native Rust proxy vs legacy Python (equal HTTP 200 withdrawal during 2s stall)**: Cold start `11.29` vs `145.21 ms` (`12.9x`), steady/peak RSS `12.11/18.87` vs `50.75/63.68 MiB`, SSE TTFT p50 `0.59` vs `10.89 ms`, stall withdrawal `1.04` vs `7.59 ms` (`7.3x`), `N=16` `2,078.78` vs `15.59 RPS` (`133x`), `N=32` `1,846.87` vs `17.25 RPS` (`107x`). Uncontended single-req medians (`2K/16K/64K`) favored Python by ~1 ms. Legacy Python retained only as deprecated historical archive outside production packaging.
+- **Native Rust proxy vs legacy Python (historical C9 single-trial superseded by v0.7.0 5-trial reconciliation above)**: Single-trial C9 bursts hit Python's `request_queue_size=5` SYN-retransmit timer (`1025-1854 ms` tails). Use the v0.7.0 5-trial medians and ranges above for all performance claims. Legacy Python retained only as deprecated historical archive outside production packaging.
 - **Clean event-time traditional benchmarks (`529` items, 0 fake `2026-01-01` notes)**: `rust_only` pooled `365/529 -> 371/529` (`+1.13 pp`, CL-Bench `268 -> 273`, `5 F->P / 0 P->F`, `p=0.0625`); `combined` pooled `389/529 -> 388/529` (`-0.19 pp`, CL-Bench `289 -> 291`, `-1,235` tokens; LongMemEval-60 `35/60 -> 33/60`, `-3.33 pp`, `0/2`, `p=0.50`, disclosed boundary trade-off from `(anchor YYYY-MM-DD)` provenance).
 - **Local AI & VRAM efficiency (RTX 3060 12 GB, 24 QA)**: `Qwen3-8B Q8_0` raw `32K` FP16-KV fails to allocate context; `Q4_K_M` raw `16K` scores `9/24` (`37.5%`, `6.82 s` prefill, `5.46 Wh`); `Q8_0` + `v1.0` (`4K`) fits in `8,492 MiB` and scores `13/24` (`54.2%`, `1.30 s` prefill, `1.55 Wh`). No physical KV-cache compression claimed.
 - **Final-binary showcases (`bea490fecb...`, `PARTIAL_RUN` slices)**: `Q08` (`10a1b2f7` vs `bea490fecb`) `0/2` (`3` calls, `9,455` tok) -> `2/2` (`1` call, `3,723` tok, `-60.6%`, rollup `ENGINE_IMPROVEMENT`); `P01` (`c6_cand` `a6ec264a` vs `bea490fecb`) `1/5` (`6` calls, `30,759` tok) -> `5/5` (`3` calls, `14,777` tok, `-52.0%`, 4 `ENGINE_ATTRIBUTABLE` flips; rollup `NC_OK: false` because NCs omitted); `32K N02` (`a6ec264a` vs `bea490fecb`, `UD-IQ2_XXS`) `0/4` (`94,389` tok, `err=1`) -> `2/4` (`26,203` tok, `err=0`, `-72.2%`, `expand_span` called twice on chunks 5 and 8; rollup `NC_OK: false` because NCs omitted). `V02` baseline overflowed `32K` at `39,354` tokens.

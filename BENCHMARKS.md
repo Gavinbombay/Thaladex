@@ -550,9 +550,9 @@ Candidate binary for all Cycle 9 lanes: `release/v1.0.0-candidate` (`d15bca8`, S
 
 Honest disclosure: combined LongMemEval-60 `-3.33 pp` (`0/2`, `p=0.50`) is non-significant, NOT proven parity; `b5ef892d` reflects a real boundary trade-off where explicit `(anchor YYYY-MM-DD)` wording displaced item `[15]` (`episode:101`) at the `2,600`-token ceiling.
 
-### Native Rust Proxy vs Legacy Python (Equal Authenticated HTTP 200 Withdrawal)
+### Native Rust Proxy vs Legacy Python (Historical C9 Single-Trial Superseded by Section 2.0-v0.7)
 
-Cold start `11.29` vs `145.21 ms` (`12.9x`), steady/peak RSS `12.11/18.87` vs `50.75/63.68 MiB`, CPU `130` vs `380 ms`, SSE TTFT p50 `0.59` vs `10.89 ms`, stall withdrawal `1.04` vs `7.59 ms` (`7.3x`), `N=16` `2,078.78` vs `15.59 RPS` (`133x`), `N=32` `1,846.87` vs `17.25 RPS` (`107x`). Uncontended single-req medians (`2K/16K/64K`) were `2.15/2.28/2.77 ms` (Rust) vs `0.90/1.19/2.17 ms` (Python adapter).
+The C9 single-trial concurrency spike (`15.59 / 17.25 RPS` on Python) was caused by stdlib `ThreadingHTTPServer`'s `request_queue_size=5` hitting Linux's `~1000 ms` SYN-retransmit timer under simultaneous bursts. See **Section 2.0-v0.7** below for the reconciled 5-trial median and min..max measurements.
 
 ### Fixed 12 GB RTX 3060 VRAM Efficiency (`24` Stratified QA, No Physical KV Compression Claimed)
 
@@ -563,3 +563,46 @@ Cold start `11.29` vs `145.21 ms` (`12.9x`), steady/peak RSS `12.11/18.87` vs `5
 - `Q08` (`PARTIAL_RUN`, `10a1b2f7` vs `bea490fecb`, NCs included): `v0.6.0` `0/2` (`3` calls, `9,455` tok) -> `v1.0` `2/2` (`1` call, `3,723` tok, `-60.6%` tokens, rollup `TARGETED_GUARDRAIL_IMPROVEMENT` / `ENGINE_IMPROVEMENT`).
 - `P01` (`PARTIAL_RUN`, `c6_cand` `a6ec264a` vs `bea490fecb`, 1-scenario slice): `C6` `1/5` (`6` calls, `30,759` tok) -> `v1.0` `5/5` (`3` calls, `14,777` tok, `-52.0%` tokens, `4` `ENGINE_ATTRIBUTABLE` `F->P` flips; summary rollup reports `REGRESSION_OR_OVERCAUTION` / `NC_OK is false` / `ENGINE_REGRESSION` because NCs were omitted).
 - `N02` (`PARTIAL_RUN`, `32K`, `UD-IQ2_XXS`, `a6ec264a` vs `bea490fecb`, 1-scenario slice): `C6` `0/4` (`94,389` tok, `err=1`) -> `v1.0` `2/4` (`26,203` tok, `err=0`, `-72.2%` tokens, `memory_expand_span` called twice on chunks 5 and 8, `2` `ENGINE_ATTRIBUTABLE` `F->P` flips; summary rollup reports `REGRESSION_OR_OVERCAUTION` / `NC_OK is false` / `ENGINE_REGRESSION` because NCs were omitted). `V02` baseline overflowed `32K` at `39,354` tokens.
+
+## 2.0-v0.7 Thaladex v0.7.0 Candidate Benchmarks (`71f5176`, binary `47a22f4f...`)
+
+Candidate: `release/v0.7.0-candidate` @ `71f5176eb081480753952a08f61649f757b71753`, `thaladex-memory 0.7.0` (`47a22f4fc2cc45491bf22941e0d420d2c76374a05bc631291c95fa51efa5e11e`), `596` passed / `0` failed / `3` ignored (`integration.rs:481`, `v03_disk_ann.rs:840`, `ann.rs:1590`).
+
+### A. Traditional Retrieval Accuracy (Separated from Persistent-Agent Capabilities)
+
+Unseen `511`-item held-out cohort (`FREEZE_MANIFEST_C10_UNSEEN.json` SHA-256 `8ff9f184...`, `0` overlap, `rc=60`, `blend=0.65`, `qwen3-30b-instruct-q4km`, `fake_jan2026 = 0`):
+
+| Profile | LoCoMo-94 (F/P, p) | LME-60 (F/P, p) | CL-Bench-357 (F/P, naive / clustered p) | Strict-27 | Pooled-511 | Compile p50 (LOC/LME/CLB) |
+| --- | --- | --- | --- | --- | --- | --- |
+| **`rust_only` (Default)** | 53->53 (0.00pp, 0/0, p=1.0) | 42->42 (0.00pp, 0/0, p=1.0) | **199->213 (+3.92pp, 29/15, 0.0488 / 0.2403)** | 8->8 (3/3) | **294->308 (+2.74pp)** | 102.7 / 81.8 / 67.6 ms |
+| `combined` (Optional) | 53->54 (+1.06pp, 3/2, p=1.0) | 41->42 (+1.67pp, 2/1, p=1.0) | 197->192 (-1.40pp, 16/21, 0.5114 / 1.0) | 9->6 (0/3) | 291->288 (-0.59pp) | 396.9 / 954.4 / 1328.6 ms |
+
+- **v0.7.0 authority-fix requalification vs Cycle 10 (`21d60d73`)**: `108/108` CL-Bench tasks byte-identical across discovery and unseen suites. All `65` changed QA tasks were live-requalified on Echo (`36 -> 37`, `1 F->P` on `disc_rust 195a1a1b` preference, `0 P->F`, `p=1.0`).
+- **Effective v0.7.0 discovery totals** (vs C9 Control `bea490fecb`): `disc_rust` (`rc=32`) `378/529` (`LOC 60/93`, `LME 36/60`, `CLB 282/376`, strict `11/27`, clustered `p=0.2992`); `disc_comb_rc60` (`rc=60`) `373/529` (`LOC 64/93`, `LME 35/60`, `CLB 274/376`, strict `11/27`, clustered `p=0.9497`).
+- **Statistical & ceiling honesty**: Task-clustered CL-Bench permutation p-values remain `>= 0.2196` due to `N=27` task clusters (`30ca87d9` Chunk `19` = `34` rubrics; `5b42dfa1` = `35` rubrics). On Cycle 9 combined oracle diagnostics, `41/56` (`73.2%`) failures remained unsolved even with exact oracle evidence under `qwen3-30b-instruct-q4km` + `96`-tok cap.
+
+### B. Persistent-Agent Capabilities (Exact `v0.7.0` Binary `47a22f4f...` on Echo)
+
+- **`Q08` supersession**: `v0.6.0` `0/2` -> `v0.7.0` **`2/2` (PASS, `1` call)**; `Q11-NC` / `Q12-NC` **`2/2`, `2/2` (`NC_OK: True`)**.
+- **`P01` targeted cold-memory recovery**: **`5/5` (PASS, `3` calls, `1` `expand_span` recovery)** (note: subset omits `P05-NC`/`P06-NC`).
+- **`Temporal v2` (6 scenarios)**: **`20/20` (PASS, `T01 3/3`, `T02 3/3`, `T03 4/4`, `T04 5/5`, `T05 3/3`, `T06-NC 2/2`, `NC_OK: True`)**.
+
+### C. Reconciled 5-Trial Native Rust vs Legacy Python Proxy (`47a22f4f...`)
+
+Equal authenticated HTTP `200`/`401` withdrawal during `2 s` upstream stall. `>= 1000 ms` SYN-retransmit tail events: **Rust `0`, Python `5`**.
+
+| Metric | Rust median (min..max) | Python median (min..max) |
+| --- | --- | --- |
+| `cold_start_ms` | 11.18 (10.58..12.31) | 134.47 (86.89..149.15) |
+| `steady_rss_mib` / `peak_rss_mib` | 11.79 / 18.86 | 50.80 / 65.47 |
+| `cpu_ms` | 100.0 (100.0..120.0) | 340.0 (320.0..350.0) |
+| `sse_ttft_p50_ms` | 0.99 (0.60..1.31) | 11.04 (10.72..11.82) |
+| `withdrawal_ms` | 1.04 (0.65..2.44) | 3.76 (2.17..5.50) |
+| `c16_rps` / `c16_p95_ms` | 1860.04 (1254.96..1955.25) / 8.12 ms | 474.09 (14.85..1153.09) / 32.68 (13.37..1076.83) ms |
+| `c32_rps` / `c32_p95_ms` | 1418.73 (1399.35..1806.99) / 18.40 ms | 31.50 (25.94..1620.47) / 1013.92 (18.31..1232.11) ms |
+
+### D. Ignored Tests (3 Opt-In Heavy / Live Benchmarks)
+
+1. `crates/thaladex-memory/tests/integration.rs:481` (`live_embeddings_smoke`): opt-in read-only probe against live local embedding server.
+2. `crates/thaladex-memory/tests/v03_disk_ann.rs:840` (`bench_disk_ann_1m_scale`): heavy `250K` + `1M x 384d` NVMe release stress benchmark.
+3. `crates/thaladex-memory/src/ann.rs:1590` (`bench_250k_384d_latency_memory_and_recall`): `250K x 384d` latency/memory/recall benchmark (`--release -- --ignored --nocapture`).
