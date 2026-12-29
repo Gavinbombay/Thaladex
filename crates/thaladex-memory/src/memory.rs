@@ -1,3 +1,6 @@
+pub use crate::occurrence::{
+    OccurrenceEntry, OccurrenceRecallRequest, OccurrenceRecallResult,
+};
 pub use crate::payload_store::{
     PayloadChunk, PayloadSpanResult, ReadPayloadSpanRequest, StorePayloadRequest, StorePayloadResult,
 };

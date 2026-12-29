@@ -378,6 +378,17 @@ async fn memory_expand_span(
     run(config, permit, "memory_expand_span", args).await
 }
 
+async fn memory_recall_occurrences(
+    State(config): State<Shared>,
+    Extension(permit): Extension<WorkPermit>,
+    payload: Result<Json<Value>, axum::extract::rejection::JsonRejection>,
+) -> Response {
+    let Ok(Json(args)) = payload else {
+        return error(StatusCode::BAD_REQUEST);
+    };
+    run(config, permit, "memory_recall_occurrences", args).await
+}
+
 async fn memory_episode_status(
     State(config): State<Shared>,
     Extension(permit): Extension<WorkPermit>,
@@ -1545,6 +1556,7 @@ pub fn router(config: Config) -> anyhow::Result<Router> {
         .route("/v1/memory/read_payload_span", post(memory_read_payload_span))
         .route("/v1/memory/episodes/status", get(memory_episode_status))
         .route("/v1/memory/expand_span", post(memory_expand_span))
+        .route("/v1/memory/occurrences", post(memory_recall_occurrences))
         .route("/v1/memory/facts", get(memory_list_facts).post(memory_add_fact))
         .route("/v1/memory/consolidate", post(memory_consolidate))
         .route("/v1/memory/sleep", post(memory_sleep))

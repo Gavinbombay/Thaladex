@@ -368,6 +368,23 @@ fn tool_catalog(max_payload_bytes: usize) -> Value {
         json!({"name":"recent_changes","description":"List pages by modification time","inputSchema":{"type":"object","properties":{"limit":{"type":"integer","minimum":1,"maximum":100}},"additionalProperties":false}}),
         json!({"name":"append_log","description":"Append timestamped text under Notes/History; never overwrite existing bytes","inputSchema":{"type":"object","properties":{"path":{"type":"string"},"text":{"type":"string"}},"required":["path","text"],"additionalProperties":false}}),
         json!({
+            "name": "memory_recall_occurrences",
+            "description": "Lists every matching active episode occurrence in chronological order without collapsing repeats that share the same title or text.",
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "query": {"type": "string", "minLength": 1, "maxLength": search::MAX_QUERY_CHARS},
+                    "layer": {"type": "string", "maxLength": memory::MAX_LABEL_CHARS},
+                    "corpus": {"type": "string", "maxLength": memory::MAX_LABEL_CHARS},
+                    "since": {"type": "string", "maxLength": memory::MAX_TIMESTAMP_CHARS},
+                    "until": {"type": "string", "maxLength": memory::MAX_TIMESTAMP_CHARS},
+                    "limit": {"type": "integer", "minimum": 1, "maximum": 128, "default": 32}
+                },
+                "required": ["query"],
+                "additionalProperties": false
+            }
+        }),
+        json!({
             "name": "memory_expand_span",
             "description": "Expands a source_ref chunk range or blob:sha256: cold blob (up to 32 chunks and 65536 chars, stops on withdrawal; verbatim chunks in structuredContent).",
             "inputSchema": {
@@ -1193,6 +1210,13 @@ pub(crate) fn call_with_build(
             let req = serde_json::from_value(args.clone()).context("invalid expand_span arguments")?;
             Ok(serde_json::to_value(MemoryStore::open(&config.state_root)?.expand_span(&req)?)?)
         }
+        "memory_recall_occurrences" => {
+            let req = serde_json::from_value(args.clone())
+                .context("invalid occurrence recall arguments")?;
+            Ok(serde_json::to_value(
+                MemoryStore::open(&config.state_root)?.recall_occurrences(&req)?,
+            )?)
+        }
         "read_page" => {
             let path = string(args, "path")?;
             let text = String::from_utf8(index::read_bounded(
@@ -1663,6 +1687,13 @@ pub fn dispatch(config: &Config, request: &Value) -> Option<Value> {
                 Ok(value) if params["name"] == "memory_expand_span" => {
                     let preview = span_preview(&value);
                     json!({"structuredContent":value,"content":[{"type":"text","text":preview}],"isError":false})
+                }
+                Ok(value) if params["name"] == "memory_recall_occurrences" => {
+                    let summary = value["chronology_summary"]
+                        .as_str()
+                        .unwrap_or("Occurrence recall complete.")
+                        .to_string();
+                    json!({"structuredContent":value,"content":[{"type":"text","text":summary}],"isError":false})
                 }
                 Ok(value) => {
                     json!({"content":[{"type":"text","text":value.to_string()}],"isError":false})

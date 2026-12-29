@@ -18,6 +18,7 @@ pub mod ledger;
 pub mod log;
 pub mod mcp;
 pub mod memory;
+pub mod occurrence;
 pub mod payload_store;
 pub mod prefix_cache;
 pub mod ppr;
