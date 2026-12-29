@@ -577,6 +577,8 @@ fn search_with_vector(
                     container_kind: "vault_page".to_string(),
                     retrieved_spans: ret_cnt,
                     total_spans: tot_cnt,
+                    layer: None,
+                    corpus: None,
                 });
         }
     }

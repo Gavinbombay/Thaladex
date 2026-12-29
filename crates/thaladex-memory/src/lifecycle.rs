@@ -63,7 +63,7 @@ pub struct HotSpanCacheStats {
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub(crate) struct SpanCacheKey {
-    pub db_ino: u64,
+    pub db_identity: crate::memory::DbFileIdentity,
     pub source_ref: String,
     pub layer: String,
     pub corpus: String,
@@ -79,7 +79,7 @@ impl SpanCacheKey {
         chunk_end: i64,
     ) -> Self {
         Self {
-            db_ino: store.db_inode(),
+            db_identity: store.db_file_identity(),
             source_ref: req.source_ref.trim().to_owned(),
             layer: req.layer.clone().unwrap_or_default(),
             corpus: req.corpus.clone().unwrap_or_default(),
@@ -155,6 +155,9 @@ impl HotSpanCacheInner {
         store_gen: i64,
         tombstone_count: i64,
     ) -> Option<ExpandSpanResult> {
+        if !key.db_identity.is_live() {
+            return None;
+        }
         let entry = self.entries.get(key)?;
         if entry.store_gen != store_gen || entry.tombstone_count != tombstone_count {
             self.invalidations = self.invalidations.saturating_add(1);
@@ -177,6 +180,9 @@ impl HotSpanCacheInner {
         store_gen: i64,
         tombstone_count: i64,
     ) {
+        if !key.db_identity.is_live() {
+            return;
+        }
         if !span_result_cacheable(&result) {
             return;
         }
@@ -326,6 +332,9 @@ pub(crate) fn try_hot_span_cache_hit(
         return Ok(None);
     }
     let key = SpanCacheKey::from_request(store, req, chunk_start, chunk_end);
+    if !key.db_identity.is_live() {
+        return Ok(None);
+    }
     let mut guard = hot_span_cache_mutex()
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -350,6 +359,9 @@ pub(crate) fn store_hot_span_cache(
         return;
     }
     let key = SpanCacheKey::from_request(store, req, chunk_start, chunk_end);
+    if !key.db_identity.is_live() {
+        return;
+    }
     let mut guard = hot_span_cache_mutex()
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -369,6 +381,104 @@ pub(crate) fn hot_span_snapshot_for_request(
 #[cfg(test)]
 mod unit_tests {
     use super::*;
+    use crate::memory::ExpandedChunk;
+
+    #[test]
+    fn hot_span_cache_rejects_non_live_db_identity() {
+        let mut inner = HotSpanCacheInner::new(64, DEFAULT_HOT_SPAN_MAX_BYTES);
+        let key = SpanCacheKey {
+            db_identity: crate::memory::DbFileIdentity::default(),
+            source_ref: "doc://c8-non-live".into(),
+            layer: "project".into(),
+            corpus: "manual".into(),
+            chunk_start: 0,
+            chunk_end: 0,
+        };
+        let result = ExpandSpanResult {
+            source_ref: key.source_ref.clone(),
+            completeness_status: "complete".into(),
+            chunks: vec![ExpandedChunk {
+                episode_id: 1,
+                chunk_pos: 0,
+                title: "t".into(),
+                content: "non-live-probe".into(),
+                content_sha256: "00".into(),
+                event_time: None,
+                source_time_basis: None,
+                role: None,
+                revision: None,
+            }],
+            ..Default::default()
+        };
+        inner.insert(key.clone(), result, 1, 0);
+        assert_eq!(inner.entries.len(), 0, "non-live identity must not be inserted");
+        assert!(
+            inner.try_get(&key, 1, 0).is_none(),
+            "non-live identity must not be returned from cache"
+        );
+    }
+
+    #[test]
+    fn hot_span_cache_isolates_live_identities_on_get() {
+        let mut inner = HotSpanCacheInner::new(64, DEFAULT_HOT_SPAN_MAX_BYTES);
+        let key_a = SpanCacheKey {
+            db_identity: crate::memory::DbFileIdentity { dev: 1, ino: 42 },
+            source_ref: "blob:sha256:aa".into(),
+            layer: "project".into(),
+            corpus: "manual".into(),
+            chunk_start: 0,
+            chunk_end: 0,
+        };
+        let key_b = SpanCacheKey {
+            db_identity: crate::memory::DbFileIdentity { dev: 2, ino: 42 },
+            ..key_a.clone()
+        };
+        let result_a = ExpandSpanResult {
+            source_ref: key_a.source_ref.clone(),
+            completeness_status: "complete".into(),
+            chunks: vec![ExpandedChunk {
+                episode_id: 1,
+                chunk_pos: 0,
+                title: "a".into(),
+                content: "store-a-body".into(),
+                content_sha256: "aa".into(),
+                event_time: None,
+                source_time_basis: None,
+                role: None,
+                revision: None,
+            }],
+            ..Default::default()
+        };
+        inner.insert(key_a.clone(), result_a, 1, 0);
+        assert!(
+            inner.try_get(&key_b, 1, 0).is_none(),
+            "distinct live device ids must not share cached spans"
+        );
+        let hit = inner.try_get(&key_a, 1, 0).expect("original key should hit");
+        assert!(hit.chunks[0].content.contains("store-a-body"));
+    }
+
+    #[test]
+    fn span_cache_key_separates_same_inode_across_devices() {
+        let mut map = std::collections::HashMap::new();
+        let base = SpanCacheKey {
+            db_identity: crate::memory::DbFileIdentity { dev: 1, ino: 42 },
+            source_ref: "blob:sha256:aa".into(),
+            layer: "project".into(),
+            corpus: "manual".into(),
+            chunk_start: 0,
+            chunk_end: 0,
+        };
+        let other_dev = SpanCacheKey {
+            db_identity: crate::memory::DbFileIdentity { dev: 2, ino: 42 },
+            ..base.clone()
+        };
+        map.insert(base.clone(), 1u8);
+        map.insert(other_dev.clone(), 2u8);
+        assert_eq!(map.len(), 2);
+        assert_eq!(map.get(&base), Some(&1));
+        assert_eq!(map.get(&other_dev), Some(&2));
+    }
 
     #[test]
     fn withdrawn_precedes_superseded_and_obsolete() {
