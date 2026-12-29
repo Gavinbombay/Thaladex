@@ -1,4 +1,6 @@
 # Staged example only. No unit has been installed or enabled.
+# Expect config.toml bind = 127.0.0.1:<port> (loopback only). Pure Rust binary; no Python.
+# Index builds are CPU + RSS heavy; raise MemoryMax when vault/code roots are large.
 [Unit]
 Description=Thaladex Memory Indexer
 After=network-online.target
@@ -15,6 +17,7 @@ ConfigurationDirectory=thaladex-memory
 ConfigurationDirectoryMode=0750
 EnvironmentFile=-/etc/thaladex-memory/env
 ExecStart=/usr/local/bin/thaladex-memory /etc/thaladex-memory/config.toml index
+MemoryMax=4G
 NoNewPrivileges=yes
 PrivateTmp=yes
 PrivateDevices=yes
