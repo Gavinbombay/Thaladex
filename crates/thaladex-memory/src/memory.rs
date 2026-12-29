@@ -4170,16 +4170,22 @@ impl MemoryStore {
         episode_id: i64,
         event_time: Option<&str>,
         event_order: Option<i64>,
+        source_time_basis: Option<&str>,
     ) -> Result<()> {
         let et = event_time
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(|ts| validate_timestamp(ts, "event_time"))
             .transpose()?;
-        if et.is_some() || event_order.is_some() {
+        let basis = source_time_basis
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        if et.is_some() || event_order.is_some() || basis.is_some() {
             self.conn.execute(
-                "UPDATE episodes SET event_time = COALESCE(?2, event_time), event_order = COALESCE(?3, event_order) WHERE id = ?1",
-                params![episode_id, et, event_order],
+                "UPDATE episodes SET event_time = COALESCE(?2, event_time),
+                 event_order = COALESCE(?3, event_order),
+                 source_time_basis = COALESCE(?4, source_time_basis) WHERE id = ?1",
+                params![episode_id, et, event_order, basis],
             )?;
         }
         Ok(())
@@ -4920,8 +4926,17 @@ impl MemoryStore {
             ],
         )?;
         let id = tx.last_insert_rowid();
-        let date_anchor = crate::cognitive::explicit_valid_from(&valid_from, &now);
-        let fts_text = crate::cognitive::fts_date_enrichment_opt(statement, date_anchor);
+        let (ep_event_time, ep_time_basis) = self
+            .episode_provenance(req.episode_id)?
+            .map(|(_, et, basis, _)| (et, basis))
+            .unwrap_or((None, None));
+        let fts_text = crate::cognitive::fts_date_enrichment_for_fact(
+            statement,
+            &valid_from,
+            &now,
+            ep_event_time.as_deref(),
+            ep_time_basis.as_deref(),
+        );
         tx.execute(
             "INSERT INTO facts_fts(rowid, statement) VALUES (?1, ?2)",
             params![id, fts_text],
@@ -6172,6 +6187,23 @@ impl MemoryStore {
     }
 
     #[allow(clippy::type_complexity)]
+    fn episode_temporal_fields(
+        &self,
+        episode_id: i64,
+        cache: &mut std::collections::HashMap<i64, (Option<String>, Option<String>)>,
+    ) -> Result<(Option<String>, Option<String>)> {
+        if let Some(hit) = cache.get(&episode_id) {
+            return Ok(hit.clone());
+        }
+        let fields = self
+            .episode_provenance(episode_id)?
+            .map(|(_, event_time, source_time_basis, _)| (event_time, source_time_basis))
+            .unwrap_or((None, None));
+        cache.insert(episode_id, fields.clone());
+        Ok(fields)
+    }
+
+    #[allow(clippy::type_complexity)]
     pub(crate) fn episode_provenance(
         &self,
         id: i64,
@@ -7391,6 +7423,8 @@ impl MemoryStore {
         let mut stage1_hits: Vec<(RecordKey, f64, Value)> =
             Vec::with_capacity(hydrate_cap.min(pre_scored.len()));
         let mut stage1_fact_ids: HashSet<i64> = HashSet::new();
+        let mut episode_temporal_cache: std::collections::HashMap<i64, (Option<String>, Option<String>)> =
+            std::collections::HashMap::new();
 
         let hyd_fast_all_eligible = historical == 0
             && !strict_valid_time
@@ -7411,13 +7445,14 @@ impl MemoryStore {
                         };
                         let score = rrf * f.confidence * f.retention * status_mult;
                         stage1_fact_ids.insert(f.id);
-                        let date_anchor = crate::cognitive::explicit_valid_from(
+                        let (ep_event_time, ep_time_basis) = self
+                            .episode_temporal_fields(f.episode_id, &mut episode_temporal_cache)?;
+                        let resolved_dates = crate::cognitive::resolve_relative_dates_for_fact(
+                            &f.statement,
                             &f.valid_from,
                             &f.ingested_at,
-                        );
-                        let resolved_dates = crate::cognitive::resolve_relative_dates_opt(
-                            &f.statement,
-                            date_anchor,
+                            ep_event_time.as_deref(),
+                            ep_time_basis.as_deref(),
                         );
                         let resolved_note = crate::cognitive::format_resolved_dates(&resolved_dates);
                         let mut hit = json!({
@@ -7503,29 +7538,42 @@ impl MemoryStore {
             };
             let score = (ppr_score * 0.02 * f.confidence * f.retention * status_mult)
                 .min(top_stage1_score * 0.85);
-            all_hits.push((
-                RecordKey::Fact(f.id),
-                score,
-                json!({
-                    "record_type": "fact",
-                    "id": f.id,
-                    "episode_id": f.episode_id,
-                    "layer": f.layer,
-                    "corpus": f.corpus,
-                    "citation": f.citation,
-                    "excerpt": f.statement,
-                    "score": score,
-                    "status": f.status,
-                    "valid_from": f.valid_from,
-                    "valid_until": f.valid_until,
-                    "supersedes_fact_id": f.supersedes_fact_id,
-                    "retention": f.retention,
-                    "access_count": if touch_on_search { f.access_count + 1 } else { f.access_count },
-                    "retrieval_mode": retrieval_mode,
-                    "graph_expanded": true,
-                    "hop_distance": hop_distance
-                }),
-            ));
+            let (ep_event_time, ep_time_basis) = self
+                .episode_temporal_fields(f.episode_id, &mut episode_temporal_cache)?;
+            let resolved_dates = crate::cognitive::resolve_relative_dates_for_fact(
+                &f.statement,
+                &f.valid_from,
+                &f.ingested_at,
+                ep_event_time.as_deref(),
+                ep_time_basis.as_deref(),
+            );
+            let resolved_note = crate::cognitive::format_resolved_dates(&resolved_dates);
+            let mut hit = json!({
+                "record_type": "fact",
+                "id": f.id,
+                "episode_id": f.episode_id,
+                "layer": f.layer,
+                "corpus": f.corpus,
+                "citation": f.citation,
+                "excerpt": f.statement,
+                "score": score,
+                "status": f.status,
+                "valid_from": f.valid_from,
+                "valid_until": f.valid_until,
+                "supersedes_fact_id": f.supersedes_fact_id,
+                "retention": f.retention,
+                "access_count": if touch_on_search { f.access_count + 1 } else { f.access_count },
+                "retrieval_mode": retrieval_mode,
+                "graph_expanded": true,
+                "hop_distance": hop_distance
+            });
+            if let Some(note) = resolved_note
+                && let Some(obj) = hit.as_object_mut()
+            {
+                obj.insert("resolved_dates".into(), json!(resolved_dates));
+                obj.insert("resolved_date_note".into(), json!(note));
+            }
+            all_hits.push((RecordKey::Fact(f.id), score, hit));
         }
 
         all_hits.sort_by(|a, b| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0)));
@@ -9398,8 +9446,21 @@ impl MemoryStore {
             ],
         )?;
         let id = tx.last_insert_rowid();
-        let date_anchor = crate::cognitive::explicit_valid_from(valid_from, now);
-        let fts_text = crate::cognitive::fts_date_enrichment_opt(statement, date_anchor);
+        let (ep_event_time, ep_time_basis): (Option<String>, Option<String>) = tx
+            .query_row(
+                "SELECT event_time, source_time_basis FROM episodes WHERE id = ?1",
+                params![episode_id],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()?
+            .unwrap_or((None, None));
+        let fts_text = crate::cognitive::fts_date_enrichment_for_fact(
+            statement,
+            valid_from,
+            now,
+            ep_event_time.as_deref(),
+            ep_time_basis.as_deref(),
+        );
         tx.execute(
             "INSERT INTO facts_fts(rowid, statement) VALUES (?1, ?2)",
             params![id, fts_text],

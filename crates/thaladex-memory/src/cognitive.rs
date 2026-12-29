@@ -787,6 +787,88 @@ pub fn explicit_valid_from<'a>(valid_from: &'a str, ingested_at: &str) -> Option
     }
 }
 
+/// Episode `event_time` may anchor relative dates only when it is not tagged as pure ingestion time.
+pub fn episode_event_time_anchor(
+    event_time: Option<&str>,
+    source_time_basis: Option<&str>,
+) -> Option<String> {
+    let basis = source_time_basis.map(|s| s.trim().to_ascii_lowercase());
+    if matches!(basis.as_deref(), Some("ingestion")) {
+        return None;
+    }
+    event_time
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(|s| s.to_string())
+}
+
+/// World-event anchor for relative date resolution: explicit fact `valid_from`, else episode `event_time`.
+pub fn fact_relative_date_anchor_rfc3339(
+    valid_from: &str,
+    ingested_at: &str,
+    event_time: Option<&str>,
+    source_time_basis: Option<&str>,
+) -> Option<String> {
+    explicit_valid_from(valid_from, ingested_at)
+        .map(|s| s.to_string())
+        .or_else(|| episode_event_time_anchor(event_time, source_time_basis))
+}
+
+fn date_at_token(tokens: &[String], i: usize) -> Option<NaiveDate> {
+    let t0 = tokens[i].as_str();
+    if let Some(d) = parse_iso_date(t0).or_else(|| parse_slash_ymd(t0)) {
+        return Some(d);
+    }
+    if i + 2 < tokens.len() {
+        let t1 = tokens[i + 1].as_str();
+        let t2 = tokens[i + 2].as_str();
+        if let (Some(day), Some(month), Some(year)) = (
+            parse_day_of_month(t0),
+            parse_month_name(t1),
+            parse_year(t2),
+        ) && let Some(d) = NaiveDate::from_ymd_opt(year, month, day)
+        {
+            return Some(d);
+        }
+        if let (Some(month), Some(day), Some(year)) = (
+            parse_month_name(t0),
+            parse_day_of_month(t1),
+            parse_year(t2),
+        ) && let Some(d) = NaiveDate::from_ymd_opt(year, month, day)
+        {
+            return Some(d);
+        }
+    }
+    None
+}
+
+/// Last explicit inline calendar date seen at or before each token index (multi-turn safe).
+fn running_inline_anchors_for_tokens(tokens: &[String]) -> Vec<Option<NaiveDate>> {
+    let mut current = None;
+    let mut out = Vec::with_capacity(tokens.len());
+    let mut i = 0usize;
+    while i < tokens.len() {
+        if let Some(d) = date_at_token(tokens, i) {
+            current = Some(d);
+        }
+        out.push(current);
+        i += 1;
+    }
+    out
+}
+
+fn anchor_for_token(
+    running_inline: &[Option<NaiveDate>],
+    fallback_anchor: Option<NaiveDate>,
+    token_idx: usize,
+) -> Option<NaiveDate> {
+    running_inline
+        .get(token_idx)
+        .copied()
+        .flatten()
+        .or(fallback_anchor)
+}
+
 fn push_unique_date(
     out: &mut Vec<ResolvedRelativeDate>,
     phrase: String,
@@ -813,14 +895,37 @@ pub fn resolve_relative_dates_opt(
     statement: &str,
     anchor_rfc3339: Option<&str>,
 ) -> Vec<ResolvedRelativeDate> {
-    let anchor = match anchor_rfc3339 {
-        Some(ts) => parse_anchor_naive_date(ts),
-        None => extract_inline_date(statement),
-    };
-    let Some(anchor) = anchor else {
+    let tokens: Vec<String> = statement
+        .split_whitespace()
+        .map(|w| clean_token(w).to_ascii_lowercase())
+        .filter(|w| !w.is_empty())
+        .collect();
+    if tokens.is_empty() {
         return Vec::new();
-    };
-    resolve_relative_dates_from_naive(statement, anchor)
+    }
+    let running = running_inline_anchors_for_tokens(&tokens);
+    let fallback = anchor_rfc3339.and_then(parse_anchor_naive_date);
+    if fallback.is_none() && running.iter().all(|a| a.is_none()) {
+        return Vec::new();
+    }
+    resolve_relative_dates_segmented(&tokens, &running, fallback)
+}
+
+/// Resolve relative dates using fact interval plus optional episode bi-temporal metadata.
+pub fn resolve_relative_dates_for_fact(
+    statement: &str,
+    valid_from: &str,
+    ingested_at: &str,
+    event_time: Option<&str>,
+    source_time_basis: Option<&str>,
+) -> Vec<ResolvedRelativeDate> {
+    let anchor = fact_relative_date_anchor_rfc3339(
+        valid_from,
+        ingested_at,
+        event_time,
+        source_time_basis,
+    );
+    resolve_relative_dates_opt(statement, anchor.as_deref())
 }
 
 /// Resolve deterministic relative date expressions inside `statement` against
@@ -828,6 +933,38 @@ pub fn resolve_relative_dates_opt(
 /// zero LLM calls, safe on arbitrary user text.
 pub fn resolve_relative_dates(statement: &str, anchor_rfc3339: &str) -> Vec<ResolvedRelativeDate> {
     resolve_relative_dates_opt(statement, Some(anchor_rfc3339))
+}
+
+fn merge_resolved_dates(into: &mut Vec<ResolvedRelativeDate>, more: Vec<ResolvedRelativeDate>) {
+    for r in more {
+        push_unique_date(into, r.phrase, r.iso_date, r.readable);
+    }
+}
+
+fn resolve_relative_dates_segmented(
+    tokens: &[String],
+    running_inline: &[Option<NaiveDate>],
+    fallback_anchor: Option<NaiveDate>,
+) -> Vec<ResolvedRelativeDate> {
+    let mut out: Vec<ResolvedRelativeDate> = Vec::new();
+    let mut i = 0usize;
+    while i < tokens.len() {
+        let anchor = anchor_for_token(running_inline, fallback_anchor, i);
+        let mut j = i + 1;
+        while j < tokens.len() {
+            let next_anchor = anchor_for_token(running_inline, fallback_anchor, j);
+            if next_anchor != anchor {
+                break;
+            }
+            j += 1;
+        }
+        if let Some(a) = anchor {
+            let segment = tokens[i..j].join(" ");
+            merge_resolved_dates(&mut out, resolve_relative_dates_from_naive(&segment, a));
+        }
+        i = j;
+    }
+    out
 }
 
 fn resolve_relative_dates_from_naive(statement: &str, anchor: NaiveDate) -> Vec<ResolvedRelativeDate> {
@@ -1306,6 +1443,41 @@ pub fn format_resolved_date_note(statement: &str, anchor_rfc3339: &str) -> Optio
     format_resolved_date_note_opt(statement, Some(anchor_rfc3339))
 }
 
+/// Resolved date note for a stored fact plus optional episode bi-temporal fields.
+pub fn format_resolved_date_note_for_fact(
+    statement: &str,
+    valid_from: &str,
+    ingested_at: &str,
+    event_time: Option<&str>,
+    source_time_basis: Option<&str>,
+) -> Option<String> {
+    let resolved = resolve_relative_dates_for_fact(
+        statement,
+        valid_from,
+        ingested_at,
+        event_time,
+        source_time_basis,
+    );
+    format_resolved_dates(&resolved)
+}
+
+/// FTS enrichment for ingest using fact and episode temporal anchors.
+pub fn fts_date_enrichment_for_fact(
+    statement: &str,
+    valid_from: &str,
+    ingested_at: &str,
+    event_time: Option<&str>,
+    source_time_basis: Option<&str>,
+) -> String {
+    let anchor = fact_relative_date_anchor_rfc3339(
+        valid_from,
+        ingested_at,
+        event_time,
+        source_time_basis,
+    );
+    fts_date_enrichment_opt(statement, anchor.as_deref())
+}
+
 /// Text indexed into `facts_fts`: original verbatim statement plus any
 /// resolved calendar dates so lexical search for "May 7 2023" matches a turn
 /// that originally said "yesterday" on May 8, 2023. When `anchor_rfc3339` is
@@ -1573,5 +1745,39 @@ mod tests {
             explicit_valid_from("2023-05-08T00:00:00Z", "2026-12-11T12:00:00.123456789Z"),
             Some("2023-05-08T00:00:00Z")
         );
+    }
+
+    #[test]
+    fn multi_turn_inline_dates_anchor_relative_phrases_independently() {
+        let stmt = "[Chunk 1/2] 2023-01-15 User: recap yesterday.\n2023-02-20 User: schedule next Friday.";
+        let resolved = resolve_relative_dates_opt(stmt, None);
+        assert!(
+            resolved
+                .iter()
+                .any(|r| r.phrase == "yesterday" && r.iso_date == "2023-01-14"),
+            "yesterday should anchor to 2023-01-15, got {:?}",
+            resolved
+        );
+        assert!(
+            resolved
+                .iter()
+                .any(|r| r.phrase == "next friday" && r.iso_date == "2023-02-24"),
+            "next friday should anchor to 2023-02-20 (Monday), got {:?}",
+            resolved
+        );
+    }
+
+    #[test]
+    fn episode_event_time_anchors_when_valid_from_is_ingestion_only() {
+        let ingested = "2026-01-15T12:00:00Z";
+        let resolved = resolve_relative_dates_for_fact(
+            "Notes from yesterday rehearsal.",
+            ingested,
+            ingested,
+            Some("2024-05-10T10:00:00Z"),
+            Some("event"),
+        );
+        assert_eq!(resolved.len(), 1);
+        assert_eq!(resolved[0].iso_date, "2024-05-09");
     }
 }

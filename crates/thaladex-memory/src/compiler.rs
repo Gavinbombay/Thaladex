@@ -4772,6 +4772,7 @@ pub(crate) fn compile_context_with_build(
 
     #[allow(clippy::type_complexity)]
     let mut cont_fact_meta: HashMap<String, (i64, i64, Option<String>, Option<String>, bool)> = HashMap::new();
+    let mut episode_temporal_cache: HashMap<i64, (Option<String>, Option<String>)> = HashMap::new();
     for (hit_idx, h) in mem_hits.into_iter().enumerate() {
         let rtype = h
             .get("record_type")
@@ -4842,14 +4843,25 @@ pub(crate) fn compile_context_with_build(
             let anchor_id = format!("fact:{rec_id}");
             let nbr_score = hit_score(&h) * NEIGHBOR_CONTEXT_SCORE_FACTOR;
             let (prev, next) = store.episode_neighbor_facts_with_strict(ep_id, rec_id, layer, corpus, as_of, strict_valid_time)?;
-            let format_nbr = |f: &memory::Fact| -> (String, bool) {
+            let mut format_nbr = |f: &memory::Fact| -> (String, bool) {
                 let mut line = parents.get(&ep_id).and_then(Option::as_ref)
                     .and_then(|ep| anchored_text(ep, &f.statement))
                     .unwrap_or_else(|| f.statement.clone());
                 let anchored = line != f.statement;
-                if let Some(note) = crate::cognitive::format_resolved_date_note_opt(
+                let temporal = episode_temporal_cache.entry(ep_id).or_insert_with(|| {
+                    store
+                        .episode_provenance(ep_id)
+                        .ok()
+                        .flatten()
+                        .map(|(_, et, basis, _)| (et, basis))
+                        .unwrap_or((None, None))
+                });
+                if let Some(note) = crate::cognitive::format_resolved_date_note_for_fact(
                     &f.statement,
-                    crate::cognitive::explicit_valid_from(&f.valid_from, &f.ingested_at),
+                    &f.valid_from,
+                    &f.ingested_at,
+                    temporal.0.as_deref(),
+                    temporal.1.as_deref(),
                 ) {
                     line.push(' ');
                     line.push_str(&note);
