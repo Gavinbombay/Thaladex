@@ -228,3 +228,87 @@ pub fn resolve_reader_state(
         },
     })
 }
+
+/// Safe default reasoning headroom when `EffectiveThinking::Unknown` (never coerced to `Off`).
+pub const DEFAULT_UNKNOWN_REASONING_RESERVE: usize = 120;
+
+/// Resolved reasoning reserve for adaptive context budgeting.
+///
+/// `On` uses the caller-supplied `on_reasoning_reserve`, `Off` uses `0`, and `Unknown`
+/// keeps a conservative default unless `shared_reasoning_allowance` already accounts for it.
+pub fn resolved_reasoning_reserve_tokens(
+    effective_thinking: EffectiveThinking,
+    shared_reasoning_allowance: bool,
+    on_reasoning_reserve: usize,
+) -> usize {
+    match effective_thinking {
+        EffectiveThinking::On => on_reasoning_reserve,
+        EffectiveThinking::Off => 0,
+        EffectiveThinking::Unknown => {
+            if shared_reasoning_allowance {
+                0
+            } else {
+                DEFAULT_UNKNOWN_REASONING_RESERVE
+            }
+        }
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct AdaptiveBudgetDecision {
+    pub adaptive_budget_applied: bool,
+    pub effective_budget: usize,
+    pub available_after_reserves: usize,
+    pub generation_reserve: usize,
+    pub reasoning_reserve: usize,
+    pub pruning_skipped: bool,
+}
+
+/// Opt-in adaptive evidence token budget from physical context and measured reserves.
+#[allow(clippy::too_many_arguments)]
+pub fn compute_adaptive_evidence_budget(
+    state: &ResolvedReaderState,
+    ctx_size: usize,
+    used_prompt_tokens: usize,
+    generation_reserve: usize,
+    reasoning_reserve: usize,
+    candidate_tokens: usize,
+    explicit_budget: Option<usize>,
+    adaptive_budget: bool,
+) -> AdaptiveBudgetDecision {
+    let eff_reasoning = resolved_reasoning_reserve_tokens(
+        state.effective_thinking,
+        state.explicit_overrides.shared_reasoning_allowance,
+        reasoning_reserve,
+    );
+    let reserve_sum = used_prompt_tokens
+        .saturating_add(generation_reserve)
+        .saturating_add(eff_reasoning);
+    let available_after_reserves = ctx_size.saturating_sub(reserve_sum);
+
+    let mut effective = available_after_reserves;
+    if let Some(cap) = explicit_budget {
+        effective = effective.min(cap);
+    }
+
+    let mut pruning_skipped = false;
+    if adaptive_budget && candidate_tokens <= available_after_reserves {
+        let fits_explicit = explicit_budget.is_none_or(|cap| candidate_tokens <= cap);
+        if fits_explicit {
+            pruning_skipped = true;
+            effective = effective.max(candidate_tokens);
+            if let Some(cap) = explicit_budget {
+                effective = effective.min(cap);
+            }
+        }
+    }
+
+    AdaptiveBudgetDecision {
+        adaptive_budget_applied: adaptive_budget,
+        effective_budget: effective,
+        available_after_reserves,
+        generation_reserve,
+        reasoning_reserve: eff_reasoning,
+        pruning_skipped,
+    }
+}

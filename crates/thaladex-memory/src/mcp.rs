@@ -305,6 +305,9 @@ fn tool_catalog(max_payload_bytes: usize) -> Value {
                     "speculative": {"type": "boolean"},
                     "occurrence_predicate": {"type": "string", "maxLength": 256},
                     "delivery_envelope":{"type":"boolean","default":false},"max_reader_tokens":{"type":"integer","minimum":1},"reserved_output_tokens":{"type":"integer","minimum":0},"item_token_counts":{"type":"object","additionalProperties":{"type":"integer","minimum":0}},
+                    "context_window_tokens":{"type":"integer","minimum":1},"ctx_size":{"type":"integer","minimum":1},"adaptive_budget":{"type":"boolean","default":false},
+                    "used_prompt_tokens":{"type":"integer","minimum":0},"generation_reserve":{"type":"integer","minimum":0},"reasoning_reserve":{"type":"integer","minimum":0},
+                    "shared_reasoning_allowance":{"type":"boolean"},"evidence_budget_ceiling":{"type":"integer","minimum":1},
                     "max_envelope_bytes":{"type":"integer","minimum":1},
                     "nth_occurrence": {"type": "integer", "minimum": 1, "maximum": 1000}
                 },

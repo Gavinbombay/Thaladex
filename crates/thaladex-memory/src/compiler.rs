@@ -472,12 +472,38 @@ pub struct CompileRequest {
     /// Optional caller-supplied exact per-item token counts keyed by candidate ID.
     #[serde(default)]
     pub item_token_counts: Option<std::collections::BTreeMap<String, usize>>,
+    /// Optional physical model context window for adaptive budgeting (`ctx_size` alias).
+    #[serde(default, alias = "ctx_size")]
+    pub context_window_tokens: Option<usize>,
+    /// When true, scale the compile token budget toward available context slack.
+    #[serde(default)]
+    pub adaptive_budget: bool,
+    /// Prompt tokens already consumed outside the compiled evidence pack.
+    #[serde(default)]
+    pub used_prompt_tokens: Option<usize>,
+    /// Generation output reserve subtracted before evidence budgeting.
+    #[serde(default)]
+    pub generation_reserve: Option<usize>,
+    /// Reasoning reserve applied when `effective_thinking == on`.
+    #[serde(default)]
+    pub reasoning_reserve: Option<usize>,
+    /// Whether generation and reasoning share one allowance (reduces unknown-thinking reserve).
+    #[serde(default)]
+    pub shared_reasoning_allowance: Option<bool>,
+    /// Optional hard ceiling on evidence tokens (never expanded past this value).
+    #[serde(default)]
+    pub evidence_budget_ceiling: Option<usize>,
 }
 
 impl CompileRequest {
     /// Resolve full three-valued reader execution state once per request.
     pub fn resolve_reader_state(&self) -> Result<crate::reader_state::ResolvedReaderState> {
-        crate::reader_state::resolve_reader_state(
+        let physical_context = self
+            .context_window_tokens
+            .or(self.max_reader_tokens)
+            .filter(|&n| n > 0)
+            .unwrap_or(0);
+        let mut state = crate::reader_state::resolve_reader_state(
             self.reader_profile.as_deref(),
             self.reader_model.as_deref(),
             self.thinking,
@@ -485,10 +511,14 @@ impl CompileRequest {
             self.episode_decay,
             Some(self.pack_format),
             self.reserved_output_tokens,
-            self.max_reader_tokens.unwrap_or(0),
+            physical_context,
             0,
-            false,
-        )
+            self.shared_reasoning_allowance.unwrap_or(false),
+        )?;
+        if let Some(shared) = self.shared_reasoning_allowance {
+            state.explicit_overrides.shared_reasoning_allowance = shared;
+        }
+        Ok(state)
     }
 
     /// Resolve effective packing options from `reader_profile` / `reader_model` / `thinking`,
@@ -560,6 +590,13 @@ impl Default for CompileRequest {
             max_reader_tokens: None,
             reserved_output_tokens: None,
             item_token_counts: None,
+            context_window_tokens: None,
+            adaptive_budget: false,
+            used_prompt_tokens: None,
+            generation_reserve: None,
+            reasoning_reserve: None,
+            shared_reasoning_allowance: None,
+            evidence_budget_ceiling: None,
         }
     }
 }
@@ -2798,6 +2835,17 @@ pub fn compile_candidates(
     )
 }
 
+/// Sum of calibrated token estimates for candidates that survive Stage-1 admission
+/// (non-superseded, non-empty), used for adaptive evidence budgeting.
+pub fn admission_eligible_candidate_tokens(candidates: &[CandidateItem]) -> usize {
+    candidates
+        .iter()
+        .filter(|c| !c.superseded)
+        .map(|c| estimate_tokens(c.text.trim()))
+        .filter(|&t| t > 0)
+        .sum()
+}
+
 /// [`compile_candidates`] with optional packing controls (soft per-episode cap).
 pub fn compile_candidates_with_options(
     query: &str,
@@ -3971,6 +4019,13 @@ fn build_compile_cache_key(
         "max_reader_tokens": req.max_reader_tokens,
         "reserved_output_tokens": req.reserved_output_tokens,
         "item_token_counts": req.item_token_counts,
+        "context_window_tokens": req.context_window_tokens,
+        "adaptive_budget": req.adaptive_budget,
+        "used_prompt_tokens": req.used_prompt_tokens,
+        "generation_reserve": req.generation_reserve,
+        "reasoning_reserve": req.reasoning_reserve,
+        "shared_reasoning_allowance": req.shared_reasoning_allowance,
+        "evidence_budget_ceiling": req.evidence_budget_ceiling,
     });
     let bytes = serde_json::to_vec(&payload).unwrap_or_default();
     let digest = Sha256::digest(&bytes);
@@ -5117,26 +5172,68 @@ pub(crate) fn compile_context_with_build(
         .map(|c| c.id.clone())
         .collect();
     let ep_keys_for_stats = episode_keys.clone();
+    let pack_opts = PackOptions {
+        max_per_episode: req.max_per_episode,
+        episode_decay: Some(resolved.episode_decay),
+        min_score_ratio: Some(resolved.min_score_ratio),
+        min_items: Some(resolved.min_items),
+        length_penalty_mode: Some(resolved.length_penalty_mode),
+        episode_keys,
+        exclude_hashes: req.exclude_hashes.clone(),
+        exclude_texts: req.exclude_texts.clone(),
+        max_core_block_tokens: req.max_core_block_tokens,
+        item_token_counts: req.item_token_counts.clone(),
+        provenance: item_provenance.clone(),
+        as_of: as_of.map(ToString::to_string),
+    };
+
+    let adaptive_decision = if req.adaptive_budget || req.context_window_tokens.is_some() {
+        let ctx_size = req
+            .context_window_tokens
+            .or(Some(reader_state.physical_context))
+            .filter(|&n| n > 0)
+            .unwrap_or(0);
+        let used_prompt = req.used_prompt_tokens.unwrap_or(0);
+        let generation_reserve = req
+            .generation_reserve
+            .or(req.reserved_output_tokens)
+            .unwrap_or(reader_state.total_generation_allowance);
+        let reasoning_param = req.reasoning_reserve.unwrap_or(0);
+        let candidate_tokens = admission_eligible_candidate_tokens(&candidates);
+        let explicit_ceiling = req.evidence_budget_ceiling;
+        Some(crate::reader_state::compute_adaptive_evidence_budget(
+            &reader_state,
+            ctx_size,
+            used_prompt,
+            generation_reserve,
+            reasoning_param,
+            candidate_tokens,
+            explicit_ceiling,
+            req.adaptive_budget,
+        ))
+    } else {
+        None
+    };
+
+    let compile_token_budget = if let Some(ref decision) = adaptive_decision {
+        if req.adaptive_budget {
+            decision
+                .effective_budget
+                .clamp(MIN_TOKEN_BUDGET, MAX_TOKEN_BUDGET)
+        } else {
+            req.token_budget
+        }
+    } else {
+        req.token_budget
+    };
+
     let mut response = compile_candidates_with_options(
         &req.query,
         candidates,
-        req.token_budget,
+        compile_token_budget,
         req.diversity_lambda,
         resolved.pack_format,
-        &PackOptions {
-            max_per_episode: req.max_per_episode,
-            episode_decay: Some(resolved.episode_decay),
-            min_score_ratio: Some(resolved.min_score_ratio),
-            min_items: Some(resolved.min_items),
-            length_penalty_mode: Some(resolved.length_penalty_mode),
-            episode_keys,
-            exclude_hashes: req.exclude_hashes.clone(),
-            exclude_texts: req.exclude_texts.clone(),
-            max_core_block_tokens: req.max_core_block_tokens,
-            item_token_counts: req.item_token_counts.clone(),
-            provenance: item_provenance.clone(),
-            as_of: as_of.map(ToString::to_string),
-        },
+        &pack_opts,
     );
 
     let (sessions_total, est_tok) = store
@@ -5552,6 +5649,12 @@ pub(crate) fn compile_context_with_build(
         && let Some(obj) = response.resolved_policy.as_object_mut() {
             obj.insert("confirmed_date_labels".to_string(), labels_val);
         }
+    if let Some(decision) = adaptive_decision
+        && let Some(obj) = response.resolved_policy.as_object_mut()
+        && let Ok(val) = serde_json::to_value(decision)
+    {
+        obj.insert("adaptive_budget".to_string(), val);
+    }
 
     // Populate authoritative store + vault completeness diagnostics without altering compiled_text.
     {
