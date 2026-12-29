@@ -525,3 +525,36 @@ Same LoCoMo (`conv-26`, 93 QA including 20 Cat 5 Adversarial) and LongMemEval (`
 | ChromaDB Local | 37.63% | 36.67% | 37.15% | 31.7s | 0 | 120.4 to 161.1 MiB | 77.2 to 95.9 W |
 | 8K Sliding Window | 25.81% | 0.00% | 12.90% | 0.0s | 0 | 30.5 to 54.3 MiB | 88.6 to 146.4 W |
 | Mem0 2.2.1 | 21.51% | 1.67% | 11.59% | **5.99 hours** | 518 | 146.3 to 160.6 MiB | 205.2 W |
+
+## 2.0-v1.0 Cycle 9 Qualification Summary (`d15bca8`, binary `bea490fecb...`)
+
+All Cycle 9 runs used frozen `v0.6.0` (`10a1b2f7cc11`) vs `release/v1.0.0-candidate` (`d15bca8`, SHA-256 `bea490fecb34fa94417c700e4c8ab2a32558c0ffc3dc8484e5f840c3293b58da`) with identical Echo `Qwen3-30B-A3B-Instruct-2507-Q4_K_M` reader and judge (`seed=42`, `temp=0.0`, Empty-KV double-erase) and `$0.00` cloud spend.
+
+### Clean Event-Time Traditional Benchmarks (`529` items, 0 fake `January 1, 2026` notes)
+
+| Profile | Benchmark | v0.6.0 | v1.0 | Delta (pp) | F->P / P->F | McNemar p | Tokens (v0.6.0 -> v1.0) |
+| --- | --- | --- | --- | ---: | --- | ---: | --- |
+| `combined` | LoCoMo-93 | 65/93 (69.89%) | 64/93 (68.82%) | -1.08 | 2 / 3 | 1.000 | 406,397 -> 409,322 (QA) |
+| `combined` | LongMemEval-60 | 35/60 (58.33%) | 33/60 (55.00%) | -3.33 | 0 / 2 | 0.500 | 406,397 -> 409,322 (QA) |
+| `combined` | CL-Bench-27 (376) | 289/376 (76.86%) | 291/376 (77.39%) | +0.53 | 7 / 5 | 0.774 | 108,280 -> 107,045 |
+| `combined` | Pooled (529) | 389/529 (73.53%) | 388/529 (73.35%) | -0.19 | 9 / 10 | 1.000 | 514,677 -> 516,367 |
+| `rust_only` | LoCoMo-93 | 62/93 (66.67%) | 62/93 (66.67%) | +0.00 | 2 / 2 | 1.000 | 405,211 -> 408,556 (QA) |
+| `rust_only` | LongMemEval-60 | 35/60 (58.33%) | 36/60 (60.00%) | +1.67 | 1 / 0 | 1.000 | 405,211 -> 408,556 (QA) |
+| `rust_only` | CL-Bench-27 (376) | 268/376 (71.28%) | 273/376 (72.61%) | +1.33 | 5 / 0 | 0.0625 | 108,875 -> 107,708 |
+| `rust_only` | Pooled (529) | 365/529 (69.00%) | 371/529 (70.13%) | +1.13 | 8 / 2 | 0.109 | 514,086 -> 516,264 |
+
+Honest disclosure: combined LongMemEval-60 `-3.33 pp` (`0/2`, `p=0.50`) is non-significant, NOT proven parity; `b5ef892d` reflects a real boundary trade-off where explicit `(anchor YYYY-MM-DD)` wording displaced item `[15]` (`episode:101`) at the `2,600`-token ceiling.
+
+### Native Rust Proxy vs Legacy Python (Equal Authenticated HTTP 200 Withdrawal)
+
+Cold start `11.29` vs `145.21 ms` (`12.9x`), steady/peak RSS `12.11/18.87` vs `50.75/63.68 MiB`, CPU `130` vs `380 ms`, SSE TTFT p50 `0.59` vs `10.89 ms`, stall withdrawal `1.04` vs `7.59 ms` (`7.3x`), `N=16` `2,078.78` vs `15.59 RPS` (`133x`), `N=32` `1,846.87` vs `17.25 RPS` (`107x`). Uncontended single-req medians (`2K/16K/64K`) were `2.15/2.28/2.77 ms` (Rust) vs `0.90/1.19/2.17 ms` (Python adapter).
+
+### Fixed 12 GB RTX 3060 VRAM Efficiency (`24` Stratified QA, No Physical KV Compression Claimed)
+
+`Qwen3-8B Q8_0` raw `32K` FP16-KV fails to allocate context on 12 GB; `Q4_K_M` raw `16K` scores `9/24` (`37.5%`, `6,820.8 ms` prefill, `5.46 Wh`); `Q4_K_M` + `v1.0` (`4K`) scores `12/24` (`50.0%`, `1,411.4 ms`, `1.47 Wh`); `Q8_0` + `v1.0` (`4K`) fits in `8,492 MiB` and scores `13/24` (`54.2%`, `1,296.6 ms`, `1.55 Wh`).
+
+### Final-Binary Agent Showcases (`bea490fecb...`)
+
+- `Q08`: `v0.6.0` `0/2` (`3` calls, `9,455` tok) -> `v1.0` `2/2` (`1` call, `3,723` tok, `-60.6%` tokens, `ENGINE_ATTRIBUTABLE`).
+- `P01`: `C6` `1/5` (`6` calls, `30,759` tok) -> `v1.0` `5/5` (`3` calls, `14,777` tok, `-52.0%` tokens, `ENGINE_ATTRIBUTABLE`).
+- `N02` (`32K`, `UD-IQ2_XXS`): `C6` `0/4` (`94,389` tok, `err=1`) -> `v1.0` `2/4` (`26,203` tok, `err=0`, `-72.2%` tokens, `ENGINE_ATTRIBUTABLE`). `V02` baseline overflowed `32K` at `39,354` tokens.

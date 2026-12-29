@@ -32,6 +32,15 @@ Release track **1.0.0-rc.1** names the v1.0 compatibility boundary in docs and c
 - **RC.1 competitive shootout slot**: Pending locked post-RC reproduction per `docs/COMPETITIVE-BENCHMARK-PLAN.md` (no new unmeasured headline deltas claimed here).
 - **Carried v0.6.0 qualification facts** (unchanged for schema v8): LoCoMo `62/93` (`66.67%`), LongMemEval `36/60` (`60.00%`), CL-Bench 27 `288/376` (`76.60%`, `-13.76%` reader tokens vs `v0.5.1` on the combined profile) per `[0.6.0]`.
 
+### Cycle 9 Final Qualification Summary (`d15bca8`, binary `bea490fecb...`, awaiting release approval)
+
+- **Security (`LUNA_AUDIT_V10_FINAL: PASS`)**: Moved `tombstone_epoch` and `store_gen` off public `GET /health` to authenticated loopback `GET /v1/proxy/status` (Critical `0`, High `0`, Medium `0`, Low `0`, Info `0`).
+- **Native Rust proxy vs legacy Python (equal HTTP 200 withdrawal during 2s stall)**: Cold start `11.29` vs `145.21 ms` (`12.9x`), steady/peak RSS `12.11/18.87` vs `50.75/63.68 MiB`, SSE TTFT p50 `0.59` vs `10.89 ms`, stall withdrawal `1.04` vs `7.59 ms` (`7.3x`), `N=16` `2,078.78` vs `15.59 RPS` (`133x`), `N=32` `1,846.87` vs `17.25 RPS` (`107x`). Uncontended single-req medians (`2K/16K/64K`) favored Python by ~1 ms. Legacy Python retained only as deprecated historical archive outside production packaging.
+- **Clean event-time traditional benchmarks (`529` items, 0 fake `2026-01-01` notes)**: `rust_only` pooled `365/529 -> 371/529` (`+1.13 pp`, CL-Bench `268 -> 273`, `5 F->P / 0 P->F`, `p=0.0625`); `combined` pooled `389/529 -> 388/529` (`-0.19 pp`, CL-Bench `289 -> 291`, `-1,235` tokens; LongMemEval-60 `35/60 -> 33/60`, `-3.33 pp`, `0/2`, `p=0.50`, disclosed boundary trade-off from `(anchor YYYY-MM-DD)` provenance).
+- **Local AI & VRAM efficiency (RTX 3060 12 GB, 24 QA)**: `Qwen3-8B Q8_0` raw `32K` FP16-KV fails to allocate context; `Q4_K_M` raw `16K` scores `9/24` (`37.5%`, `6.82 s` prefill, `5.46 Wh`); `Q8_0` + `v1.0` (`4K`) fits in `8,492 MiB` and scores `13/24` (`54.2%`, `1.30 s` prefill, `1.55 Wh`). No physical KV-cache compression claimed.
+- **Final-binary showcases (`bea490fecb...`)**: `Q08` `0/2` (`3` calls, `9,455` tok) -> `2/2` (`1` call, `3,723` tok, `-60.6%`); `P01` `1/5` (`6` calls, `30,759` tok) -> `5/5` (`3` calls, `14,777` tok, `-52.0%`); `32K N02` `0/4` (`94,389` tok) -> `2/4` (`26,203` tok, `-72.2%`, `err=0`). `V02` baseline overflowed `32K` at `39,354` tokens.
+- **Tests & contracts**: `577` passed / `0` failed / `3` ignored, `MEMORY_SCHEMA_VERSION = 8`, `#![forbid(unsafe_code)]`, `23` MCP tools, full `VACUUM INTO` snapshot rollback verified with `v0.6.0`.
+
 ## [0.6.1] - 2026-12-28
 
 - Added deterministic evidence eligibility checks and structured completeness reports for compile and search over HTTP and MCP.
