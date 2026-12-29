@@ -9048,10 +9048,10 @@ impl MemoryStore {
                 }
             }
 
-            let cold_blob: Option<(String, String, String, i64)> = self
+            let cold_blob: Option<(String, String, String, i64, String)> = self
                 .conn
                 .query_row(
-                    "SELECT pb.source_ref, pb.layer, pb.corpus, pb.chunk_count
+                    "SELECT pb.source_ref, pb.layer, pb.corpus, pb.chunk_count, pb.chunk_index_json
                      FROM payload_blobs pb
                      WHERE pb.pointer_episode_id = ?1
                        AND pb.withdrawn = 0
@@ -9061,16 +9061,22 @@ impl MemoryStore {
                            SELECT 1 FROM v06_sources s
                            WHERE s.episode_id = pb.pointer_episode_id AND s.withdrawn = 1)",
                     params![ep_id, layer, corpus],
-                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?, r.get(4)?)),
                 )
                 .optional()?;
-            if let Some((sref, elayer, ecorpus, chunk_count)) = cold_blob {
-                let total = chunk_count.max(0) as usize;
+            if let Some((sref, elayer, ecorpus, chunk_count, chunk_index_json)) = cold_blob {
+                let mut total = chunk_count.max(0) as usize;
+                if let Ok(index) =
+                    serde_json::from_str::<Vec<payload_store::Offset>>(&chunk_index_json)
+                {
+                    total = total.min(index.len());
+                }
+                total = total.min(MAX_SPAN_CHUNKS);
                 if total > 0
                     && !Self::source_withdrawn(&self.conn, &sref, &elayer, &ecorpus)?
                     && checked_cold_payloads.insert((elayer.clone(), ecorpus.clone(), sref.clone()))
                 {
-                    let last = chunk_count.saturating_sub(1);
+                    let last = i64::try_from(total.saturating_sub(1)).unwrap_or(0);
                     if let Some(call) = crate::completeness::span_call(
                         &sref,
                         0,

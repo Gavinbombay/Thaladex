@@ -2,7 +2,9 @@ use std::fs;
 use std::path::Path;
 use std::sync::{Mutex, OnceLock};
 
+use rusqlite::Connection;
 use tempfile::tempdir;
+use thaladex_memory::memory::MAX_SPAN_CHUNKS;
 use thaladex_memory::{
     compiler::{CompileRequest, compile_context},
     config::Config,
@@ -161,6 +163,104 @@ fn withdrawn_cold_payload_omitted_from_partials_without_leak() {
             .partial_containers
             .iter()
             .all(|p| p.container_id != saved.source_ref));
+    assert!(!pack.compiled_text.contains(&saved.source_ref));
+    assert!(!pack.compiled_text.contains("14 chunks"));
+    assert!(!pack.compiled_text.contains("420 lines"));
+}
+
+#[test]
+fn single_chunk_cold_payload_reports_partial_with_zero_end_span() {
+    let dir = tempdir().unwrap();
+    let cfg = test_config(dir.path());
+    index::build(&cfg).unwrap();
+    let store = MemoryStore::open(&cfg.state_root).unwrap();
+    let content = format!(
+        "c7-one-chunk-unique-token {}\n",
+        "padding-line-".repeat(40)
+    );
+    assert!(content.chars().count() > 512);
+    let saved = store
+        .store_payload(&StorePayloadRequest {
+            title: "C7 single chunk cold".into(),
+            content: content.clone(),
+            layer: "project".into(),
+            corpus: "manual".into(),
+            ..Default::default()
+        })
+        .unwrap();
+    assert_eq!(saved.chunk_count, 1);
+
+    with_inline_notice_env(true, || {
+        let pack = compile_context(
+            &cfg,
+            &CompileRequest {
+                query: "c7-one-chunk-unique-token padding-line".into(),
+                layer: Some("project".into()),
+                corpus: Some("manual".into()),
+                token_budget: 2048,
+                include_vault: false,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        let c = &pack.completeness;
+        assert!(!c.is_complete);
+        assert_eq!(c.completeness_status, "partially_retrieved");
+        assert!(c.partially_retrieved);
+        let partial = c
+            .partial_containers
+            .iter()
+            .find(|p| p.container_id == saved.source_ref)
+            .expect("1-chunk cold source_ref in partial_containers");
+        assert_eq!(partial.container_kind, "source_ref");
+        assert_eq!(partial.total_spans, 1);
+        let hint = c.recovery_hint.as_deref().unwrap();
+        assert!(hint.contains("memory_expand_span"));
+        assert!(hint.contains("chunk_start=0"));
+        assert!(hint.contains("chunk_end=0"));
+        assert!(pack.compiled_text.contains("chunk_start=0"));
+        assert!(pack.compiled_text.contains("chunk_end=0"));
+    });
+}
+
+#[test]
+fn corrupt_chunk_count_clamped_in_partial_diagnostics() {
+    let dir = tempdir().unwrap();
+    let cfg = test_config(dir.path());
+    index::build(&cfg).unwrap();
+    let store = MemoryStore::open(&cfg.state_root).unwrap();
+    let saved = store_cold_payload(&store);
+
+    let conn = Connection::open(MemoryStore::db_path(&cfg.state_root)).unwrap();
+    conn.execute(
+        "UPDATE payload_blobs SET chunk_count = ?1 WHERE source_ref = ?2",
+        rusqlite::params![i64::MAX, saved.source_ref],
+    )
+    .unwrap();
+    drop(conn);
+
+    let pack = compile_context(
+        &cfg,
+        &CompileRequest {
+            query: "rotor-line unique-token-c7".into(),
+            layer: Some("project".into()),
+            corpus: Some("manual".into()),
+            token_budget: 2048,
+            include_vault: false,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+
+    let partial = pack
+        .completeness
+        .partial_containers
+        .iter()
+        .find(|p| p.container_id == saved.source_ref)
+        .expect("cold partial after corrupt chunk_count");
+    assert_eq!(partial.total_spans, MAX_SPAN_CHUNKS.min(saved.chunk_count));
+    let hint = pack.completeness.recovery_hint.as_deref().unwrap();
+    assert!(!hint.contains("9223372036854775806"));
 }
 
 #[test]

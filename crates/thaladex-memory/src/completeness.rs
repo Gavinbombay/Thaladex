@@ -202,7 +202,8 @@ impl CompletenessReport {
         // Deduplicate partial_containers by (container_kind, container_id), keeping minimal ratio.
         let mut by_key: BTreeMap<(String, String), PartialSourceSpan> = BTreeMap::new();
         for span in self.partial_containers.drain(..) {
-            if span.total_spans <= 1 || span.retrieved_spans >= span.total_spans {
+            let min_spans = if is_cold_payload_partial(&span) { 1 } else { 2 };
+            if span.total_spans < min_spans || span.retrieved_spans >= span.total_spans {
                 continue;
             }
             let key = (span.container_kind.clone(), span.container_id.clone());
