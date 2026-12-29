@@ -130,9 +130,19 @@ pub struct Config {
     /// Optional native Rust context proxy settings (`thaladex-memory CONFIG serve-proxy`).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub proxy: Option<ProxyConfig>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub proxy_reader: Option<ProxyReader>,
 }
 
-/// Loopback-only native context proxy options (Phase 1 alpha).
+#[derive(Clone, Debug, Default, Serialize, Deserialize)]
+#[serde(default, deny_unknown_fields)]
+pub struct ProxyReader {
+    pub reader_profile: Option<String>,
+    pub reader_model: Option<String>,
+    pub thinking: Option<crate::reader_state::EffectiveThinking>,
+}
+
+/// Loopback-only native context proxy options.
 #[derive(Clone, Debug, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ProxyConfig {
@@ -168,6 +178,20 @@ fn default_proxy_tool_overhead() -> usize {
 
 impl ProxyConfig {
     pub fn validate(&self, config: &Config) -> Result<()> {
+        if let Some(r) = &config.proxy_reader {
+            crate::reader_state::resolve_reader_state(
+                r.reader_profile.as_deref(),
+                r.reader_model.as_deref(),
+                r.thinking,
+                None,
+                None,
+                None,
+                None,
+                self.ctx_size,
+                self.tool_and_template_overhead,
+                false,
+            )?;
+        }
         ensure!(self.ctx_size >= 512, "proxy.ctx_size must be at least 512");
         ensure!(self.compile_budget > 0, "proxy.compile_budget must be positive");
         ensure!(
@@ -231,6 +255,7 @@ impl Default for Config {
             default_episode_decay: None,
             compile_cache_entries: None,
             proxy: None,
+            proxy_reader: None,
         }
     }
 }

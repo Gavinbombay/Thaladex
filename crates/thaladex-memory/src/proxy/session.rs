@@ -2,8 +2,7 @@ use super::checkpoint::Directory;
 use crate::{
     log,
     memory::{
-        BatchEpisodeInput, BatchIngestRequest, MAX_CONTENT_CHARS, MemoryStore,
-        StorePayloadRequest,
+        BatchEpisodeInput, BatchIngestRequest, MAX_CONTENT_CHARS, MemoryStore, StorePayloadRequest,
     },
     redaction,
 };
@@ -12,6 +11,12 @@ use std::sync::{
     Arc, Mutex,
     atomic::{AtomicI64, AtomicU64, Ordering},
 };
+
+#[derive(Clone)]
+pub(super) struct Scope {
+    pub layer: String,
+    pub corpus: String,
+}
 
 /// In-process session state for native `serve-proxy`. Withdrawal never shares a lock with
 /// upstream LLM forwarding: only brief `MemoryStore` mutex sections on the withdraw path.
@@ -74,12 +79,13 @@ impl ProxySessionState {
         self.tombstone_epoch.load(Ordering::SeqCst)
     }
 
-    pub(super) fn preflight(self: &Arc<Self>, request_id: u64) -> Preflight {
+    pub(super) fn preflight(self: &Arc<Self>, request_id: u64, scope: Scope) -> Preflight {
         Preflight {
             session: self.clone(),
             epoch: self.tombstone_epoch(),
             generation: self.store_gen(),
             request_id,
+            scope,
         }
     }
 
@@ -137,9 +143,10 @@ impl ProxySessionState {
 }
 pub(super) struct Preflight {
     session: Arc<ProxySessionState>,
-    epoch: u64,
+    pub(super) epoch: u64,
     generation: i64,
     request_id: u64,
+    scope: Scope,
 }
 
 impl Preflight {
@@ -148,7 +155,7 @@ impl Preflight {
             tokio::task::spawn_blocking(move || self.persist(&content)).await,
             Ok(Ok(()))
         ) {
-            log::warn("proxy", format_args!("stream reply persistence failed"));
+            log::warn("proxy", format_args!("assistant reply persistence failed"));
         }
     }
 
@@ -164,34 +171,20 @@ impl Preflight {
             chrono::Utc::now().timestamp_micros()
         );
         let mut episodes = Vec::new();
-        let mut remaining = content;
-        while !remaining.is_empty() {
-            let end = remaining
-                .char_indices()
-                .nth(MAX_CONTENT_CHARS)
-                .map_or(remaining.len(), |(i, _)| i);
-            let (part, rest) = remaining.split_at(end);
-            episodes.push(BatchEpisodeInput {
-                layer: "agent_memory".into(),
-                corpus: "task".into(),
-                title: "Assistant reply".into(),
-                content: part.into(),
-                source: "context_proxy".into(),
-                producer_id: Some("context_proxy".into()),
-                event_id: Some(event_id.clone()),
-                chunk_pos: Some(episodes.len() as i64),
-                role: Some("assistant".into()),
-                ..Default::default()
-            });
-            remaining = rest;
-        }
+        self.scope.append_chunks(
+            &mut episodes,
+            "assistant",
+            "Assistant reply",
+            &event_id,
+            content,
+        );
         self.session.with_store(|store| {
             // Unrelated ingests can change store_gen. Only a withdrawal invalidates the reply.
             if self.session.tombstone_epoch() != self.epoch {
                 log::warn(
                     "proxy",
                     format_args!(
-                        "stream reply suppressed after withdrawal (preflight store_gen={})",
+                        "assistant reply suppressed after withdrawal (preflight store_gen={})",
                         self.generation
                     ),
                 );
@@ -210,5 +203,39 @@ impl Preflight {
                 .store(store.store_gen()?, Ordering::Relaxed);
             Ok(())
         })
+    }
+}
+
+impl Scope {
+    pub(super) fn append_chunks(
+        &self,
+        episodes: &mut Vec<BatchEpisodeInput>,
+        role: &str,
+        title: &str,
+        event_id: &str,
+        content: &str,
+    ) {
+        let start = episodes.len();
+        let mut remaining = content;
+        while !remaining.is_empty() {
+            let end = remaining
+                .char_indices()
+                .nth(MAX_CONTENT_CHARS)
+                .map_or(remaining.len(), |(i, _)| i);
+            let (part, rest) = remaining.split_at(end);
+            episodes.push(BatchEpisodeInput {
+                layer: self.layer.clone(),
+                corpus: self.corpus.clone(),
+                title: title.into(),
+                content: part.into(),
+                source: "context_proxy".into(),
+                producer_id: Some("context_proxy".into()),
+                event_id: Some(event_id.into()),
+                chunk_pos: Some((episodes.len() - start) as i64),
+                role: Some(role.into()),
+                ..Default::default()
+            });
+            remaining = rest;
+        }
     }
 }

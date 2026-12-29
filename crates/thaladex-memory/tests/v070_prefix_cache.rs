@@ -355,7 +355,10 @@ async fn http_and_mcp_round_trip_prefix_cache_mode() {
             expected_version: None,
         })
         .unwrap();
-    index::build(&cfg).unwrap();
+    let build_cfg = cfg.clone();
+    tokio::task::spawn_blocking(move || index::build(&build_cfg).unwrap())
+        .await
+        .unwrap();
 
     let app = http::router(cfg.clone()).unwrap();
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
