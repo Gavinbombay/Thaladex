@@ -1,4 +1,10 @@
-use crate::memory::MemoryStore;
+use super::checkpoint::Directory;
+use crate::{
+    log,
+    memory::{BatchEpisodeInput, BatchIngestRequest, MAX_CONTENT_CHARS, MemoryStore},
+    redaction,
+};
+use anyhow::{Context, Result};
 use std::sync::{
     Arc, Mutex,
     atomic::{AtomicI64, AtomicU64, Ordering},
@@ -9,7 +15,7 @@ use std::sync::{
 pub struct ProxySessionState {
     pub tombstone_epoch: AtomicU64,
     store_gen: AtomicI64,
-    store: Arc<Mutex<MemoryStore>>,
+    store: Mutex<MemoryStore>,
     pub chat_requests: AtomicU64,
     pub chat_compiled: AtomicU64,
     pub chat_passthrough: AtomicU64,
@@ -19,15 +25,31 @@ pub struct ProxySessionState {
 impl ProxySessionState {
     pub fn new(store: MemoryStore) -> Result<Self, anyhow::Error> {
         let generation = store.store_gen()?;
+        let epoch = Directory::open(store.state_root())?
+            .load_epoch()?
+            .max(u64::try_from(generation)?);
         Ok(Self {
-            tombstone_epoch: AtomicU64::new(0),
+            tombstone_epoch: AtomicU64::new(epoch),
             store_gen: AtomicI64::new(generation),
-            store: Arc::new(Mutex::new(store)),
+            store: Mutex::new(store),
             chat_requests: AtomicU64::new(0),
             chat_compiled: AtomicU64::new(0),
             chat_passthrough: AtomicU64::new(0),
             withdraw_requests: AtomicU64::new(0),
         })
+    }
+
+    pub fn tombstone_epoch(&self) -> u64 {
+        self.tombstone_epoch.load(Ordering::SeqCst)
+    }
+
+    pub(super) fn preflight(self: &Arc<Self>, request_id: u64) -> Preflight {
+        Preflight {
+            session: self.clone(),
+            epoch: self.tombstone_epoch(),
+            generation: self.store_gen(),
+            request_id,
+        }
     }
 
     pub fn store_gen(&self) -> i64 {
@@ -42,10 +64,33 @@ impl ProxySessionState {
         }
     }
 
-    pub fn bump_tombstone_after_withdraw(&self) {
-        self.tombstone_epoch.fetch_add(1, Ordering::SeqCst);
-        self.withdraw_requests.fetch_add(1, Ordering::Relaxed);
-        self.refresh_store_gen();
+    pub fn bump_tombstone_after_withdraw(&self) -> Result<()> {
+        self.with_withdrawal(|_| Ok(()))
+    }
+
+    // Linearize withdrawal, epoch publication and checkpoint writes with reply admission.
+    pub(super) fn with_withdrawal<T>(
+        &self,
+        withdraw: impl FnOnce(&MemoryStore) -> Result<T>,
+    ) -> Result<T> {
+        self.with_store(|store| {
+            let dir = Directory::open(store.state_root())?;
+            let next = self
+                .tombstone_epoch()
+                .max(dir.load_epoch()?)
+                .checked_add(1)
+                .context("withdrawal watermark exhausted")?;
+            let report = withdraw(store)?;
+            // Even if the subsequent checkpoint write fails, invalidate in-flight replies.
+            self.tombstone_epoch.store(next, Ordering::SeqCst);
+            self.withdraw_requests.fetch_add(1, Ordering::Relaxed);
+            let generation = store.store_gen()?;
+            self.store_gen.store(generation, Ordering::Relaxed);
+            let epoch = next.max(u64::try_from(generation)?);
+            self.tombstone_epoch.store(epoch, Ordering::SeqCst);
+            dir.persist(epoch, generation)?;
+            Ok(report)
+        })
     }
 
     pub fn with_store<T, F>(&self, f: F) -> Result<T, anyhow::Error>
@@ -57,5 +102,82 @@ impl ProxySessionState {
             .lock()
             .map_err(|_| anyhow::anyhow!("memory store lock poisoned"))?;
         f(&mut guard)
+    }
+}
+pub(super) struct Preflight {
+    session: Arc<ProxySessionState>,
+    epoch: u64,
+    generation: i64,
+    request_id: u64,
+}
+
+impl Preflight {
+    pub async fn finish(self, content: String) {
+        if !matches!(
+            tokio::task::spawn_blocking(move || self.persist(&content)).await,
+            Ok(Ok(()))
+        ) {
+            log::warn("proxy", format_args!("stream reply persistence failed"));
+        }
+    }
+
+    fn persist(self, content: &str) -> Result<()> {
+        // Check the assembled reply before splitting, including secrets across delta or chunk seams.
+        if content.trim().is_empty() || redaction::check_secrets(content).is_err() {
+            return Ok(());
+        }
+        let event_id = format!(
+            "stream-{}-{}-{}",
+            std::process::id(),
+            self.request_id,
+            chrono::Utc::now().timestamp_micros()
+        );
+        let mut episodes = Vec::new();
+        let mut remaining = content;
+        while !remaining.is_empty() {
+            let end = remaining
+                .char_indices()
+                .nth(MAX_CONTENT_CHARS)
+                .map_or(remaining.len(), |(i, _)| i);
+            let (part, rest) = remaining.split_at(end);
+            episodes.push(BatchEpisodeInput {
+                layer: "agent_memory".into(),
+                corpus: "task".into(),
+                title: "Assistant reply".into(),
+                content: part.into(),
+                source: "context_proxy".into(),
+                producer_id: Some("context_proxy".into()),
+                event_id: Some(event_id.clone()),
+                chunk_pos: Some(episodes.len() as i64),
+                role: Some("assistant".into()),
+                ..Default::default()
+            });
+            remaining = rest;
+        }
+        self.session.with_store(|store| {
+            // Unrelated ingests can change store_gen. Only a withdrawal invalidates the reply.
+            if self.session.tombstone_epoch() != self.epoch {
+                log::warn(
+                    "proxy",
+                    format_args!(
+                        "stream reply suppressed after withdrawal (preflight store_gen={})",
+                        self.generation
+                    ),
+                );
+                return Ok(());
+            }
+            store.ingest_batch(
+                &BatchIngestRequest {
+                    episodes,
+                    facts: vec![],
+                },
+                None,
+                "",
+            )?;
+            self.session
+                .store_gen
+                .store(store.store_gen()?, Ordering::Relaxed);
+            Ok(())
+        })
     }
 }

@@ -373,7 +373,7 @@ impl Config {
         self.validate_service_endpoint(endpoint, "/v1/chat/completions")
     }
 
-    fn is_forbidden_ip(ip: std::net::IpAddr) -> bool {
+    pub(crate) fn is_forbidden_ip(ip: std::net::IpAddr) -> bool {
         match ip {
             std::net::IpAddr::V4(v4) => {
                 v4.is_link_local()
@@ -393,7 +393,7 @@ impl Config {
         }
     }
 
-    fn host_matches_allowlist(allowlist: &[String], raw_host: &str, clean_host: &str) -> bool {
+    pub(crate) fn host_matches_allowlist(allowlist: &[String], raw_host: &str, clean_host: &str) -> bool {
         allowlist.iter().any(|entry| {
             let clean_entry = entry.trim().trim_end_matches('.');
             clean_entry.eq_ignore_ascii_case(raw_host)

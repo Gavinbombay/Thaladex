@@ -1,5 +1,6 @@
-//! Native in-process OpenAI-compatible context proxy (`serve-proxy` Phase 1 alpha).
+//! Native in-process OpenAI-compatible context proxy (`serve-proxy` Phase 2).
 
+pub mod checkpoint;
 pub mod listener;
 mod session;
 pub mod upstream;

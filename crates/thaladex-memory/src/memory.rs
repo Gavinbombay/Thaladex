@@ -2219,6 +2219,10 @@ impl MemoryStore {
         state_root.join("memory_layers.sqlite")
     }
 
+    pub(crate) fn state_root(&self) -> &Path {
+        self.db_path.parent().expect("store path includes filename")
+    }
+
     pub fn db_inode(&self) -> u64 {
         self.db_ino
     }

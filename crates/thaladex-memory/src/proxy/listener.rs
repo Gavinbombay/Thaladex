@@ -182,7 +182,7 @@ async fn health(State(state): State<AppState>) -> Json<Value> {
         "ok": true,
         "version": PROXY_VERSION,
         "mode": "native-rust-proxy",
-        "tombstone_epoch": state.session.tombstone_epoch.load(std::sync::atomic::Ordering::Relaxed),
+        "tombstone_epoch": state.session.tombstone_epoch(),
         "store_gen": state.session.store_gen(),
     }))
 }
@@ -209,7 +209,7 @@ async fn memory_withdraw(State(state): State<AppState>, request: Request) -> Res
     };
     let session = state.session.clone();
     let report = match tokio::task::spawn_blocking(move || {
-        session.with_store(|store| {
+        session.with_withdrawal(|store| {
             store.withdraw_source_scoped(
                 req.source_ref.as_deref(),
                 req.producer_id.as_deref(),
@@ -228,7 +228,6 @@ async fn memory_withdraw(State(state): State<AppState>, request: Request) -> Res
         }
         _ => return generic_error(StatusCode::INTERNAL_SERVER_ERROR),
     };
-    state.session.bump_tombstone_after_withdraw();
     Json(report).into_response()
 }
 
@@ -378,10 +377,14 @@ async fn chat_completions(State(state): State<AppState>, request: Request) -> Re
         );
     }
 
-    state
+    let request_id = state
         .session
         .chat_requests
         .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+
+    // Snapshot before compilation so a withdrawal during retrieval also invalidates capture.
+    let preflight = (payload.get("stream").and_then(Value::as_bool) == Some(true))
+        .then(|| state.session.preflight(request_id));
 
     let model = payload
         .get("model")
@@ -478,7 +481,7 @@ async fn chat_completions(State(state): State<AppState>, request: Request) -> Re
 
     match state
         .upstream
-        .forward_chat(&headers, &forward_body)
+        .forward_with_capture(&headers, &forward_body, preflight)
         .await
     {
         Ok(resp) => resp,
@@ -506,6 +509,7 @@ pub fn router(
         .route("/health", get(health))
         .route("/v1/chat/completions", post(chat_completions))
         .route("/v1/memory/withdraw", post(memory_withdraw))
+        .route("/v1/memory/withdraw_source", post(memory_withdraw))
         .fallback(|| async { generic_error(StatusCode::NOT_FOUND) })
         .with_state(state))
 }
