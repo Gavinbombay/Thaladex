@@ -358,11 +358,213 @@ fn partial_container_includes_span_note_in_recovery_hint() {
     assert!(resp.completeness.partially_retrieved);
     assert_eq!(
         resp.completeness.recommended_action.as_deref(),
-        Some("retry_increase_budget")
+        Some("retry_refine_query")
     );
     let hint = resp.completeness.recovery_hint.as_deref().unwrap();
-    assert!(hint.contains("partial container span"));
-    assert!(resp.completeness.recommended_token_budget.is_some());
+    assert!(hint.contains("token_budget will not add"));
+    assert!(resp.completeness.recommended_token_budget.is_none());
+}
+
+#[test]
+fn cross_episode_chunk_series_budget_partial_vs_complete_no_retry_loop() {
+    let dir = tempdir().unwrap();
+    let cfg = test_config(dir.path());
+    index::build(&cfg).unwrap();
+    let store = MemoryStore::open(&cfg.state_root).unwrap();
+
+    const SERIES: &str = "Cinder flux manifold calibration";
+    for k in 1..=4usize {
+        let ep = store
+            .add_episode(&NewEpisode {
+                layer: "project".to_string(),
+                corpus: "chunk_series".to_string(),
+                title: format!("Chunk episode {k}"),
+                content: format!("{SERIES} segment documentation."),
+                source: format!("chunk-src-{k}"),
+            })
+            .unwrap();
+        store
+            .add_fact(&NewFact {
+                episode_id: ep.id,
+                statement: format!(
+                    "[Chunk {k}/4] {SERIES} segment {k} details thermal offset {k}40 millivolts and winding impedance table row {k} with repeated calibration notes."
+                ),
+                ..Default::default()
+            })
+            .unwrap();
+    }
+
+    let base_req = CompileRequest {
+        query: "Cinder flux manifold calibration thermal offset".to_string(),
+        layer: Some("project".to_string()),
+        corpus: Some("chunk_series".to_string()),
+        min_score_ratio: Some(0.35),
+        min_items: Some(1),
+        expand_neighbors: false,
+        include_vault: false,
+        ..Default::default()
+    };
+
+    let tight = compile_context(
+        &cfg,
+        &CompileRequest {
+            token_budget: 64,
+            ..base_req.clone()
+        },
+    )
+    .unwrap();
+    assert!(
+        tight.completeness.budget_displaced,
+        "dropped={:?} selected={} tokens_used={}/{}",
+        tight
+            .dropped
+            .iter()
+            .map(|d| (&d.id, &d.why_dropped))
+            .collect::<Vec<_>>(),
+        tight.selected.len(),
+        tight.tokens_used,
+        tight.token_budget
+    );
+    assert!(tight.completeness.partially_retrieved);
+    assert_eq!(
+        tight.completeness.recommended_action.as_deref(),
+        Some("retry_increase_budget")
+    );
+    assert!(tight.completeness.recommended_token_budget.unwrap() > 64);
+    assert!(tight.dropped.iter().any(|d| d.why_dropped == "budget_exceeded"));
+
+    let full = compile_context(
+        &cfg,
+        &CompileRequest {
+            token_budget: 4096,
+            ..base_req
+        },
+    )
+    .unwrap();
+    assert_eq!(full.selected.len(), 4);
+    assert!(full.completeness.is_complete);
+    assert!(!full.completeness.partially_retrieved);
+    assert!(full.completeness.recommended_action.is_none());
+    assert!(full.completeness.recommended_token_budget.is_none());
+}
+
+#[test]
+fn low_overlap_filler_in_scope_triggers_cross_corpus_exclusion_without_leaks() {
+    let dir = tempdir().unwrap();
+    let cfg = test_config(dir.path());
+    index::build(&cfg).unwrap();
+    let store = MemoryStore::open(&cfg.state_root).unwrap();
+
+    let _filler = store
+        .add_episode(&NewEpisode {
+            layer: "project".to_string(),
+            corpus: "scope_filler".to_string(),
+            title: "Office note".to_string(),
+            content: "Standing desk height adjustment memo.".to_string(),
+            source: "filler-src".to_string(),
+        })
+        .unwrap();
+
+    let ep_b = store
+        .add_episode(&NewEpisode {
+            layer: "project".to_string(),
+            corpus: "scope_signal".to_string(),
+            title: "Relay calibration".to_string(),
+            content: "Quasar relay calibration voltage 7.2 kV nominal for bay three.".to_string(),
+            source: "signal-src".to_string(),
+        })
+        .unwrap();
+    store
+        .add_fact(&NewFact {
+            episode_id: ep_b.id,
+            statement: "Quasar relay calibration voltage 7.2 kV nominal for bay three.".to_string(),
+            ..Default::default()
+        })
+        .unwrap();
+
+    const SECRET_B: &str = "7.2 kV nominal for bay three";
+
+    let resp = compile_context(
+        &cfg,
+        &CompileRequest {
+            query: "Quasar relay calibration voltage".to_string(),
+            layer: Some("project".to_string()),
+            corpus: Some("scope_filler".to_string()),
+            token_budget: 1024,
+            include_vault: false,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+
+    assert!(
+        resp
+            .completeness
+            .exclusion_reasons
+            .contains(&"excluded_by_scope".to_string())
+    );
+    assert!(
+        resp
+            .completeness
+            .other_matching_scopes
+            .iter()
+            .any(|s| s.corpus == "scope_signal"),
+        "{:?}",
+        resp.completeness.other_matching_scopes
+    );
+    serialized_no_foreign_leak(&serde_json::to_value(&resp.completeness).unwrap(), SECRET_B);
+    assert!(!resp.compiled_text.contains(SECRET_B));
+}
+
+#[test]
+fn high_overlap_in_scope_negative_control_is_complete() {
+    let dir = tempdir().unwrap();
+    let cfg = test_config(dir.path());
+    index::build(&cfg).unwrap();
+    let store = MemoryStore::open(&cfg.state_root).unwrap();
+
+    let ep = store
+        .add_episode(&NewEpisode {
+            layer: "project".to_string(),
+            corpus: "scope_local".to_string(),
+            title: "Torque spec".to_string(),
+            content: "Cobalt girder torque 120Nm on grid seven.".to_string(),
+            source: "local-src".to_string(),
+        })
+        .unwrap();
+    store
+        .add_fact(&NewFact {
+            episode_id: ep.id,
+            statement: "Cobalt girder torque 120Nm on grid seven.".to_string(),
+            ..Default::default()
+        })
+        .unwrap();
+
+    let _other = store
+        .add_episode(&NewEpisode {
+            layer: "project".to_string(),
+            corpus: "scope_remote".to_string(),
+            title: "Unrelated".to_string(),
+            content: "Parking logistics bay resurfacing.".to_string(),
+            source: "remote-src".to_string(),
+        })
+        .unwrap();
+
+    let req = CompileRequest {
+        query: "Cobalt girder torque grid".to_string(),
+        layer: Some("project".to_string()),
+        corpus: Some("scope_local".to_string()),
+        token_budget: 1024,
+        pack_format: PackFormat::Markdown,
+        include_vault: false,
+        ..Default::default()
+    };
+
+    let l2a = with_inline_notice_env(false, || compile_context(&cfg, &req).unwrap());
+    assert!(l2a.completeness.is_complete);
+    assert!(l2a.completeness.other_matching_scopes.is_empty());
+    let l2b = with_inline_notice_env(true, || compile_context(&cfg, &req).unwrap());
+    assert_eq!(l2a.compiled_text, l2b.compiled_text);
 }
 
 #[test]

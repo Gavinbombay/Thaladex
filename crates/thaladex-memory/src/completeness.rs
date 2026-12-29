@@ -444,50 +444,150 @@ pub fn apply_cross_scope_exclusion(
     ));
 }
 
+/// Distinctive lexical query terms (len >= 3, lowercase, excluding FTS stopwords).
+pub fn distinctive_query_terms(query: &str) -> Vec<String> {
+    let mut seen = HashSet::new();
+    let mut out = Vec::new();
+    for t in query
+        .split(|c: char| !c.is_alphanumeric() && c != '_' && c != '-')
+        .filter(|t| t.len() >= 3)
+        .map(|t| t.to_ascii_lowercase())
+        .filter(|t| !crate::memory::is_fts5_stop_word(t))
+    {
+        if seen.insert(t.clone()) {
+            out.push(t);
+        }
+    }
+    out
+}
+
+/// Count how many distinctive terms appear in `text`.
+pub fn count_distinctive_term_overlap(terms: &[String], text: &str) -> usize {
+    if terms.is_empty() {
+        return 0;
+    }
+    let hay = tokenize_lexical_terms(text);
+    terms.iter().filter(|t| hay.contains(*t)).count()
+}
+
+/// Max distinctive-term overlap across a set of item bodies.
+pub fn best_distinctive_overlap<'a>(
+    terms: &[String],
+    selected_texts: impl IntoIterator<Item = &'a str>,
+) -> usize {
+    selected_texts
+        .into_iter()
+        .map(|t| count_distinctive_term_overlap(terms, t))
+        .max()
+        .unwrap_or(0)
+}
+
+/// Whether a low-overlap or empty in-scope result should trigger the cross-scope FTS probe.
+pub fn should_run_cross_scope_probe(
+    layer: Option<&str>,
+    corpus: Option<&str>,
+    query: &str,
+    selected_texts: impl IntoIterator<Item = impl AsRef<str>>,
+    selected_empty: bool,
+) -> bool {
+    if layer.is_none() && corpus.is_none() {
+        return false;
+    }
+    let terms = distinctive_query_terms(query);
+    if terms.is_empty() {
+        return selected_empty;
+    }
+    let selected_owned: Vec<String> = selected_texts
+        .into_iter()
+        .map(|t| t.as_ref().to_string())
+        .collect();
+    let best = if selected_empty {
+        0
+    } else {
+        best_distinctive_overlap(
+            &terms,
+            selected_owned.iter().map(|s| s.as_str()),
+        )
+    };
+    let ratio = best as f64 / terms.len() as f64;
+    selected_empty || ratio < 0.35 || best <= 1
+}
+
+/// Whether another scope's best overlap beats in-scope overlap enough to emit `excluded_by_scope`.
+pub fn other_scope_beats_in_scope(
+    best_in_scope_overlap: usize,
+    other_best_overlap: usize,
+    selected_empty: bool,
+) -> bool {
+    if other_best_overlap <= best_in_scope_overlap {
+        return false;
+    }
+    if selected_empty {
+        other_best_overlap >= 1
+    } else {
+        other_best_overlap >= 2
+    }
+}
+
 /// Populate actionable budget / partial-container recovery hints (structured JSON only).
 pub fn apply_actionable_recovery_hints(
     report: &mut CompletenessReport,
     token_budget: usize,
     tokens_used: usize,
 ) {
-    if !(report.budget_displaced || report.partially_retrieved) {
+    let preserve_broaden_scope =
+        report.recommended_action.as_deref() == Some("retry_broaden_scope");
+
+    if report.budget_displaced && report.budget_displaced_count > 0 {
+        let mut missing_tokens = report.budget_displaced_tokens;
+        if report.partially_retrieved {
+            let partial_est: usize = report
+                .partial_containers
+                .iter()
+                .map(|p| {
+                    let miss = p.total_spans.saturating_sub(p.retrieved_spans);
+                    miss.saturating_mul(64)
+                })
+                .sum();
+            missing_tokens = missing_tokens.max(partial_est);
+        }
+        let rec = (((tokens_used.saturating_add(missing_tokens)) as f64 * 1.15).ceil() as usize)
+            .max(token_budget.saturating_add(missing_tokens).saturating_add(64))
+            .min(65_536);
+        report.recommended_token_budget = Some(rec);
+        report.recommended_action = Some("retry_increase_budget".to_string());
+        let partial_note = if report.partially_retrieved {
+            let missing_spans: usize = report
+                .partial_containers
+                .iter()
+                .map(|p| p.total_spans.saturating_sub(p.retrieved_spans))
+                .sum();
+            format!(" (including {missing_spans} partial container span(s) omitted)")
+        } else {
+            String::new()
+        };
+        report.recovery_hint = Some(format!(
+            "{} matching item(s) (~{} tokens) were omitted by token_budget={}. Retry memory_compile_context with token_budget={}.{}",
+            report.budget_displaced_count,
+            missing_tokens,
+            token_budget,
+            rec,
+            partial_note
+        ));
         return;
     }
-    let mut missing_tokens = report.budget_displaced_tokens;
     if report.partially_retrieved {
-        let partial_est: usize = report
-            .partial_containers
-            .iter()
-            .map(|p| {
-                let miss = p.total_spans.saturating_sub(p.retrieved_spans);
-                miss.saturating_mul(64)
-            })
-            .sum();
-        missing_tokens = missing_tokens.max(partial_est);
+        report.recommended_action = Some("retry_refine_query".to_string());
+        report.recovery_hint = Some(
+            "Multi-part content remains unretrieved; raising token_budget will not add more spans. Refine the query, broaden scope, or retrieve sibling spans explicitly.".to_string(),
+        );
+        return;
     }
-    let rec = (((tokens_used.saturating_add(missing_tokens)) as f64 * 1.15).ceil() as usize)
-        .max(token_budget.saturating_add(missing_tokens).saturating_add(64))
-        .min(65_536);
-    report.recommended_token_budget = Some(rec);
-    report.recommended_action = Some("retry_increase_budget".to_string());
-    let partial_note = if report.partially_retrieved {
-        let missing_spans: usize = report
-            .partial_containers
-            .iter()
-            .map(|p| p.total_spans.saturating_sub(p.retrieved_spans))
-            .sum();
-        format!(" (including {missing_spans} partial container span(s) omitted)")
-    } else {
-        String::new()
-    };
-    report.recovery_hint = Some(format!(
-        "{} matching item(s) (~{} tokens) were omitted by token_budget={}. Retry memory_compile_context with token_budget={}.{}",
-        report.budget_displaced_count,
-        missing_tokens,
-        token_budget,
-        rec,
-        partial_note
-    ));
+    if !preserve_broaden_scope {
+        report.recommended_action = None;
+        report.recommended_token_budget = None;
+        report.recovery_hint = None;
+    }
 }
 
 /// Whether `THALADEX_INCOMPLETE_INLINE_NOTICE=1` enables the L2b trailing notice line.
@@ -569,18 +669,35 @@ pub fn derive_chunk_container_id(
 }
 
 /// Detect partial `[Chunk k/N]` series and partial structured aggregate warnings from
-/// selected items (`(id, kind, citation, text, episode_key)`) and `joined_refs`.
+/// selected items (`(id, kind, citation, text, episode_key, corpus, layer)`) and `joined_refs`.
 pub fn detect_in_memory_partial_spans<'a, I>(
     selected_items: I,
     joined_refs: &BTreeMap<String, Vec<String>>,
 ) -> Vec<PartialSourceSpan>
 where
-    I: IntoIterator<Item = (&'a str, &'a str, &'a str, &'a str, Option<&'a str>)>,
+    I: IntoIterator<Item = (
+        &'a str,
+        &'a str,
+        &'a str,
+        &'a str,
+        Option<&'a str>,
+        Option<&'a str>,
+        Option<&'a str>,
+    )>,
 {
-    let mut series_chunks: BTreeMap<String, (BTreeSet<usize>, usize, usize)> = BTreeMap::new();
-    let mut agg_partials: Vec<PartialSourceSpan> = Vec::new();
+    struct ChunkRow {
+        ep_id: String,
+        corpus: Option<String>,
+        layer: Option<String>,
+        k: usize,
+        n: usize,
+        joined_bonus: usize,
+    }
 
-    for (id, kind, citation, text, ep_key) in selected_items {
+    let mut agg_partials: Vec<PartialSourceSpan> = Vec::new();
+    let mut rows: Vec<ChunkRow> = Vec::new();
+
+    for (id, kind, citation, text, ep_key, corpus, layer) in selected_items {
         if kind == "computed_aggregate"
             && (text.contains("WARNING: Partial series") || text.contains("WARNING: Cap reached"))
         {
@@ -595,7 +712,7 @@ where
         if frames.is_empty() {
             continue;
         }
-        let cid = derive_chunk_container_id(id, citation, ep_key);
+        let ep_id = derive_chunk_container_id(id, citation, ep_key);
         let joined_fact_bonus = if frames.len() == 1 {
             joined_refs
                 .get(id)
@@ -604,14 +721,76 @@ where
         } else {
             0
         };
+        let corpus_s = corpus.filter(|s| !s.is_empty()).map(str::to_string);
+        let layer_s = layer.filter(|s| !s.is_empty()).map(str::to_string);
+        for (k, n) in frames {
+            rows.push(ChunkRow {
+                ep_id: ep_id.clone(),
+                corpus: corpus_s.clone(),
+                layer: layer_s.clone(),
+                k,
+                n,
+                joined_bonus: joined_fact_bonus,
+            });
+        }
+    }
+
+    let mut cross_handled: HashSet<(String, String, usize)> = HashSet::new();
+    let mut series_chunks: BTreeMap<String, (BTreeSet<usize>, usize, usize)> = BTreeMap::new();
+
+    // Cross-episode union when each episode has at most one distinct k for a shared (corpus, layer, N).
+    let mut scope_n_eps: BTreeMap<(String, String, usize), BTreeMap<String, BTreeSet<usize>>> =
+        BTreeMap::new();
+    for row in &rows {
+        if let (Some(corpus), Some(layer)) = (&row.corpus, &row.layer) {
+            scope_n_eps
+                .entry((corpus.clone(), layer.clone(), row.n))
+                .or_default()
+                .entry(row.ep_id.clone())
+                .or_default()
+                .insert(row.k);
+        }
+    }
+    for ((corpus, layer, total_n), ep_ks) in scope_n_eps {
+        let multi_k_episode = ep_ks.values().any(|ks| ks.len() > 1);
+        if multi_k_episode || total_n <= 1 {
+            continue;
+        }
+        let mut union_k: BTreeSet<usize> = BTreeSet::new();
+        let mut joined_bonus = 0usize;
+        for row in &rows {
+            if row.corpus.as_deref() == Some(corpus.as_str())
+                && row.layer.as_deref() == Some(layer.as_str())
+                && row.n == total_n
+            {
+                union_k.insert(row.k);
+                joined_bonus = joined_bonus.max(row.joined_bonus);
+            }
+        }
+        cross_handled.insert((corpus.clone(), layer.clone(), total_n));
+        let cid = format!("series:{corpus}:{layer}:N={total_n}");
         let entry = series_chunks
             .entry(cid)
             .or_insert_with(|| (BTreeSet::new(), 0, 0));
-        for (k, n) in frames {
-            entry.0.insert(k);
-            entry.2 = entry.2.max(n);
+        entry.0.extend(union_k);
+        entry.2 = entry.2.max(total_n);
+        entry.1 = entry.1.max(joined_bonus);
+    }
+
+    // Per-episode grouping for rows not covered by cross-episode series merge.
+    for row in &rows {
+        if let (Some(corpus), Some(layer)) = (&row.corpus, &row.layer)
+            && cross_handled.contains(&(corpus.clone(), layer.clone(), row.n))
+        {
+            continue;
         }
-        entry.1 = entry.1.saturating_add(joined_fact_bonus);
+        let cid = row.ep_id.clone();
+        let entry = series_chunks
+            .entry(cid)
+            .or_insert_with(|| (BTreeSet::new(), 0, 0));
+        entry.0.insert(row.k);
+        entry.2 = entry.2.max(row.n);
+        entry.1 = entry.1.max(row.joined_bonus);
     }
 
     let mut partials = agg_partials;

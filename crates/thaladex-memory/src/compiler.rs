@@ -2759,10 +2759,17 @@ pub fn fit_whole_items(
     response.completeness.budget_displaced_tokens = displaced_items.iter().map(|d| d.tokens).sum();
     response.completeness.partial_containers =
         crate::completeness::detect_in_memory_partial_spans(
-            response
-                .selected
-                .iter()
-                .map(|s| (s.id.as_str(), s.kind.as_str(), s.citation.as_str(), s.text.as_str(), None)),
+            response.selected.iter().map(|s| {
+                (
+                    s.id.as_str(),
+                    s.kind.as_str(),
+                    s.citation.as_str(),
+                    s.text.as_str(),
+                    None,
+                    None,
+                    None,
+                )
+            }),
             &response.joined_refs,
         );
     response.completeness.finalize(!response.selected.is_empty());
@@ -3601,6 +3608,8 @@ pub fn compile_candidates_with_options(
                         s.citation.as_str(),
                         s.text.as_str(),
                         opts.episode_keys.get(&s.id).map(String::as_str),
+                        None,
+                        None,
                     )
                 }),
                 &resp.joined_refs,
@@ -5690,6 +5699,8 @@ pub(crate) fn compile_context_with_build(
                     s.citation.as_str(),
                     s.text.as_str(),
                     ep_keys_for_stats.get(&s.id).map(String::as_str),
+                    corpus,
+                    layer,
                 )
             }),
             &response.joined_refs,
@@ -5800,18 +5811,26 @@ pub(crate) fn compile_context_with_build(
 
         response.completeness.partial_containers = partials;
         if layer.is_some() || corpus.is_some() {
-            let probe_cross = response.selected.is_empty()
-                || !crate::completeness::selected_covers_query_terms(
-                    &req.query,
-                    response.selected.iter().map(|s| s.text.as_str()),
-                );
+            let selected_texts: Vec<&str> =
+                response.selected.iter().map(|s| s.text.as_str()).collect();
+            let probe_cross = crate::completeness::should_run_cross_scope_probe(
+                layer,
+                corpus,
+                &req.query,
+                selected_texts.iter().copied(),
+                response.selected.is_empty(),
+            );
             if probe_cross
                 && let Ok((scopes, total_other)) = store.diagnose_other_matching_scopes(
-                    &req.query,
-                    layer,
-                    corpus,
-                    as_of,
-                    strict_valid_time,
+                    crate::memory::CrossScopeProbeInput {
+                        query: &req.query,
+                        layer,
+                        corpus,
+                        as_of,
+                        strict_valid_time,
+                        selected_texts: &selected_texts,
+                        selected_empty: response.selected.is_empty(),
+                    },
                 )
             {
                 crate::completeness::apply_cross_scope_exclusion(

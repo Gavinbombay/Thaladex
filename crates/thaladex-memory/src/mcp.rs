@@ -616,7 +616,17 @@ fn attach_memory_search(
         let mut covered_by_ep: std::collections::BTreeMap<i64, std::collections::BTreeSet<i64>> =
             std::collections::BTreeMap::new();
         let mut whole_eps: std::collections::HashSet<i64> = std::collections::HashSet::new();
-        let mut in_mem_items: Vec<(String, String, String, String, Option<String>)> = Vec::new();
+        let mut sup_hits = 0usize;
+        type InMemCompletenessItem = (
+            String,
+            String,
+            String,
+            String,
+            Option<String>,
+            Option<String>,
+            Option<String>,
+        );
+        let mut in_mem_items: Vec<InMemCompletenessItem> = Vec::new();
 
         for h in &mem_hits {
             let rtype = h
@@ -634,6 +644,19 @@ fn attach_memory_search(
                 .and_then(Value::as_str)
                 .unwrap_or("")
                 .to_string();
+            if h.get("status").and_then(Value::as_str) == Some("superseded") {
+                sup_hits += 1;
+            }
+            let hit_layer = h
+                .get("layer")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string);
+            let hit_corpus = h
+                .get("corpus")
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string);
             if rtype == "episode" && rec_id > 0 {
                 whole_eps.insert(rec_id);
                 in_mem_items.push((
@@ -642,6 +665,8 @@ fn attach_memory_search(
                     cit,
                     exc,
                     Some(format!("episode:{rec_id}")),
+                    hit_corpus,
+                    hit_layer,
                 ));
             } else if rtype == "fact" && rec_id > 0 {
                 cand_fids.push(rec_id);
@@ -655,9 +680,12 @@ fn attach_memory_search(
                     cit,
                     exc,
                     ep_opt.map(|eid| format!("episode:{eid}")),
+                    hit_corpus,
+                    hit_layer,
                 ));
             }
         }
+        completeness.add_contradiction("superseded_candidates", sup_hits);
         if let Ok(tc) = store.count_conflicting_candidate_triples(&cand_fids) {
             completeness.add_contradiction("conflicting_active_triples", tc);
         }
@@ -671,13 +699,15 @@ fn attach_memory_search(
         let empty_joined = std::collections::BTreeMap::new();
         completeness.partial_containers.extend(
             crate::completeness::detect_in_memory_partial_spans(
-                in_mem_items.iter().map(|(id, kind, cit, txt, ep)| {
+                in_mem_items.iter().map(|(id, kind, cit, txt, ep, corp, lay)| {
                     (
                         id.as_str(),
                         kind.as_str(),
                         cit.as_str(),
                         txt.as_str(),
                         ep.as_deref(),
+                        corp.as_deref(),
+                        lay.as_deref(),
                     )
                 }),
                 &empty_joined,
@@ -694,14 +724,26 @@ fn attach_memory_search(
             completeness.partial_containers.extend(db_partials);
         }
         if layer.is_some() || corpus.is_some() {
-            let overlap_ok = has_any_hits
-                && crate::completeness::selected_covers_query_terms(
-                    query,
-                    in_mem_items.iter().map(|(_, _, _, txt, _)| txt.as_str()),
-                );
-            if !overlap_ok
+            let selected_texts: Vec<&str> =
+                in_mem_items.iter().map(|(_, _, _, txt, _, _, _)| txt.as_str()).collect();
+            let probe_cross = crate::completeness::should_run_cross_scope_probe(
+                layer,
+                corpus,
+                query,
+                selected_texts.iter().copied(),
+                !has_any_hits,
+            );
+            if probe_cross
                 && let Ok((scopes, total_other)) = store.diagnose_other_matching_scopes(
-                    query, layer, corpus, as_of, false,
+                    crate::memory::CrossScopeProbeInput {
+                        query,
+                        layer,
+                        corpus,
+                        as_of,
+                        strict_valid_time: false,
+                        selected_texts: &selected_texts,
+                        selected_empty: !has_any_hits,
+                    },
                 )
             {
                 crate::completeness::apply_cross_scope_exclusion(

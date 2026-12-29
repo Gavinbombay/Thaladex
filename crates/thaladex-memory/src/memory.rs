@@ -2091,6 +2091,17 @@ impl Drop for MemoryStore {
     }
 }
 
+/// Inputs for [`MemoryStore::diagnose_other_matching_scopes`].
+pub(crate) struct CrossScopeProbeInput<'a> {
+    pub query: &'a str,
+    pub layer: Option<&'a str>,
+    pub corpus: Option<&'a str>,
+    pub as_of: Option<&'a str>,
+    pub strict_valid_time: bool,
+    pub selected_texts: &'a [&'a str],
+    pub selected_empty: bool,
+}
+
 impl MemoryStore {
     fn conn_pool() -> &'static std::sync::Mutex<HashMap<(PathBuf, u64), Vec<Connection>>> {
         #[allow(clippy::type_complexity)]
@@ -7748,17 +7759,28 @@ impl MemoryStore {
     /// filter. Returns scope buckets with counts only (no text, titles, or record IDs).
     pub(crate) fn diagnose_other_matching_scopes(
         &self,
-        query: &str,
-        layer: Option<&str>,
-        corpus: Option<&str>,
-        as_of: Option<&str>,
-        strict_valid_time: bool,
+        input: CrossScopeProbeInput<'_>,
     ) -> Result<(Vec<crate::completeness::MatchingScope>, usize)> {
+        let CrossScopeProbeInput {
+            query,
+            layer,
+            corpus,
+            as_of,
+            strict_valid_time,
+            selected_texts,
+            selected_empty,
+        } = input;
         if layer.is_none() && corpus.is_none() {
             return Ok((Vec::new(), 0));
         }
         let Some(fts_q) = sanitize_fts5_query(query) else {
             return Ok((Vec::new(), 0));
+        };
+        let q_terms = crate::completeness::distinctive_query_terms(query);
+        let best_in_scope = if q_terms.is_empty() || selected_empty {
+            0
+        } else {
+            crate::completeness::best_distinctive_overlap(&q_terms, selected_texts.iter().copied())
         };
         let now_str = canonical_utc_rfc3339(Utc::now());
         let as_of_canon = as_of
@@ -7769,11 +7791,12 @@ impl MemoryStore {
         let historical = as_of_canon.is_some();
 
         let mut counts: BTreeMap<(String, String), usize> = BTreeMap::new();
+        let mut best_other_overlap: BTreeMap<(String, String), usize> = BTreeMap::new();
         let mut total = 0usize;
 
         let mut fstmt = self.conn.prepare(
             "SELECT f.layer, f.corpus, f.status, f.valid_from, f.valid_until, f.ingested_at,
-                    COALESCE(s.withdrawn, 0), e.event_time
+                    COALESCE(s.withdrawn, 0), e.event_time, f.statement
              FROM facts_fts
              JOIN facts f ON f.id = facts_fts.rowid
              LEFT JOIN episodes e ON e.id = f.episode_id
@@ -7792,10 +7815,12 @@ impl MemoryStore {
                 r.get::<_, String>(5)?,
                 r.get::<_, i64>(6)?,
                 r.get::<_, Option<String>>(7)?,
+                r.get::<_, String>(8)?,
             ))
         })?;
         for row in frows {
-            let (flayer, fcorpus, fstatus, vfrom, vuntil, ingested, wd_flag, ep_etime) = row?;
+            let (flayer, fcorpus, fstatus, vfrom, vuntil, ingested, wd_flag, ep_etime, fact_text) =
+                row?;
             let in_scope = layer.is_none_or(|l| l == flayer)
                 && corpus.is_none_or(|c| c == fcorpus);
             if in_scope {
@@ -7819,13 +7844,19 @@ impl MemoryStore {
             if !(status_ok && vf_ok && vu_ok && strict_ok && ep_time_ok) {
                 continue;
             }
+            let ov = if q_terms.is_empty() {
+                1usize
+            } else {
+                crate::completeness::count_distinctive_term_overlap(&q_terms, &fact_text)
+            };
             let key = (fcorpus, flayer);
-            *counts.entry(key).or_insert(0) += 1;
-            total += 1;
+            *counts.entry(key.clone()).or_insert(0) += 1;
+            let slot = best_other_overlap.entry(key).or_insert(0);
+            *slot = (*slot).max(ov);
         }
 
         let mut estmt = self.conn.prepare(
-            "SELECT e.layer, e.corpus, e.event_time, COALESCE(s.withdrawn, 0)
+            "SELECT e.layer, e.corpus, e.event_time, COALESCE(s.withdrawn, 0), e.title, e.content
              FROM episodes_fts
              JOIN episodes e ON e.id = episodes_fts.rowid
              LEFT JOIN v06_sources s ON s.episode_id = e.id
@@ -7839,10 +7870,12 @@ impl MemoryStore {
                 r.get::<_, String>(1)?,
                 r.get::<_, Option<String>>(2)?,
                 r.get::<_, i64>(3)?,
+                r.get::<_, String>(4)?,
+                r.get::<_, String>(5)?,
             ))
         })?;
         for row in erows {
-            let (elayer, ecorpus, eetime, wd_flag) = row?;
+            let (elayer, ecorpus, eetime, wd_flag, etitle, econtent) = row?;
             let in_scope = layer.is_none_or(|l| l == elayer)
                 && corpus.is_none_or(|c| c == ecorpus);
             if in_scope || wd_flag != 0 {
@@ -7854,17 +7887,35 @@ impl MemoryStore {
             if !(et_ok && strict_et_ok) {
                 continue;
             }
+            let body = format!("{etitle}\n{econtent}");
+            let ov = if q_terms.is_empty() {
+                1usize
+            } else {
+                crate::completeness::count_distinctive_term_overlap(&q_terms, &body)
+            };
             let key = (ecorpus, elayer);
-            *counts.entry(key).or_insert(0) += 1;
-            total += 1;
+            *counts.entry(key.clone()).or_insert(0) += 1;
+            let slot = best_other_overlap.entry(key).or_insert(0);
+            *slot = (*slot).max(ov);
         }
 
         let mut scopes: Vec<crate::completeness::MatchingScope> = counts
             .into_iter()
-            .map(|((corpus, layer), match_count)| crate::completeness::MatchingScope {
-                corpus,
-                layer,
-                match_count,
+            .filter_map(|((corpus, layer), match_count)| {
+                let other_best = *best_other_overlap.get(&(corpus.clone(), layer.clone())).unwrap_or(&0);
+                if !crate::completeness::other_scope_beats_in_scope(
+                    best_in_scope,
+                    other_best,
+                    selected_empty,
+                ) {
+                    return None;
+                }
+                total += match_count;
+                Some(crate::completeness::MatchingScope {
+                    corpus,
+                    layer,
+                    match_count,
+                })
             })
             .collect();
         scopes.sort_by(|a, b| {
