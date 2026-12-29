@@ -1125,10 +1125,17 @@ fn sha256_hex_bytes(bytes: &[u8]) -> String {
 }
 
 fn strip_resolved_date_suffix(text: &str) -> &str {
-    if let Some(idx) = text.rfind(" [resolved dates: ")
-        && text.ends_with(']')
-    {
-        return text[..idx].trim_end();
+    if !text.ends_with(']') {
+        return text;
+    }
+    if let Some(idx) = text.rfind(" [resolved dates") {
+        let suffix = &text[idx + 1..];
+        if suffix.starts_with("[resolved dates:")
+            || suffix.starts_with("[resolved dates (anchor ")
+            || suffix.starts_with("[resolved dates (anchors ")
+        {
+            return text[..idx].trim_end();
+        }
     }
     text
 }

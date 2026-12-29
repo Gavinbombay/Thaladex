@@ -589,6 +589,9 @@ pub struct ResolvedRelativeDate {
     pub phrase: String,
     pub iso_date: String,
     pub readable: String,
+    /// Concrete calendar date used as the resolution anchor, when known.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub anchor_date: Option<String>,
 }
 
 fn month_full_name(month: u32) -> &'static str {
@@ -935,6 +938,7 @@ fn push_unique_date(
             phrase,
             iso_date,
             readable,
+            anchor_date: None,
         });
     }
 }
@@ -989,7 +993,14 @@ pub fn resolve_relative_dates(statement: &str, anchor_rfc3339: &str) -> Vec<Reso
 
 fn merge_resolved_dates(into: &mut Vec<ResolvedRelativeDate>, more: Vec<ResolvedRelativeDate>) {
     for r in more {
-        push_unique_date(into, r.phrase, r.iso_date, r.readable);
+        if into.len() >= 8 {
+            return;
+        }
+        if !into.iter().any(|x| {
+            x.iso_date == r.iso_date && x.phrase == r.phrase && x.anchor_date == r.anchor_date
+        }) {
+            into.push(r);
+        }
     }
 }
 
@@ -1365,25 +1376,59 @@ fn resolve_relative_dates_from_naive(statement: &str, anchor: NaiveDate) -> Vec<
         }
         i += 1;
     }
+    let anchor_iso = anchor.format("%Y-%m-%d").to_string();
+    for r in &mut out {
+        r.anchor_date = Some(anchor_iso.clone());
+    }
     out
 }
 
+fn format_resolved_date_part(r: &ResolvedRelativeDate) -> String {
+    if r.readable == r.iso_date {
+        format!("{} = {}", r.phrase, r.readable)
+    } else {
+        format!("{} = {} ({})", r.phrase, r.readable, r.iso_date)
+    }
+}
+
+fn distinct_resolved_anchors(resolved: &[ResolvedRelativeDate]) -> Vec<String> {
+    let mut anchors: Vec<String> = resolved
+        .iter()
+        .filter_map(|r| r.anchor_date.clone())
+        .collect();
+    anchors.sort();
+    anchors.dedup();
+    anchors
+}
+
 /// Format already-resolved relative dates into the compact annotation string.
+/// When items carry `anchor_date`, the annotation records that provenance.
+/// Callers that only have phrase/iso/readable fields keep the legacy shape.
 pub fn format_resolved_dates(resolved: &[ResolvedRelativeDate]) -> Option<String> {
     if resolved.is_empty() {
         return None;
     }
+    let anchors = distinct_resolved_anchors(resolved);
+    let multi_anchor = anchors.len() > 1;
     let parts: Vec<String> = resolved
         .iter()
         .map(|r| {
-            if r.readable == r.iso_date {
-                format!("{} = {}", r.phrase, r.readable)
-            } else {
-                format!("{} = {} ({})", r.phrase, r.readable, r.iso_date)
+            let mut part = format_resolved_date_part(r);
+            if multi_anchor && let Some(anchor) = r.anchor_date.as_deref() {
+                part.push_str(&format!(" (anchor {anchor})"));
             }
+            part
         })
         .collect();
-    Some(format!("[resolved dates: {}]", parts.join("; ")))
+    let body = parts.join("; ");
+    match anchors.as_slice() {
+        [] => Some(format!("[resolved dates: {body}]")),
+        [anchor] => Some(format!("[resolved dates (anchor {anchor}): {body}]")),
+        many => Some(format!(
+            "[resolved dates (anchors {}): {body}]",
+            many.join(", ")
+        )),
+    }
 }
 
 /// Compact human-readable date annotation appended at read/compile time when a

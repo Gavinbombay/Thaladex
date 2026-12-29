@@ -150,7 +150,7 @@ fn w1_stack_omitted_valid_from_uses_inline_date_and_never_stamps_wall_clock() {
         res_dateless.compiled_text
     );
     assert!(
-        !res_dateless.compiled_text.contains("[resolved dates:"),
+        !res_dateless.compiled_text.contains("[resolved dates"),
         "dateless valid_from=None fact must NOT receive synthetic resolved dates:\n{}",
         res_dateless.compiled_text
     );

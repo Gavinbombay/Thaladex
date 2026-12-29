@@ -97,7 +97,10 @@ fn completed_past_weekend_and_last_night_resolution_matches_calendar() {
 
     // Note format preserves clean ASCII punctuation and exact phrasing.
     let note = format_resolved_date_note("Last weekend I joined a club.", mon).unwrap();
-    assert_eq!(note, "[resolved dates: last weekend = weekend of July 15-16, 2023 (2023-07-15)]");
+    assert_eq!(
+        note,
+        "[resolved dates (anchor 2023-07-17): last weekend = weekend of July 15-16, 2023 (2023-07-15)]"
+    );
 }
 
 #[test]

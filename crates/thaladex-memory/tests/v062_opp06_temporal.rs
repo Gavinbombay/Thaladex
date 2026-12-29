@@ -5,8 +5,9 @@ use std::path::Path;
 use tempfile::tempdir;
 use thaladex_memory::{
     cognitive::{
-        format_resolved_date_note_for_fact, resolve_relative_dates, resolve_relative_dates_for_fact,
-        resolve_relative_dates_opt,
+        format_resolved_date_note, format_resolved_date_note_for_fact, format_resolved_date_note_opt,
+        format_resolved_dates, resolve_relative_dates, resolve_relative_dates_for_fact,
+        resolve_relative_dates_opt, ResolvedRelativeDate,
     },
     compiler::{compile_context, CompileRequest, PackFormat},
     config::Config,
@@ -75,7 +76,7 @@ fn undated_transcript_does_not_bleed_ingestion_resolved_dates() {
     )
     .unwrap();
     assert!(
-        !res.compiled_text.contains("[resolved dates:"),
+        !res.compiled_text.contains("[resolved dates"),
         "compile must not stamp ingestion anchors:\n{}",
         res.compiled_text
     );
@@ -283,7 +284,7 @@ fn non_temporal_compile_pack_unchanged_without_relative_phrases() {
     let first = compile_context(&cfg, &req).unwrap();
     let second = compile_context(&cfg, &req).unwrap();
     assert_eq!(first.compiled_text, second.compiled_text);
-    assert!(!first.compiled_text.contains("[resolved dates:"));
+    assert!(!first.compiled_text.contains("[resolved dates"));
 }
 
 #[test]
@@ -385,5 +386,109 @@ fn relative_earlier_month_and_leap_boundaries() {
             .iter()
             .any(|r| r.phrase == "two days earlier" && r.iso_date == "2025-01-03"),
         "{year_edge:?}"
+    );
+}
+
+#[test]
+fn resolved_date_note_includes_valid_from_anchor_provenance() {
+    let note = format_resolved_date_note(
+        "The prototype shipped yesterday.",
+        "2025-07-20T12:00:00Z",
+    )
+    .expect("explicit valid_from must resolve yesterday");
+    assert_eq!(
+        note,
+        "[resolved dates (anchor 2025-07-20): yesterday = July 19, 2025 (2025-07-19)]"
+    );
+}
+
+#[test]
+fn resolved_date_note_includes_event_time_anchor_provenance() {
+    let ingested = "2026-04-10T08:00:00Z";
+    let note = format_resolved_date_note_for_fact(
+        "The support group met yesterday.",
+        ingested,
+        ingested,
+        Some("2024-03-02T10:00:00Z"),
+        Some("event"),
+    )
+    .expect("world-event basis must resolve yesterday");
+    assert_eq!(
+        note,
+        "[resolved dates (anchor 2024-03-02): yesterday = March 1, 2024 (2024-03-01)]"
+    );
+}
+
+#[test]
+fn resolved_date_note_includes_inline_anchor_provenance() {
+    let note = format_resolved_date_note_opt(
+        "On 2024-03-02 the relay tested clean yesterday.",
+        None,
+    )
+    .expect("inline date must anchor yesterday");
+    assert_eq!(
+        note,
+        "[resolved dates (anchor 2024-03-02): yesterday = March 1, 2024 (2024-03-01)]"
+    );
+}
+
+#[test]
+fn resolved_date_note_lists_switched_inline_anchors() {
+    let stmt = "On 2025-07-20 the gauge calibrated yesterday. On 2024-03-02 the lens was cleaned yesterday.";
+    let resolved = resolve_relative_dates_opt(stmt, None);
+    assert!(
+        resolved.iter().any(|r| {
+            r.phrase == "yesterday"
+                && r.iso_date == "2025-07-19"
+                && r.anchor_date.as_deref() == Some("2025-07-20")
+        }),
+        "{resolved:?}"
+    );
+    assert!(
+        resolved.iter().any(|r| {
+            r.phrase == "yesterday"
+                && r.iso_date == "2024-03-01"
+                && r.anchor_date.as_deref() == Some("2024-03-02")
+        }),
+        "{resolved:?}"
+    );
+    let note = format_resolved_dates(&resolved).expect("inline switch must format");
+    assert_eq!(
+        note,
+        "[resolved dates (anchors 2024-03-02, 2025-07-20): yesterday = July 19, 2025 (2025-07-19) (anchor 2025-07-20); yesterday = March 1, 2024 (2024-03-01) (anchor 2024-03-02)]"
+    );
+}
+
+#[test]
+fn undated_ingest_basis_resolved_date_note_stays_empty() {
+    let ingested = "2026-04-10T08:00:00Z";
+    let note = format_resolved_date_note_for_fact(
+        "Technician: Two days earlier we replaced the seal.",
+        ingested,
+        ingested,
+        Some("2025-07-20T10:00:00Z"),
+        Some("ingest"),
+    );
+    assert!(
+        note.is_none(),
+        "ingest-only basis must not fabricate resolved dates: {note:?}"
+    );
+    assert_eq!(
+        format_resolved_date_note_opt("Two days earlier the firmware rolled back.", None),
+        None
+    );
+}
+
+#[test]
+fn format_resolved_dates_without_anchor_keeps_legacy_shape() {
+    let resolved = [ResolvedRelativeDate {
+        phrase: "yesterday".into(),
+        iso_date: "2025-07-19".into(),
+        readable: "July 19, 2025".into(),
+        anchor_date: None,
+    }];
+    assert_eq!(
+        format_resolved_dates(&resolved).as_deref(),
+        Some("[resolved dates: yesterday = July 19, 2025 (2025-07-19)]")
     );
 }
