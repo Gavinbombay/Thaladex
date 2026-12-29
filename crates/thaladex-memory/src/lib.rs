@@ -21,6 +21,7 @@ pub mod mcp;
 pub mod memory;
 pub mod occurrence;
 pub mod payload_store;
+pub mod payload_upload;
 pub mod prefix_cache;
 pub mod ppr;
 pub mod proxy;

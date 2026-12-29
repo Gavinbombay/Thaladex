@@ -2681,6 +2681,14 @@ impl MemoryStore {
         Ok(store)
     }
 
+    pub fn upload_payload_chunk(
+        &self,
+        config: &Config,
+        req: &crate::payload_upload::PayloadUploadChunkRequest,
+    ) -> Result<crate::payload_upload::PayloadUploadChunkResponse> {
+        crate::payload_upload::handle_upload_chunk(config, self, req)
+    }
+
     pub fn open(state_root: &Path) -> Result<Self> {
         let db_path = Self::db_path(state_root);
         let existing_ino = Self::path_inode(&db_path);

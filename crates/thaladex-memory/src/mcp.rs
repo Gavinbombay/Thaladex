@@ -22,6 +22,7 @@ pub fn tools() -> Value {
 
 pub const MCP_STDIO_DEFAULT_LIMIT: usize = 1_048_576;
 
+#[allow(dead_code)]
 fn bytes_contains(haystack: &[u8], needle: &[u8]) -> bool {
     haystack.windows(needle.len()).any(|window| window == needle)
 }
@@ -115,6 +116,7 @@ fn decode_json_string_value(raw: &[u8]) -> Option<Vec<u8>> {
     Some(out)
 }
 
+#[allow(dead_code)]
 fn tool_name_classification(raw_value: &[u8]) -> Option<NameKeyValue> {
     const STORE: &[u8] = b"memory_store_payload";
     let decoded = decode_json_string_value(raw_value)?;
@@ -287,6 +289,7 @@ fn ends_inside_json_string(buf: &[u8]) -> bool {
     in_string
 }
 
+#[allow(dead_code)]
 fn incomplete_store_payload_name_suffix(buf: &[u8]) -> bool {
     const NEEDLE: &[u8] = b"\"name\":\"memory_store_payload";
     ends_inside_json_string(buf)
@@ -295,6 +298,7 @@ fn incomplete_store_payload_name_suffix(buf: &[u8]) -> bool {
             .any(|window| window == NEEDLE)
 }
 
+#[allow(dead_code)]
 fn stdio_line_deferred_store_payload_candidate(buf: &[u8]) -> bool {
     match serde_json::from_slice::<Value>(buf) {
         Ok(request) => oversized_stdio_line_permitted(&request),
@@ -314,31 +318,14 @@ pub fn stdio_extended_read_must_abort(buf: &[u8]) -> bool {
     matches!(scan_name_key_values(buf), NameKeyValue::Other)
 }
 
-/// True when a buffered MCP stdio line may continue past the default cap.
-pub fn stdio_line_qualifies_for_payload_body(buf: &[u8]) -> bool {
-    match scan_top_level_method(buf) {
-        TopLevelMethod::Other => return false,
-        TopLevelMethod::ToolsCall => {}
-        TopLevelMethod::NotYet => {
-            if !bytes_contains(buf, b"\"tools/call\"") && !bytes_contains(buf, b"tools/call") {
-                return false;
-            }
-        }
-    }
-    match scan_name_key_values(buf) {
-        NameKeyValue::StorePayload => true,
-        NameKeyValue::Other => false,
-        NameKeyValue::NotYet => stdio_line_deferred_store_payload_candidate(buf),
-    }
+/// Chunked upload closed unframed stdio F1: stdio lines never extend past [`MCP_STDIO_DEFAULT_LIMIT`].
+pub fn stdio_line_qualifies_for_payload_body(_buf: &[u8]) -> bool {
+    false
 }
 
-/// After JSON parse, allow lines larger than [`MCP_STDIO_DEFAULT_LIMIT`] only for store_payload.
-pub fn oversized_stdio_line_permitted(request: &Value) -> bool {
-    request.get("method").and_then(Value::as_str) == Some("tools/call")
-        && request
-            .pointer("/params/name")
-            .and_then(Value::as_str)
-            == Some("memory_store_payload")
+/// Oversized single-line MCP tool calls are never permitted on stdio.
+pub fn oversized_stdio_line_permitted(_request: &Value) -> bool {
+    false
 }
 
 fn tool_catalog(max_payload_bytes: usize) -> Value {
@@ -440,6 +427,35 @@ fn tool_catalog(max_payload_bytes: usize) -> Value {
                 },
                 "required":["title","content"],
                 "additionalProperties":false
+            }
+        }),
+        json!({
+            "name": "memory_upload_payload_chunk",
+            "description": format!(
+                "Chunked payload upload for MCP stdio (each append data <= {} bytes). Ops: begin, append, commit, abort. Full payload up to {} bytes stays in memory until commit runs secret redaction.",
+                crate::payload_upload::MAX_CHUNK_DATA_BYTES,
+                max_payload_bytes
+            ),
+            "inputSchema": {
+                "type": "object",
+                "properties": {
+                    "op": {"type": "string", "enum": ["begin", "append", "commit", "abort"]},
+                    "layer": {"type": "string", "maxLength": memory::MAX_LABEL_CHARS, "default": "agent_memory"},
+                    "corpus": {"type": "string", "maxLength": memory::MAX_LABEL_CHARS, "default": "default"},
+                    "title": {"type": "string", "minLength": 1, "maxLength": 256},
+                    "content_type": {"type": "string", "maxLength": memory::MAX_LABEL_CHARS, "default": "text/plain"},
+                    "source_ref": {"type": "string", "maxLength": memory::MAX_LABEL_CHARS},
+                    "event_time": {"type": "string", "maxLength": memory::MAX_TIMESTAMP_CHARS},
+                    "source_time_basis": {"type": "string", "maxLength": memory::MAX_LABEL_CHARS},
+                    "role": {"type": "string", "maxLength": memory::MAX_LABEL_CHARS},
+                    "expected_bytes": {"type": "integer", "minimum": 1, "maximum": max_payload_bytes},
+                    "expected_sha256": {"type": "string", "pattern": "^[0-9a-fA-F]{64}$"},
+                    "upload_id": {"type": "string", "maxLength": 128},
+                    "seq": {"type": "integer", "minimum": 0},
+                    "data": {"type": "string", "minLength": 1, "maxLength": crate::payload_upload::MAX_CHUNK_DATA_BYTES}
+                },
+                "required": ["op"],
+                "additionalProperties": false
             }
         }),
         json!({
@@ -1305,6 +1321,13 @@ pub(crate) fn call_with_build(
             let store = MemoryStore::open_with_config(config)?;
             Ok(serde_json::to_value(store.store_payload(&req)?)?)
         }
+        "memory_upload_payload_chunk" => {
+            let req: crate::payload_upload::PayloadUploadChunkRequest =
+                serde_json::from_value(args.clone())
+                    .map_err(|_| anyhow::anyhow!("invalid chunked upload arguments"))?;
+            let store = MemoryStore::open_with_config(config)?;
+            Ok(serde_json::to_value(store.upload_payload_chunk(config, &req)?)?)
+        }
         "memory_read_payload_span" => {
             let req = serde::Deserialize::deserialize(args)
                 .map_err(|_| anyhow::anyhow!("invalid payload span arguments"))?;
@@ -1727,55 +1750,27 @@ mod stdio_limit_tests {
     use super::{stdio_extended_read_must_abort, stdio_line_qualifies_for_payload_body};
 
     #[test]
-    fn only_store_payload_tool_calls_qualify_for_extended_stdio_reads() {
-        assert!(stdio_line_qualifies_for_payload_body(
+    fn no_stdio_tool_calls_qualify_for_extended_payload_reads() {
+        assert!(!stdio_line_qualifies_for_payload_body(
             r#"{"method":"tools/call","params":{"name":"memory_store_payload","arguments":{"title":"t","content":"abc"}}}"#
                 .as_bytes(),
         ));
-        assert!(stdio_line_qualifies_for_payload_body(
-            r#"{"params":{"name":"memory_store_payload"},"method":"tools/call"}"#
-                .as_bytes(),
-        ));
         assert!(!stdio_line_qualifies_for_payload_body(
-            r#"{"method":"tools/call","params":{"name":"search","arguments":{"query":"x"}}}"#
+            r#"{"method":"tools/call","params":{"name":"memory_upload_payload_chunk","arguments":{"op":"append","data":"x"}}}"#
                 .as_bytes(),
-        ));
-        assert!(stdio_line_qualifies_for_payload_body(
-            r#"{"method":"tools/call","params":{"arguments":{"content":"aaa","title":"t"},"name":"memory_store_payload"}}"#
-            .as_bytes(),
-        ));
-        assert!(!stdio_line_qualifies_for_payload_body(
-            r#"{"id":1,"jsonrpc":"2.0","method":"tools/call","params":{"arguments":{"content":"aaa"}}}"#
-                .as_bytes(),
-        ));
-        assert!(!stdio_line_qualifies_for_payload_body(
-            r#"{"method":"tools/call","params":{"name":"memory_add_episode","arguments":{"title":"t","content":"aaa"}}}"#
-                .as_bytes(),
-        ));
-        assert!(!stdio_line_qualifies_for_payload_body(
-            r#"{"method":"tools/call","params":{"name":"memory_store_payload"#.as_bytes(),
         ));
         assert!(stdio_extended_read_must_abort(
             br#"{"method":"tools/call","params":{"name":"memory_store_payload","name":"search","arguments":{"query":"x"}}}"#,
         ));
-        assert!(!stdio_line_qualifies_for_payload_body(
-            br#"{"method":"tools/call","params":{"name":"search","arguments":{"name":"memory_store_payload","query":"bait"}}}"#,
-        ));
     }
 
     #[test]
-    fn oversized_stdio_line_permitted_only_for_store_payload_tools_call() {
+    fn oversized_stdio_line_never_permitted() {
         use super::oversized_stdio_line_permitted;
         use serde_json::json;
 
-        assert!(oversized_stdio_line_permitted(&json!({
+        assert!(!oversized_stdio_line_permitted(&json!({
             "method":"tools/call","params":{"name":"memory_store_payload","arguments":{}}
-        })));
-        assert!(!oversized_stdio_line_permitted(&json!({
-            "method":"tools/call","params":{"name":"search","arguments":{"query":"\"name\": \"memory_store_payload\""}}
-        })));
-        assert!(!oversized_stdio_line_permitted(&json!({
-            "method":"tools/call","params":{"name":"memory_add_episode","arguments":{"title":"t","content":"x"}}
         })));
     }
 }

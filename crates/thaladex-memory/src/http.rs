@@ -423,6 +423,47 @@ async fn memory_withdraw_source(
 }
 
 const STORE_PAYLOAD_PATH: &str = "/v1/memory/store_payload";
+const PAYLOAD_UPLOAD_PATH: &str = "/v1/memory/payload_upload";
+
+async fn memory_payload_upload(
+    State(config): State<Shared>,
+    Extension(permit): Extension<WorkPermit>,
+    request: Request,
+) -> Response {
+    let bytes = match to_bytes(request.into_body(), BODY_LIMIT).await {
+        Ok(b) => b,
+        Err(_) => return error(StatusCode::PAYLOAD_TOO_LARGE),
+    };
+    match tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        let req: crate::payload_upload::PayloadUploadChunkRequest =
+            serde_json::from_slice(&bytes)
+                .map_err(|_| anyhow::anyhow!("invalid chunked upload request"))?;
+        let store = MemoryStore::open_with_config(&config)?;
+        store.upload_payload_chunk(&config, &req)
+    })
+    .await
+    {
+        Ok(Ok(result)) => Json(result).into_response(),
+        Ok(Err(err)) => {
+            if let Some(blocked) = is_redaction_blocked(&err) {
+                (StatusCode::UNPROCESSABLE_ENTITY, Json(json!({
+                    "error":"REDACTION_BLOCKED","code":"REDACTION_BLOCKED","rule":blocked.rule
+                }))).into_response()
+            } else if err.to_string().contains("source_ref_tombstoned") {
+                (StatusCode::CONFLICT, Json(json!({"code":"SOURCE_REF_TOMBSTONED"}))).into_response()
+            } else if err.to_string().contains("max_payload_bytes")
+                || err.to_string().contains("max_chunk_bytes")
+                || err.to_string().contains("staged bytes")
+            {
+                error(StatusCode::PAYLOAD_TOO_LARGE)
+            } else {
+                error(classify_store_error(&err))
+            }
+        }
+        Err(_) => error(StatusCode::INTERNAL_SERVER_ERROR),
+    }
+}
 
 async fn memory_store_payload(
     State(config): State<Shared>,
@@ -1553,6 +1594,7 @@ pub fn router(config: Config) -> anyhow::Result<Router> {
         .route("/v1/memory/layers", get(memory_layers))
         .route("/v1/memory/episodes", get(memory_list_episodes).post(memory_add_episode))
         .route(STORE_PAYLOAD_PATH, post(memory_store_payload))
+        .route(PAYLOAD_UPLOAD_PATH, post(memory_payload_upload))
         .route("/v1/memory/read_payload_span", post(memory_read_payload_span))
         .route("/v1/memory/episodes/status", get(memory_episode_status))
         .route("/v1/memory/expand_span", post(memory_expand_span))

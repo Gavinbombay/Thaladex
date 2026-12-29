@@ -459,58 +459,17 @@ fn mcp_catalog_and_stdio_payload_round_trip() {
         schema("memory_read_payload_span")["verify_sha256"]["default"],
         true
     );
-    let file = dir.path().join("config.json");
-    fs::write(&file, serde_json::to_vec(&cfg).unwrap()).unwrap();
-    let mut child = Command::new(env!("CARGO_BIN_EXE_thaladex-memory"))
-        .arg(file)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .spawn()
-        .unwrap();
-    let mut stdin = child.stdin.take().unwrap();
-    let text = "a".repeat(cfg.max_payload_bytes);
-    let sha = digest(&text);
-    writeln!(
-        stdin,
-        "{}",
-        stdio_tools_call_line(
-            1,
-            "memory_store_payload",
-            &json!({"title":"log","content":text}),
-        )
-    )
-    .unwrap();
-    writeln!(
-        stdin,
-        "{}",
-        stdio_tools_call_line(
-            2,
-            "memory_read_payload_span",
-            &json!({"source_ref":sha,"chunk_start":1}),
-        )
-    )
-    .unwrap();
-    drop(stdin);
-    let output = child.wait_with_output().unwrap();
     assert!(
-        output.status.success(),
-        "stderr: {}\nstdout: {}",
-        String::from_utf8_lossy(&output.stderr),
-        String::from_utf8_lossy(&output.stdout)
+        catalog
+            .as_array()
+            .unwrap()
+            .iter()
+            .any(|tool| tool["name"] == "memory_upload_payload_chunk")
     );
-    let replies: Vec<Value> = String::from_utf8(output.stdout)
-        .unwrap()
-        .lines()
-        .map(|line| {
-            let response: Value = serde_json::from_str(line).unwrap();
-            assert_eq!(response["result"]["isError"], false);
-            serde_json::from_str(response["result"]["content"][0]["text"].as_str().unwrap())
-                .unwrap()
-        })
-        .collect();
-    assert_eq!(replies[0]["sha256"], sha);
-    assert_eq!(replies[1]["chunks"][0]["chunk_pos"], 1);
-    assert_eq!(replies[1]["chunks"][0]["content"], &text[4096..8192]);
+    assert_eq!(
+        schema("memory_upload_payload_chunk")["data"]["maxLength"],
+        65_536
+    );
 }
 
 #[test]
@@ -528,39 +487,27 @@ fn store_payload_stdio_line_qualifies_after_default_cap() {
     assert!(line.len() > 1_048_576);
     let prefix = &line.as_bytes()[..1_048_577];
     assert!(
-        mcp::stdio_line_qualifies_for_payload_body(prefix),
-        "serde-sorted prefix must qualify for extended stdio read"
+        !mcp::stdio_line_qualifies_for_payload_body(prefix),
+        "oversized store_payload must not qualify for extended stdio"
     );
 }
 
-fn assert_stdio_store_payload_success(file: &Path, line: String, cfg: &Config) {
+fn assert_stdio_store_payload_rejected(file: &Path, line: String, cfg: &Config) {
     assert!(line.len() > 1_048_576);
     let mut child = spawn_stdio(file);
     writeln!(child.stdin.take().unwrap(), "{line}").unwrap();
     let output = child.wait_with_output().unwrap();
-    assert!(
-        output.status.success(),
-        "stderr: {}\nstdout: {}",
-        String::from_utf8_lossy(&output.stderr),
-        String::from_utf8_lossy(&output.stdout)
-    );
-    let response: Value =
-        serde_json::from_str(String::from_utf8(output.stdout).unwrap().lines().next().unwrap())
-            .unwrap();
-    assert_eq!(response["result"]["isError"], false);
-    let body: Value =
-        serde_json::from_str(response["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
-    assert!(body["oversized"].as_bool().unwrap_or(false));
+    assert!(!output.status.success());
     let store = MemoryStore::open(&cfg.state_root).unwrap();
     let count: i64 = store
         .connection()
         .query_row("SELECT count(*) FROM payload_blobs", [], |r| r.get(0))
-        .unwrap();
-    assert_eq!(count, 1);
+        .unwrap_or(0);
+    assert_eq!(count, 0);
 }
 
 #[test]
-fn stdio_accepts_oversized_store_payload_serde_sorted_key_order() {
+fn stdio_rejects_oversized_store_payload_serde_sorted_key_order() {
     let dir = tempdir().unwrap();
     let (cfg, file) = write_stdio_config(&dir);
     let text = "a".repeat(1_100_000);
@@ -569,11 +516,11 @@ fn stdio_accepts_oversized_store_payload_serde_sorted_key_order() {
         "params":{"name":"memory_store_payload","arguments":{"title":"log","content":text}}
     }))
     .unwrap();
-    assert_stdio_store_payload_success(&file, line, &cfg);
+    assert_stdio_store_payload_rejected(&file, line, &cfg);
 }
 
 #[test]
-fn stdio_accepts_oversized_store_payload_name_before_content() {
+fn stdio_rejects_oversized_store_payload_name_before_content() {
     let dir = tempdir().unwrap();
     let (cfg, file) = write_stdio_config(&dir);
     let text = "b".repeat(1_100_000);
@@ -582,7 +529,7 @@ fn stdio_accepts_oversized_store_payload_name_before_content() {
         "memory_store_payload",
         &json!({"title":"log","content":text}),
     );
-    assert_stdio_store_payload_success(&file, line, &cfg);
+    assert_stdio_store_payload_rejected(&file, line, &cfg);
 }
 
 #[test]

@@ -22,7 +22,7 @@ fn discard_until_newline(input: &mut impl Read) -> Result<()> {
     Ok(())
 }
 
-fn read_stdio_json_line(input: &mut impl BufRead, payload_limit: usize) -> Result<Option<String>> {
+fn read_stdio_json_line(input: &mut impl BufRead, _payload_limit: usize) -> Result<Option<String>> {
     let mut line = String::new();
     let initial = input
         .by_ref()
@@ -31,43 +31,12 @@ fn read_stdio_json_line(input: &mut impl BufRead, payload_limit: usize) -> Resul
     if initial == 0 {
         return Ok(None);
     }
-    if line.ends_with('\n') {
-        return Ok(Some(line));
-    }
-    if !mcp::stdio_line_qualifies_for_payload_body(line.as_bytes()) {
+    if !line.ends_with('\n') {
         discard_until_newline(input.by_ref())?;
         bail!("MCP message exceeds configured limit");
     }
-    if payload_limit <= MCP_LIMIT {
-        discard_until_newline(input.by_ref())?;
+    if line.len() > MCP_LIMIT {
         bail!("MCP message exceeds configured limit");
-    }
-    while !line.ends_with('\n') {
-        if line.len() > payload_limit {
-            discard_until_newline(input.by_ref())?;
-            bail!("MCP message exceeds tool limit");
-        }
-        if mcp::stdio_extended_read_must_abort(line.as_bytes()) {
-            discard_until_newline(input.by_ref())?;
-            bail!("MCP message exceeds configured limit");
-        }
-        let mut extra = String::new();
-        let remaining = (payload_limit as u64)
-            .saturating_add(1)
-            .saturating_sub(line.len() as u64);
-        let read = input.by_ref().take(remaining).read_line(&mut extra)?;
-        if read == 0 {
-            break;
-        }
-        line.push_str(&extra);
-        if mcp::stdio_extended_read_must_abort(line.as_bytes()) {
-            discard_until_newline(input.by_ref())?;
-            bail!("MCP message exceeds configured limit");
-        }
-    }
-    if line.len() > payload_limit {
-        discard_until_newline(input.by_ref())?;
-        bail!("MCP message exceeds tool limit");
     }
     Ok(Some(line))
 }
@@ -150,20 +119,8 @@ fn main() -> Result<()> {
             let _ = thaladex_memory::memory::MemoryStore::close_and_checkpoint_pool(&config.state_root);
             break;
         };
-        let line_len = line.len();
         let response = match serde_json::from_str::<serde_json::Value>(&line) {
-            Ok(request) => {
-                if line_len > MCP_LIMIT && !mcp::oversized_stdio_line_permitted(&request) {
-                    let id = request.get("id").cloned().unwrap_or(serde_json::Value::Null);
-                    Some(serde_json::json!({
-                        "jsonrpc":"2.0",
-                        "id":id,
-                        "error":{"code":-32600,"message":"line exceeds maximum size"}
-                    }))
-                } else {
-                    mcp::dispatch(&active, &request)
-                }
-            }
+            Ok(request) => mcp::dispatch(&active, &request),
             Err(_) => Some(
                 serde_json::json!({"jsonrpc":"2.0","id":null,"error":{"code":-32700,"message":"Parse error"}}),
             ),
@@ -182,35 +139,14 @@ mod stdio_read_tests {
     use std::io::Cursor;
 
     #[test]
-    fn reads_store_payload_lines_past_default_cap_name_first() {
+    fn rejects_store_payload_lines_past_default_cap() {
         let text = "a".repeat(1_100_000);
         let line = format!(
             "{{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{{\"name\":\"memory_store_payload\",\"arguments\":{{\"title\":\"log\",\"content\":\"{text}\"}}}}}}\n"
         );
-        let limit = 1_100_000usize.saturating_mul(6).saturating_add(16_384);
         let mut input = Cursor::new(line.as_bytes());
-        let out = read_stdio_json_line(&mut input, limit).unwrap().unwrap();
-        assert_eq!(out.len(), line.len());
-        assert!(mcp::stdio_line_qualifies_for_payload_body(out.as_bytes()));
-    }
-
-    #[test]
-    fn reads_store_payload_lines_past_default_cap_serde_key_order() {
-        use serde_json::json;
-        let text = "a".repeat(1_100_000);
-        let mut line = serde_json::to_string(&json!({
-            "jsonrpc":"2.0","id":2,"method":"tools/call",
-            "params":{"name":"memory_store_payload","arguments":{"title":"log","content":text}}
-        }))
-        .unwrap();
-        line.push('\n');
-        assert!(line.len() > MCP_LIMIT);
-        let limit = 1_100_000usize.saturating_mul(6).saturating_add(16_384);
-        let mut input = Cursor::new(line.as_bytes());
-        let out = read_stdio_json_line(&mut input, limit).unwrap().unwrap();
-        assert_eq!(out.len(), line.len());
-        let request: serde_json::Value = serde_json::from_str(out.trim_end()).unwrap();
-        assert!(mcp::oversized_stdio_line_permitted(&request));
+        assert!(read_stdio_json_line(&mut input, 6_000_000).is_err());
+        assert!(!mcp::stdio_line_qualifies_for_payload_body(line.as_bytes()));
     }
 
     #[test]
