@@ -279,7 +279,7 @@ fn cli_demo_seed_only_runs_end_to_end_and_supports_bitemporal_time_travel() {
 }
 
 #[test]
-fn mcp_profile_lean_exposes_five_essential_tools_and_full_exposes_eighteen() {
+fn mcp_profile_lean_exposes_five_essential_tools_and_full_exposes_twenty() {
     let dir = TempDir::new().expect("tempdir");
     let vault = dir.path().join("vault");
     let state = dir.path().join("state");
@@ -290,7 +290,7 @@ fn mcp_profile_lean_exposes_five_essential_tools_and_full_exposes_eighteen() {
     let vault_canon = fs::canonicalize(&vault).unwrap();
     let state_canon = fs::canonicalize(&state).unwrap();
 
-    // 1. Default full profile -> 18 tools
+    // 1. Default full profile -> 20 tools
     let full_cfg = Config {
         vault_root: vault_canon.clone(),
         state_root: state_canon.clone(),
@@ -302,8 +302,8 @@ fn mcp_profile_lean_exposes_five_essential_tools_and_full_exposes_eighteen() {
     let list_req = json!({"jsonrpc": "2.0", "id": 1, "method": "tools/list"});
     let full_resp = mcp::dispatch(&full_cfg, &list_req).expect("full tools/list");
     let full_tools = full_resp["result"]["tools"].as_array().unwrap();
-    assert_eq!(full_tools.len(), 18);
-    assert_eq!(mcp::tools().as_array().unwrap().len(), 18);
+    assert_eq!(full_tools.len(), 20);
+    assert_eq!(mcp::tools().as_array().unwrap().len(), 20);
 
     // 2. Lean profile loaded via TOML -> exactly 5 essential tools
     let lean_toml_path = dir.path().join("lean.toml");

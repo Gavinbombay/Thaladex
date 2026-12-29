@@ -63,6 +63,10 @@ pub struct Config {
     pub allow_insecure_http_hosts: Vec<String>,
     #[serde(default = "default_page_bytes")]
     pub max_page_bytes: u64,
+    #[serde(default = "default_oversized_payload_bytes")]
+    pub oversized_payload_bytes: usize,
+    #[serde(default = "default_max_payload_bytes")]
+    pub max_payload_bytes: usize,
     #[serde(default = "default_index_bytes")]
     pub max_index_bytes: u64,
     #[serde(default = "default_snapshot_files")]
@@ -200,6 +204,8 @@ impl Default for Config {
             allowed_embedding_hosts: Vec::new(),
             allow_insecure_http_hosts: Vec::new(),
             max_page_bytes: default_page_bytes(),
+            oversized_payload_bytes: default_oversized_payload_bytes(),
+            max_payload_bytes: default_max_payload_bytes(),
             max_index_bytes: default_index_bytes(),
             max_snapshot_files: default_snapshot_files(),
             max_vault_entries: default_max_vault_entries(),
@@ -239,6 +245,12 @@ pub fn default_max_concurrent_http_requests() -> usize {
 }
 pub fn default_http_request_timeout_secs() -> u64 {
     30
+}
+pub fn default_oversized_payload_bytes() -> usize {
+    16_384
+}
+pub fn default_max_payload_bytes() -> usize {
+    10 * 1024 * 1024
 }
 pub fn default_page_bytes() -> u64 {
     2 * 1024 * 1024
@@ -464,6 +476,12 @@ impl Config {
         );
         Ok(())
     }
+    /// JSON can encode each byte as a six-byte Unicode escape. Reserve space
+    /// for bounded identifiers and the transport envelope as well.
+    pub fn payload_body_limit(&self) -> usize {
+        self.max_payload_bytes.saturating_mul(6).saturating_add(16_384)
+    }
+
     pub fn load(path: &Path) -> Result<Self> {
         let bytes = std::fs::read_to_string(path).context("read configuration")?;
         let config: Self = if path.extension().is_some_and(|s| s == "json") {
@@ -506,6 +524,10 @@ impl Config {
         ensure!(
             self.timeout_ms > 0 && self.hourly_seconds > 0,
             "intervals must be positive"
+        );
+        ensure!(
+            self.max_payload_bytes > 0 && self.payload_body_limit() < isize::MAX as usize,
+            "invalid payload byte limit"
         );
         ensure!(
             self.max_page_bytes > 0

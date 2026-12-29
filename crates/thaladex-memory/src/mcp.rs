@@ -14,6 +14,10 @@ use serde_json::{Value, json};
 use std::io::Write;
 
 pub fn tools() -> Value {
+    tool_catalog(crate::config::default_max_payload_bytes())
+}
+
+fn tool_catalog(max_payload_bytes: usize) -> Value {
     Value::Array(vec![
         json!({
             "name": "search",
@@ -58,6 +62,43 @@ pub fn tools() -> Value {
                 },
                 "required": ["title", "content"],
                 "additionalProperties": false
+            }
+        }),
+        json!({
+            "name": "memory_store_payload",
+            "description": format!("Store UTF-8 text up to {max_payload_bytes} bytes as a deduplicated blob with one searchable episode per scope. Secrets block the write. Use the returned canonical source_ref for reads and withdrawal."),
+            "inputSchema": {
+                "type":"object",
+                "properties":{
+                    "layer":{"type":"string","maxLength":memory::MAX_LABEL_CHARS,"default":"agent_memory"},
+                    "corpus":{"type":"string","maxLength":memory::MAX_LABEL_CHARS,"default":"default"},
+                    "title":{"type":"string","minLength":1,"maxLength":256},
+                    "content":{"type":"string","minLength":1,"maxLength":max_payload_bytes},
+                    "source_ref":{"type":"string","description":"Optional logical label for the pointer","maxLength":memory::MAX_LABEL_CHARS},
+                    "content_type":{"type":"string","default":"text/plain","maxLength":memory::MAX_LABEL_CHARS},
+                    "event_time":{"type":"string","format":"date-time","maxLength":memory::MAX_TIMESTAMP_CHARS},
+                    "source_time_basis":{"type":"string","maxLength":memory::MAX_LABEL_CHARS},
+                    "role":{"type":"string","maxLength":memory::MAX_LABEL_CHARS}
+                },
+                "required":["title","content"],
+                "additionalProperties":false
+            }
+        }),
+        json!({
+            "name": "memory_read_payload_span",
+            "description": "Read a scoped payload by canonical source_ref or raw SHA-256. Zero-based inclusive chunk range, default one chunk. Returns up to 32 whole chunks and 65536 characters. Byte ends are exclusive and lines are one-based.",
+            "inputSchema": {
+                "type":"object",
+                "properties":{
+                    "layer":{"type":"string","maxLength":memory::MAX_LABEL_CHARS,"default":"agent_memory"},
+                    "corpus":{"type":"string","maxLength":memory::MAX_LABEL_CHARS,"default":"default"},
+                    "source_ref":{"type":"string","pattern":"^(blob:sha256:)?[0-9a-fA-F]{64}$"},
+                    "chunk_start":{"type":"integer","minimum":0,"default":0},
+                    "chunk_end":{"type":"integer","minimum":0},
+                    "verify_sha256":{"type":"boolean","default":true,"description":"Verify the whole file. Returned chunks are always checked."}
+                },
+                "required":["source_ref"],
+                "additionalProperties":false
             }
         }),
         json!({
@@ -289,13 +330,13 @@ pub const LEAN_MCP_TOOLS: &[&str] = &[
 
 /// Return the MCP tool catalog filtered for the configured `mcp_profile`.
 ///
-/// `McpProfile::Full` advertises all 18 tools (backwards-compatible default).
+/// `McpProfile::Full` advertises all tools (backwards-compatible default).
 /// `McpProfile::Lean` advertises only the 5 essential everyday tools to reduce
 /// tool-schema token overhead for smaller local LLMs. Direct `tools/call`
 /// requests continue to dispatch all valid tools cleanly for compatibility.
 pub fn tools_for_config(config: &Config) -> Value {
     match config.mcp_profile {
-        McpProfile::Full => tools(),
+        McpProfile::Full => tool_catalog(config.max_payload_bytes),
         McpProfile::Lean => {
             let all = tools();
             let Some(arr) = all.as_array() else {
@@ -880,6 +921,18 @@ pub(crate) fn call_with_build(
             let store = MemoryStore::open(&config.state_root)?;
             let layers = store.list_layers()?;
             Ok(json!({"layers": layers}))
+        }
+        "memory_store_payload" => {
+            let req = serde::Deserialize::deserialize(args)
+                .map_err(|_| anyhow::anyhow!("invalid payload arguments"))?;
+            let store = MemoryStore::open_with_config(config)?;
+            Ok(serde_json::to_value(store.store_payload(&req)?)?)
+        }
+        "memory_read_payload_span" => {
+            let req = serde::Deserialize::deserialize(args)
+                .map_err(|_| anyhow::anyhow!("invalid payload span arguments"))?;
+            let store = MemoryStore::open_with_config(config)?;
+            Ok(serde_json::to_value(store.read_payload_span(&req)?)?)
         }
         "memory_add_episode" => {
             let extract = args

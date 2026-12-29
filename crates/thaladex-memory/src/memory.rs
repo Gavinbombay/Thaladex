@@ -1,7 +1,11 @@
+pub use crate::payload_store::{
+    PayloadChunk, PayloadSpanResult, ReadPayloadSpanRequest, StorePayloadRequest, StorePayloadResult,
+};
 use crate::{
     cognitive,
     config::Config,
     embedding::Embedder,
+    payload_store,
     ppr::personalized_pagerank,
     redaction::{self, RedactionBlocked},
     search,
@@ -2155,9 +2159,253 @@ impl std::ops::DerefMut for PooledConn {
 }
 
 pub struct MemoryStore {
+    oversized_payload_bytes: usize,
+    max_payload_bytes: usize,
     conn: PooledConn,
     db_path: PathBuf,
     db_ino: u64,
+}
+
+impl MemoryStore {
+    fn payload_root(&self) -> Result<&Path> {
+        self.db_path
+            .parent()
+            .context("invalid memory database path")
+    }
+
+    pub fn store_payload(&self, req: &StorePayloadRequest) -> Result<StorePayloadResult> {
+        validate_label(&req.layer, "layer")?;
+        validate_label(&req.corpus, "corpus")?;
+        ensure!(!req.content.is_empty(), "payload must not be empty");
+        ensure!(
+            req.content.len() <= self.max_payload_bytes,
+            "payload exceeds max_payload_bytes"
+        );
+        for (field, value, cap) in [
+            ("title", Some(req.title.as_str()), 256),
+            (
+                "content_type",
+                Some(req.content_type.as_str()),
+                MAX_LABEL_CHARS,
+            ),
+            ("source_ref", req.source_ref.as_deref(), MAX_LABEL_CHARS),
+            (
+                "source_time_basis",
+                req.source_time_basis.as_deref(),
+                MAX_LABEL_CHARS,
+            ),
+            ("role", req.role.as_deref(), MAX_LABEL_CHARS),
+            ("event_time", req.event_time.as_deref(), MAX_TIMESTAMP_CHARS),
+        ] {
+            if let Some(value) = value {
+                ensure!(
+                    !value.trim().is_empty()
+                        && value.chars().count() <= cap
+                        && !value.chars().any(char::is_control),
+                    "invalid payload {field}"
+                );
+            }
+        }
+        // The existing policy blocks the whole write. Never hash rejected input
+        // or include any caller-provided fields in the rejection audit.
+        for value in [
+            Some(req.layer.as_str()),
+            Some(&req.corpus),
+            Some(&req.title),
+            Some(&req.content_type),
+            req.source_ref.as_deref(),
+            req.event_time.as_deref(),
+            req.source_time_basis.as_deref(),
+            req.role.as_deref(),
+            Some(&req.content),
+        ]
+        .into_iter()
+        .flatten()
+        {
+            if let Err(blocked) = redaction::check_secrets(value) {
+                let _ = self.record_audit(
+                    "redaction_blocked",
+                    "[REDACTED]",
+                    "[REDACTED]",
+                    "payload:blocked",
+                    &format!("Blocked payload write by rule {}", blocked.rule),
+                );
+                return Err(blocked.into());
+            }
+        }
+        let event_time = req
+            .event_time
+            .as_deref()
+            .map(|t| validate_timestamp(t, "event_time"))
+            .transpose()?;
+        let bytes = req.content.as_bytes();
+        let sha = payload_store::digest(bytes);
+        let source = format!("{}{sha}", payload_store::PREFIX);
+        let label = req.source_ref.as_deref().unwrap_or(&source);
+        ensure!(
+            !label.starts_with(payload_store::PREFIX) || label == source,
+            "invalid payload source_ref"
+        );
+        let offsets = payload_store::offsets(&req.content);
+        let line_count = offsets.last().context("empty payload")?.line_end;
+        let chunk_count = offsets.len();
+        let tx = self.begin_immediate_tx()?;
+        ensure!(
+            !Self::source_withdrawn(&tx, &source, &req.layer, &req.corpus)?,
+            "source_ref_tombstoned: cannot resurrect withdrawn source_ref '{source}'"
+        );
+        let existing = tx
+            .query_row(
+                "SELECT pointer_episode_id, withdrawn FROM payload_blobs
+             WHERE source_ref=?1 AND layer=?2 AND corpus=?3",
+                params![source, req.layer, req.corpus],
+                |r| Ok((r.get::<_, i64>(0)?, r.get::<_, bool>(1)?)),
+            )
+            .optional()?;
+        let pointer_episode_id = if let Some((id, withdrawn)) = existing {
+            ensure!(!withdrawn, "source_ref_tombstoned: payload withdrawn");
+            id
+        } else {
+            let head: String = req.content.chars().take(512).collect();
+            let excerpt = head.lines().take(4).collect::<Vec<_>>().join("\n");
+            let summary = format!(
+                "{label} | {} bytes, {line_count} lines, {chunk_count} chunks\nSHA-256 {sha}\nExpand with memory_read_payload_span using source_ref {source}.\n{excerpt}",
+                bytes.len()
+            );
+            redaction::check_secrets(&summary)?;
+            let episode = Self::insert_episode_on(
+                &tx,
+                &NewEpisode {
+                    layer: req.layer.clone(),
+                    corpus: req.corpus.clone(),
+                    title: req.title.clone(),
+                    content: summary,
+                    source: source.clone(),
+                },
+                &source,
+            )?;
+            tx.execute(
+                "UPDATE episodes SET source_ref=?1, event_time=?2, source_time_basis=?3, role=?4 WHERE id=?5",
+                params![source, event_time, req.source_time_basis, req.role, episode.id],
+            )?;
+            tx.execute(
+                "INSERT INTO payload_blobs(sha256,source_ref,layer,corpus,title,content_type,
+                    total_bytes,line_count,chunk_count,chunk_index_json,pointer_episode_id,
+                    created_at,event_time,source_time_basis,role)
+                 VALUES (?1,?2,?3,?4,?5,?6,?7,?8,?9,?10,?11,?12,?13,?14,?15)",
+                params![
+                    sha,
+                    source,
+                    req.layer,
+                    req.corpus,
+                    episode.title,
+                    req.content_type,
+                    bytes.len() as i64,
+                    line_count as i64,
+                    chunk_count as i64,
+                    serde_json::to_string(&offsets)?,
+                    episode.id,
+                    episode.created_at,
+                    event_time,
+                    req.source_time_basis,
+                    req.role
+                ],
+            )?;
+            episode.id
+        };
+        // Publish only after all SQL has succeeded, while other writers are excluded.
+        let deduplicated = payload_store::put(self.payload_root()?, &sha, bytes)?;
+        tx.commit()?;
+        Ok(StorePayloadResult {
+            source_ref: source,
+            sha256: sha,
+            pointer_episode_id,
+            total_bytes: bytes.len(),
+            line_count,
+            chunk_count,
+            deduplicated,
+            oversized: bytes.len() >= self.oversized_payload_bytes,
+        })
+    }
+
+    pub fn read_payload_span(&self, req: &ReadPayloadSpanRequest) -> Result<PayloadSpanResult> {
+        validate_label(&req.layer, "layer")?;
+        validate_label(&req.corpus, "corpus")?;
+        let sha = payload_store::parse_sha(&req.source_ref)?;
+        let source = format!("{}{sha}", payload_store::PREFIX);
+        let mut result = PayloadSpanResult {
+            sha256: sha,
+            source_ref: source,
+            ..Default::default()
+        };
+        let tx = self.conn.unchecked_transaction()?;
+        let scope = params![result.source_ref, req.layer, req.corpus];
+        let tombstoned = Self::source_withdrawn(&tx, &result.source_ref, &req.layer, &req.corpus)?;
+        let active = tx.query_row(
+            "SELECT withdrawn=0 FROM payload_blobs WHERE source_ref=?1 AND layer=?2 AND corpus=?3",
+            scope, |r| r.get::<_, bool>(0),
+        ).optional()?;
+        if tombstoned || active != Some(true) {
+            result.withdrawn = tombstoned || active == Some(false);
+            result.status = if result.withdrawn {
+                "withdrawn"
+            } else {
+                "not_found"
+            }
+            .into();
+            result.completeness_status.clone_from(&result.status);
+            return Ok(result);
+        }
+        ensure!(
+            req.chunk_end.is_none_or(|end| end >= req.chunk_start),
+            "invalid chunk range"
+        );
+        let (size, lines, count, json) = tx.query_row(
+            "SELECT total_bytes,line_count,chunk_count,chunk_index_json FROM payload_blobs
+             WHERE source_ref=?1 AND layer=?2 AND corpus=?3",
+            scope,
+            |r| Ok((r.get::<_, i64>(0)?, r.get::<_, i64>(1)?, r.get::<_, i64>(2)?, r.get::<_, String>(3)?)),
+        )?;
+        let size = usize::try_from(size)?;
+        let lines = usize::try_from(lines)?;
+        let count = usize::try_from(count)?;
+        let index: Vec<payload_store::Offset> = serde_json::from_str(&json)?;
+        ensure!(
+            !index.is_empty() && index.len() == count,
+            "invalid payload chunk index"
+        );
+        result.chunks =
+            payload_store::read_chunks(self.payload_root()?, &result.sha256, size, &index, req)?;
+        result.total_bytes = size;
+        result.total_chunks = count;
+        result.line_count = lines;
+        result.has_more_before = req.chunk_start > 0;
+        result.has_more_after = req.chunk_start.saturating_add(result.chunks.len()) < count;
+        result.status = "ok".into();
+        result.completeness_status = if result.has_more_before || result.has_more_after {
+            "partial"
+        } else {
+            "complete"
+        }
+        .into();
+        Ok(result)
+    }
+
+    // Run after the withdrawal commits, so a rollback can never lose an active blob.
+    // Retake the writer lock before counting references to serialize with new scopes.
+    fn remove_unreferenced_payload(&self, sha: &str) -> Result<()> {
+        let tx = self.begin_immediate_tx()?;
+        let referenced: bool = tx.query_row(
+            "SELECT EXISTS(SELECT 1 FROM payload_blobs WHERE sha256=?1 AND withdrawn=0)",
+            [sha],
+            |r| r.get(0),
+        )?;
+        if !referenced {
+            payload_store::remove(self.payload_root()?, sha)?;
+        }
+        tx.commit()?;
+        Ok(())
+    }
 }
 
 impl Drop for MemoryStore {
@@ -2265,6 +2513,13 @@ impl MemoryStore {
         Ok(())
     }
 
+    pub fn open_with_config(config: &Config) -> Result<Self> {
+        let mut store = Self::open(&config.state_root)?;
+        store.oversized_payload_bytes = config.oversized_payload_bytes;
+        store.max_payload_bytes = config.max_payload_bytes;
+        Ok(store)
+    }
+
     pub fn open(state_root: &Path) -> Result<Self> {
         let db_path = Self::db_path(state_root);
         let existing_ino = Self::path_inode(&db_path);
@@ -2278,8 +2533,10 @@ impl MemoryStore {
                 let ver: i64 = conn
                     .query_row("PRAGMA user_version", [], |r| r.get(0))
                     .unwrap_or(-1);
-                if ver == MEMORY_SCHEMA_VERSION {
+                if ver == MEMORY_SCHEMA_VERSION && conn.table_exists(None, "payload_blobs")? {
                     return Ok(Self {
+                        oversized_payload_bytes: crate::config::default_oversized_payload_bytes(),
+                        max_payload_bytes: crate::config::default_max_payload_bytes(),
                         conn: PooledConn(Some(conn)),
                         db_path,
                         db_ino: existing_ino,
@@ -2668,8 +2925,34 @@ impl MemoryStore {
             }
         }
 
+        // Additive for existing version 8 databases, including those already in READY_DBS.
+        conn.execute_batch(
+            "CREATE TABLE IF NOT EXISTS payload_blobs (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                sha256 TEXT NOT NULL,
+                source_ref TEXT NOT NULL,
+                layer TEXT NOT NULL,
+                corpus TEXT NOT NULL,
+                title TEXT NOT NULL,
+                content_type TEXT NOT NULL DEFAULT 'text/plain',
+                total_bytes INTEGER NOT NULL,
+                line_count INTEGER NOT NULL,
+                chunk_count INTEGER NOT NULL,
+                chunk_index_json TEXT NOT NULL,
+                pointer_episode_id INTEGER,
+                created_at TEXT NOT NULL,
+                event_time TEXT,
+                source_time_basis TEXT,
+                role TEXT,
+                withdrawn INTEGER NOT NULL DEFAULT 0,
+                UNIQUE(source_ref, layer, corpus)
+             );
+             CREATE INDEX IF NOT EXISTS idx_payload_blobs_sha256 ON payload_blobs(sha256);",
+        )?;
         let db_ino = Self::path_inode(&db_path);
         Ok(Self {
+            oversized_payload_bytes: crate::config::default_oversized_payload_bytes(),
+            max_payload_bytes: crate::config::default_max_payload_bytes(),
             conn: PooledConn(Some(conn)),
             db_path,
             db_ino,
@@ -4205,29 +4488,34 @@ impl MemoryStore {
             return Err(blocked.into());
         }
 
-        let now = canonical_utc_rfc3339(Utc::now());
-        let title = req.title.trim();
-        let content = req.content.trim();
-        let source = if req.source.trim().is_empty() {
-            "api"
-        } else {
-            req.source.trim()
-        };
         let tx = self.begin_immediate_tx()?;
-        let sref_tomb: i64 = tx.query_row(
+        let source = if req.source.trim().is_empty() { "api" } else { req.source.trim() };
+        ensure!(
+            !Self::source_withdrawn(&tx, source, &req.layer, &req.corpus)?,
+            "source_ref_tombstoned: cannot resurrect withdrawn source_ref '{source}'"
+        );
+        let episode = Self::insert_episode_on(&tx, req, source)?;
+        tx.commit()?;
+        Ok(episode)
+    }
+
+    fn source_withdrawn(conn: &Connection, source: &str, layer: &str, corpus: &str) -> Result<bool> {
+        Ok(conn.query_row(
             "SELECT EXISTS(
                  SELECT 1 FROM source_ref_tombstones
                  WHERE source_ref = ?1
                    AND (scope_layer = '' OR scope_layer = ?2)
                    AND (scope_corpus = '' OR scope_corpus = ?3)
              )",
-            params![source, req.layer, req.corpus],
+            params![source, layer, corpus],
             |r| r.get(0),
-        )?;
-        ensure!(
-            sref_tomb == 0,
-            "source_ref_tombstoned: cannot resurrect withdrawn source_ref '{source}'"
-        );
+        )?)
+    }
+
+    fn insert_episode_on(tx: &Connection, req: &NewEpisode, source: &str) -> Result<Episode> {
+        let now = canonical_utc_rfc3339(Utc::now());
+        let title = req.title.trim();
+        let content = req.content.trim();
         tx.execute(
             "INSERT OR IGNORE INTO layers(name, created_at) VALUES (?1, ?2)",
             params![req.layer, now],
@@ -4242,14 +4530,13 @@ impl MemoryStore {
             params![id, title, content],
         )?;
         Self::record_audit_on(
-            &tx,
+            tx,
             "episode_write",
             &req.layer,
             &req.corpus,
             &format!("episode:{id}"),
             &format!("Recorded episode '{title}'"),
         )?;
-        tx.commit()?;
         Ok(Episode {
             id,
             layer: req.layer.clone(),
@@ -8573,6 +8860,7 @@ impl MemoryStore {
                 "provide a source reference or a complete event key");
         let mut withdrawn_episodes: Vec<i64> = Vec::new();
         let mut tombstoned = 0usize;
+        let mut withdrawn_blob = None;
 
         if let (Some(pid), Some(eid)) = (
             producer_id.map(str::trim).filter(|s| !s.is_empty()),
@@ -8609,7 +8897,18 @@ impl MemoryStore {
             let rows: Vec<(i64, Option<String>, Option<String>)> = stmt
                 .query_map(params![sref, scope_layer, scope_corpus], |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)))?
                 .collect::<std::result::Result<Vec<_>, _>>()?;
-            let should_tombstone_sref = (scope_layer.is_none() && scope_corpus.is_none()) || !rows.is_empty();
+            if let Some(sha) = sref.strip_prefix(payload_store::PREFIX) {
+                let matched = tx.execute(
+                    "UPDATE payload_blobs SET withdrawn=1 WHERE source_ref=?1 AND sha256=?2
+                     AND (?3 IS NULL OR layer=?3) AND (?4 IS NULL OR corpus=?4)",
+                    params![sref, sha, scope_layer, scope_corpus],
+                )?;
+                if matched > 0 {
+                    withdrawn_blob = Some(sha);
+                }
+            }
+            let should_tombstone_sref = (scope_layer.is_none() && scope_corpus.is_none())
+                || !rows.is_empty() || withdrawn_blob.is_some();
             let has_unkeyed_or_empty = rows.is_empty() || rows.iter().any(|(_, p, e)| p.is_none() || e.is_none());
             for (ep_id, pid_opt, eid_opt) in rows {
                 if !withdrawn_episodes.contains(&ep_id) {
@@ -8688,6 +8987,9 @@ impl MemoryStore {
             )?;
         }
         tx.commit()?;
+        if let Some(sha) = withdrawn_blob {
+            self.remove_unreferenced_payload(sha)?;
+        }
         Ok(json!({
             "withdrawn_episodes": withdrawn_episodes,
             "retracted_facts": retracted_facts,

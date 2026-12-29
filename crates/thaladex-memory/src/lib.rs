@@ -18,6 +18,7 @@ pub mod ledger;
 pub mod log;
 pub mod mcp;
 pub mod memory;
+pub mod payload_store;
 pub mod ppr;
 pub mod proxy;
 pub mod reader_state;

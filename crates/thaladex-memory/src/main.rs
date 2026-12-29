@@ -78,22 +78,29 @@ fn main() -> Result<()> {
             }
         }
     });
+    const MCP_LIMIT: usize = 1_048_576;
+    let line_limit = config.payload_body_limit().max(MCP_LIMIT);
     let stdin = io::stdin();
     let mut input = stdin.lock();
     let mut output = io::stdout().lock();
     loop {
         let mut line = String::new();
-        let count = input.by_ref().take(1_048_577).read_line(&mut line)?;
+        let count = input.by_ref().take(line_limit as u64 + 1).read_line(&mut line)?;
         if count == 0 {
             let _ = thaladex_memory::memory::MemoryStore::close_and_checkpoint_pool(&config.state_root);
             break;
         }
-        if count > 1_048_576 {
-            bail!("MCP message exceeds one MiB");
+        if count > line_limit {
+            bail!("MCP message exceeds configured limit");
         }
-        let response = match serde_json::from_str(&line) {
+        let response = match serde_json::from_str::<serde_json::Value>(&line) {
             Ok(request) => {
                 let config = Config::load(&config_path)?;
+                let payload = request["method"] == "tools/call"
+                    && request["params"]["name"] == "memory_store_payload";
+                if count > if payload { config.payload_body_limit() } else { MCP_LIMIT } {
+                    bail!("MCP message exceeds tool limit");
+                }
                 mcp::dispatch(&config, &request)
             }
             Err(_) => Some(

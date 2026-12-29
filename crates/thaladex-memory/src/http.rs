@@ -34,6 +34,7 @@ type Shared = Arc<Config>;
 type WorkPermit = Arc<OwnedSemaphorePermit>;
 #[derive(Clone)]
 struct Limits {
+    payload_body_limit: usize,
     semaphore: Arc<Semaphore>,
     timeout: Duration,
 }
@@ -151,7 +152,14 @@ async fn limited(
     request.extensions_mut().insert(permit.clone());
     // Include body reading and route handling in the deadline. The local permit
     // covers the whole request; blocking closures retain their own clone.
-    match tokio::time::timeout(limits.timeout, bounded(request, next)).await {
+    let body_limit = if request.method() == axum::http::Method::POST
+        && request.uri().path() == STORE_PAYLOAD_PATH
+    {
+        limits.payload_body_limit
+    } else {
+        BODY_LIMIT
+    };
+    match tokio::time::timeout(limits.timeout, bounded(request, next, body_limit)).await {
         Ok(response) => response,
         Err(_) => error(StatusCode::GATEWAY_TIMEOUT),
     }
@@ -235,12 +243,12 @@ fn has_json_content_type(parts: &axum::http::request::Parts) -> bool {
     media_type.eq_ignore_ascii_case("application/json")
 }
 
-async fn bounded(request: Request, next: axum::middleware::Next) -> Response {
+async fn bounded(request: Request, next: axum::middleware::Next, body_limit: usize) -> Response {
     let (parts, body) = request.into_parts();
     if let Err(code) = validate_loopback_headers(&parts) {
         return error(code);
     }
-    match to_bytes(body, BODY_LIMIT).await {
+    match to_bytes(body, body_limit).await {
         Ok(bytes) => {
             if is_mutating_method(&parts.method) && !bytes.is_empty() && !has_json_content_type(&parts) {
                 return error(StatusCode::UNSUPPORTED_MEDIA_TYPE);
@@ -390,6 +398,64 @@ async fn memory_withdraw_source(
 ) -> Response {
     let expected_nonce = std::env::var("THALADEX_MANAGED_WITHDRAW_NONCE").ok();
     memory_withdraw_source_with_nonce(config, permit, expected_nonce.as_deref(), request).await
+}
+
+const STORE_PAYLOAD_PATH: &str = "/v1/memory/store_payload";
+
+async fn memory_store_payload(
+    State(config): State<Shared>,
+    Extension(permit): Extension<WorkPermit>,
+    request: Request,
+) -> Response {
+    let limit = config.payload_body_limit();
+    payload_request(config, permit, request, limit, MemoryStore::store_payload).await
+}
+
+async fn memory_read_payload_span(
+    State(config): State<Shared>,
+    Extension(permit): Extension<WorkPermit>,
+    request: Request,
+) -> Response {
+    payload_request(config, permit, request, BODY_LIMIT, MemoryStore::read_payload_span).await
+}
+
+async fn payload_request<T, R>(
+    config: Shared,
+    permit: WorkPermit,
+    request: Request,
+    limit: usize,
+    operation: fn(&MemoryStore, &T) -> anyhow::Result<R>,
+) -> Response
+where
+    T: serde::de::DeserializeOwned + 'static,
+    R: serde::Serialize + Send + 'static,
+{
+    let bytes = match to_bytes(request.into_body(), limit).await {
+        Ok(b) => b,
+        Err(_) => return error(StatusCode::PAYLOAD_TOO_LARGE),
+    };
+    match tokio::task::spawn_blocking(move || {
+        let _permit = permit;
+        let req = serde_json::from_slice(&bytes)
+            .map_err(|_| anyhow::anyhow!("invalid payload request"))?;
+        operation(&MemoryStore::open_with_config(&config)?, &req)
+    }).await {
+        Ok(Ok(result)) => Json(result).into_response(),
+        Ok(Err(err)) => {
+            if let Some(blocked) = is_redaction_blocked(&err) {
+                (StatusCode::UNPROCESSABLE_ENTITY, Json(json!({
+                    "error":"REDACTION_BLOCKED","code":"REDACTION_BLOCKED","rule":blocked.rule
+                }))).into_response()
+            } else if err.to_string().contains("source_ref_tombstoned") {
+                (StatusCode::CONFLICT, Json(json!({"code":"SOURCE_REF_TOMBSTONED"}))).into_response()
+            } else if err.to_string() == "payload exceeds max_payload_bytes" {
+                error(StatusCode::PAYLOAD_TOO_LARGE)
+            } else {
+                error(classify_store_error(&err))
+            }
+        }
+        Err(_) => error(StatusCode::INTERNAL_SERVER_ERROR),
+    }
 }
 
 async fn memory_add_episode(
@@ -1381,6 +1447,7 @@ async fn rebuild(
 pub fn router(config: Config) -> anyhow::Result<Router> {
     config.validate()?;
     let limits = Limits {
+        payload_body_limit: config.payload_body_limit(),
         semaphore: Arc::new(Semaphore::new(config.max_concurrent_http_requests)),
         timeout: Duration::from_secs(config.http_request_timeout_secs),
     };
@@ -1397,6 +1464,8 @@ pub fn router(config: Config) -> anyhow::Result<Router> {
         .route("/v1/sync", post(rebuild))
         .route("/v1/memory/layers", get(memory_layers))
         .route("/v1/memory/episodes", get(memory_list_episodes).post(memory_add_episode))
+        .route(STORE_PAYLOAD_PATH, post(memory_store_payload))
+        .route("/v1/memory/read_payload_span", post(memory_read_payload_span))
         .route("/v1/memory/episodes/status", get(memory_episode_status))
         .route("/v1/memory/facts", get(memory_list_facts).post(memory_add_fact))
         .route("/v1/memory/consolidate", post(memory_consolidate))
@@ -1647,6 +1716,7 @@ mod tests {
         // 2. Managed nonce active: missing -> 403, wrong -> 403, valid -> 200.
         let nonce = "a1b2c3d4e5f60718293a4b5c6d7e8f90";
         let limits = Limits {
+            payload_body_limit: cfg.payload_body_limit(),
             semaphore: Arc::new(Semaphore::new(cfg.max_concurrent_http_requests)),
             timeout: Duration::from_secs(cfg.http_request_timeout_secs),
         };
