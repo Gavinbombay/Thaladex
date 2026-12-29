@@ -4,7 +4,7 @@ use std::sync::{Mutex, OnceLock};
 
 use rusqlite::Connection;
 use tempfile::tempdir;
-use thaladex_memory::memory::MAX_SPAN_CHUNKS;
+use thaladex_memory::memory::ExpandSpanRequest;
 use thaladex_memory::{
     compiler::{CompileRequest, compile_context},
     config::Config,
@@ -97,6 +97,23 @@ fn cold_pointer_episode_reports_partial_and_expand_hint() {
     };
 
     let pack = run(false);
+    let span = store
+        .expand_span(&ExpandSpanRequest {
+            source_ref: saved.source_ref.clone(),
+            layer: Some("project".into()),
+            corpus: Some("manual".into()),
+            chunk_start: Some(7),
+            chunk_end: Some(7),
+            ..Default::default()
+        })
+        .unwrap();
+    let map = span.chunk_line_map.unwrap();
+    assert_eq!(map.len(), 14);
+    assert!(pack.compiled_text.contains("Chunk index: 0:L1-32"));
+    for c in map {
+        let entry = format!("{}:L{}-{}", c.chunk_pos, c.line_start, c.line_end);
+        assert!(pack.compiled_text.contains(&entry), "{entry}");
+    }
     let c = &pack.completeness;
     assert!(!c.is_complete);
     assert_eq!(c.completeness_status, "partially_retrieved");
@@ -118,9 +135,11 @@ fn cold_pointer_episode_reports_partial_and_expand_hint() {
     assert!(!pack.compiled_text.contains("[INCOMPLETE_MEMORY:"));
 
     let pack_inline = run(true);
-    assert!(pack_inline
-        .compiled_text
-        .contains("[INCOMPLETE_MEMORY: partially_retrieved - "));
+    assert!(
+        pack_inline
+            .compiled_text
+            .contains("[INCOMPLETE_MEMORY: partially_retrieved - ")
+    );
     let notice = pack_inline
         .compiled_text
         .split("[INCOMPLETE_MEMORY: partially_retrieved - ")
@@ -129,6 +148,11 @@ fn cold_pointer_episode_reports_partial_and_expand_hint() {
     assert!(notice.contains("memory_expand_span"));
     assert!(notice.contains("0..13"));
     assert!(notice.contains("NOT line numbers"));
+    for text in [hint, notice] {
+        assert!(text.contains("valid chunk_start is 0..13"), "{text}");
+        assert!(text.contains("chunk_start=0, chunk_end=0"), "{text}");
+        assert!(!text.contains("chunk_end=13"));
+    }
 }
 
 #[test]
@@ -224,6 +248,62 @@ fn single_chunk_cold_payload_reports_partial_with_zero_end_span() {
 }
 
 #[test]
+fn large_cold_directory_caps_entries_without_capping_total() {
+    let dir = tempdir().unwrap();
+    let cfg = test_config(dir.path());
+    index::build(&cfg).unwrap();
+    let store = MemoryStore::open(&cfg.state_root).unwrap();
+    let saved = store
+        .store_payload(&StorePayloadRequest {
+            title: "Rotor directory".into(),
+            content: format!("rotor{:4090}\n", "x").repeat(35),
+            layer: "project".into(),
+            corpus: "manual".into(),
+            ..Default::default()
+        })
+        .unwrap();
+    assert_eq!(saved.chunk_count, 35);
+    let run = || {
+        compile_context(
+            &cfg,
+            &CompileRequest {
+                query: "Rotor directory".into(),
+                layer: Some("project".into()),
+                corpus: Some("manual".into()),
+                token_budget: 2048,
+                include_vault: false,
+                ..Default::default()
+            },
+        )
+        .unwrap()
+    };
+    let pack = run();
+    let total = |pack: &thaladex_memory::compiler::CompileResponse| {
+        pack.completeness
+            .partial_containers
+            .iter()
+            .find(|p| p.container_id == saved.source_ref)
+            .unwrap()
+            .total_spans
+    };
+    assert_eq!(total(&pack), 35);
+    let entries = (0..32)
+        .map(|i| format!("{i}:L{0}-{0}", i + 1))
+        .collect::<Vec<_>>()
+        .join(", ");
+    assert!(
+        pack.compiled_text
+            .contains(&format!("Chunk index: {entries}, ... (35 total chunks)"))
+    );
+    let conn = Connection::open(MemoryStore::db_path(&cfg.state_root)).unwrap();
+    conn.execute(
+        "UPDATE payload_blobs SET chunk_count = ?1, chunk_index_json = 'null' WHERE source_ref = ?2",
+        rusqlite::params![i64::MAX, saved.source_ref],
+    ).unwrap();
+    assert_eq!(total(&run()), 2 * (cfg.max_payload_bytes / 4097) + 1);
+}
+
+#[test]
 fn corrupt_chunk_count_clamped_in_partial_diagnostics() {
     let dir = tempdir().unwrap();
     let cfg = test_config(dir.path());
@@ -258,7 +338,7 @@ fn corrupt_chunk_count_clamped_in_partial_diagnostics() {
         .iter()
         .find(|p| p.container_id == saved.source_ref)
         .expect("cold partial after corrupt chunk_count");
-    assert_eq!(partial.total_spans, MAX_SPAN_CHUNKS.min(saved.chunk_count));
+    assert_eq!(partial.total_spans, saved.chunk_count);
     let hint = pack.completeness.recovery_hint.as_deref().unwrap();
     assert!(!hint.contains("9223372036854775806"));
 }

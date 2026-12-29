@@ -2439,8 +2439,16 @@ impl MemoryStore {
             let head: String = req.content.chars().take(512).collect();
             let excerpt = head.lines().take(4).collect::<Vec<_>>().join("\n");
             let max_chunk_pos = chunk_count.saturating_sub(1);
+            let mut directory = payload_store::chunk_line_map(&offsets, payload_store::CHUNK_LINE_MAP_CAP)
+                .iter()
+                .map(|c| format!("{}:L{}-{}", c.chunk_pos, c.line_start, c.line_end))
+                .collect::<Vec<_>>()
+                .join(", ");
+            if chunk_count > payload_store::CHUNK_LINE_MAP_CAP {
+                directory.push_str(&format!(", ... ({chunk_count} total chunks)"));
+            }
             let summary = format!(
-                "{label} | {} bytes, {line_count} lines, {chunk_count} chunks\nSHA-256 {sha}\nExpand with memory_expand_span using source_ref {source} (chunk_start 0..{max_chunk_pos}; lines are NOT chunk numbers).\n{excerpt}",
+                "{label} | {} bytes, {line_count} lines, {chunk_count} chunks\nSHA-256 {sha}\nChunk index: {directory}\nExpand with memory_expand_span using source_ref {source} (pick targeted chunk_start..chunk_end from 0..{max_chunk_pos}; lines are NOT chunk numbers).\n{excerpt}",
                 bytes.len()
             );
             redaction::check_secrets(&summary)?;
@@ -9065,22 +9073,22 @@ impl MemoryStore {
                 )
                 .optional()?;
             if let Some((sref, elayer, ecorpus, chunk_count, chunk_index_json)) = cold_blob {
-                let mut total = chunk_count.max(0) as usize;
+                let mut total = usize::try_from(chunk_count.max(0))
+                    .unwrap_or(usize::MAX)
+                    .min(payload_store::max_payload_chunks(self.max_payload_bytes));
                 if let Ok(index) =
                     serde_json::from_str::<Vec<payload_store::Offset>>(&chunk_index_json)
                 {
                     total = total.min(index.len());
                 }
-                total = total.min(MAX_SPAN_CHUNKS);
                 if total > 0
                     && !Self::source_withdrawn(&self.conn, &sref, &elayer, &ecorpus)?
                     && checked_cold_payloads.insert((elayer.clone(), ecorpus.clone(), sref.clone()))
                 {
-                    let last = i64::try_from(total.saturating_sub(1)).unwrap_or(0);
                     if let Some(call) = crate::completeness::span_call(
                         &sref,
                         0,
-                        last,
+                        0,
                         Some((&elayer, &ecorpus)),
                     ) {
                         partials.source_calls.insert(sref.clone(), call);

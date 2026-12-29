@@ -206,6 +206,13 @@ pub(crate) fn expand_span_range_hint(
     hint
 }
 
+// A short chunk ends at the last newline in its window or just before
+// a split UTF-8 character. The next chunk must extend beyond that window,
+// so each disjoint pair consumes at least CHUNK_BYTES + 1 bytes.
+pub(crate) fn max_payload_chunks(bytes: usize) -> usize {
+    2 * (bytes / (CHUNK_BYTES + 1)) + usize::from(!bytes.is_multiple_of(CHUNK_BYTES + 1))
+}
+
 pub(crate) fn offsets(text: &str) -> Vec<Offset> {
     let mut offsets = Vec::new();
     let mut start = 0;

@@ -570,10 +570,10 @@ pub(crate) fn apply_scoped_recovery_hints(
         if let Some(call) = source_calls
             .get(&p.container_id)
             .cloned()
-            .or_else(|| span_call(&p.container_id, 0, max_pos as i64, None))
+            .or_else(|| span_call(&p.container_id, 0, 0, None))
         {
             report.recovery_hint = Some(format!(
-                "Cold payload stub only; valid chunk_start is 0..{max_pos} (chunk indices are NOT line numbers). Use {call}."
+                "Cold payload stub only; valid chunk_start is 0..{max_pos} (chunk indices are NOT line numbers). Pick only the needed chunk range from the Chunk index, e.g. {call}."
             ));
             return;
         }
