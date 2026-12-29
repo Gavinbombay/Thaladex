@@ -928,7 +928,7 @@ fn is_passive_event_statement(statement: &str) -> bool {
 /// extracting alphanumeric/underscore/hyphen/dot terms, wrapping each in double
 /// quotes, and joining with `OR`. Punctuation, operators, and unmatched quotes
 /// can never cause FTS5 syntax errors or injection.
-fn is_fts5_stop_word(lower: &str) -> bool {
+pub(crate) fn is_fts5_stop_word(lower: &str) -> bool {
     matches!(
         lower,
         "a" | "an" | "and" | "are" | "as" | "at" | "be" | "been" | "but" | "by"
@@ -7742,6 +7742,139 @@ impl MemoryStore {
             withdrawn_excluded,
             superseded_in_store,
         ))
+    }
+
+    /// Read-only FTS probe for active, non-withdrawn matches outside an explicit `(layer, corpus)`
+    /// filter. Returns scope buckets with counts only (no text, titles, or record IDs).
+    pub(crate) fn diagnose_other_matching_scopes(
+        &self,
+        query: &str,
+        layer: Option<&str>,
+        corpus: Option<&str>,
+        as_of: Option<&str>,
+        strict_valid_time: bool,
+    ) -> Result<(Vec<crate::completeness::MatchingScope>, usize)> {
+        if layer.is_none() && corpus.is_none() {
+            return Ok((Vec::new(), 0));
+        }
+        let Some(fts_q) = sanitize_fts5_query(query) else {
+            return Ok((Vec::new(), 0));
+        };
+        let now_str = canonical_utc_rfc3339(Utc::now());
+        let as_of_canon = as_of
+            .filter(|s| !s.is_empty())
+            .map(|ts| validate_timestamp(ts, "as_of"))
+            .transpose()?;
+        let ref_time = as_of_canon.as_deref().unwrap_or(now_str.as_str());
+        let historical = as_of_canon.is_some();
+
+        let mut counts: BTreeMap<(String, String), usize> = BTreeMap::new();
+        let mut total = 0usize;
+
+        let mut fstmt = self.conn.prepare(
+            "SELECT f.layer, f.corpus, f.status, f.valid_from, f.valid_until, f.ingested_at,
+                    COALESCE(s.withdrawn, 0), e.event_time
+             FROM facts_fts
+             JOIN facts f ON f.id = facts_fts.rowid
+             LEFT JOIN episodes e ON e.id = f.episode_id
+             LEFT JOIN v06_sources s ON s.episode_id = f.episode_id
+             WHERE facts_fts MATCH ?1
+             ORDER BY bm25(facts_fts), f.id
+             LIMIT 128",
+        )?;
+        let frows = fstmt.query_map(params![fts_q], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, String>(2)?,
+                r.get::<_, String>(3)?,
+                r.get::<_, Option<String>>(4)?,
+                r.get::<_, String>(5)?,
+                r.get::<_, i64>(6)?,
+                r.get::<_, Option<String>>(7)?,
+            ))
+        })?;
+        for row in frows {
+            let (flayer, fcorpus, fstatus, vfrom, vuntil, ingested, wd_flag, ep_etime) = row?;
+            let in_scope = layer.is_none_or(|l| l == flayer)
+                && corpus.is_none_or(|c| c == fcorpus);
+            if in_scope {
+                continue;
+            }
+            if wd_flag != 0 || fstatus == "retracted" {
+                continue;
+            }
+            if !historical && fstatus == "superseded" {
+                continue;
+            }
+            let status_ok = if historical {
+                fstatus == "active" || fstatus == "superseded"
+            } else {
+                fstatus == "active"
+            };
+            let vf_ok = vfrom.as_str() <= ref_time;
+            let vu_ok = vuntil.as_deref().is_none_or(|vu| vu > ref_time);
+            let strict_ok = !strict_valid_time || vfrom != ingested;
+            let ep_time_ok = ep_etime.as_deref().is_none_or(|et| et <= ref_time);
+            if !(status_ok && vf_ok && vu_ok && strict_ok && ep_time_ok) {
+                continue;
+            }
+            let key = (fcorpus, flayer);
+            *counts.entry(key).or_insert(0) += 1;
+            total += 1;
+        }
+
+        let mut estmt = self.conn.prepare(
+            "SELECT e.layer, e.corpus, e.event_time, COALESCE(s.withdrawn, 0)
+             FROM episodes_fts
+             JOIN episodes e ON e.id = episodes_fts.rowid
+             LEFT JOIN v06_sources s ON s.episode_id = e.id
+             WHERE episodes_fts MATCH ?1
+             ORDER BY bm25(episodes_fts), e.id
+             LIMIT 128",
+        )?;
+        let erows = estmt.query_map(params![fts_q], |r| {
+            Ok((
+                r.get::<_, String>(0)?,
+                r.get::<_, String>(1)?,
+                r.get::<_, Option<String>>(2)?,
+                r.get::<_, i64>(3)?,
+            ))
+        })?;
+        for row in erows {
+            let (elayer, ecorpus, eetime, wd_flag) = row?;
+            let in_scope = layer.is_none_or(|l| l == elayer)
+                && corpus.is_none_or(|c| c == ecorpus);
+            if in_scope || wd_flag != 0 {
+                continue;
+            }
+            let et_ok = eetime.as_deref().is_none_or(|et| et <= ref_time);
+            let strict_et_ok = !strict_valid_time
+                || eetime.as_deref().is_some_and(|et| !et.trim().is_empty() && et <= ref_time);
+            if !(et_ok && strict_et_ok) {
+                continue;
+            }
+            let key = (ecorpus, elayer);
+            *counts.entry(key).or_insert(0) += 1;
+            total += 1;
+        }
+
+        let mut scopes: Vec<crate::completeness::MatchingScope> = counts
+            .into_iter()
+            .map(|((corpus, layer), match_count)| crate::completeness::MatchingScope {
+                corpus,
+                layer,
+                match_count,
+            })
+            .collect();
+        scopes.sort_by(|a, b| {
+            b.match_count
+                .cmp(&a.match_count)
+                .then_with(|| a.corpus.cmp(&b.corpus))
+                .then_with(|| a.layer.cmp(&b.layer))
+        });
+        scopes.truncate(5);
+        Ok((scopes, total))
     }
 
     /// Detect partially retrieved multi-fact episodes and multi-episode chunked `source_ref`

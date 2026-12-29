@@ -53,6 +53,14 @@ pub fn query_signals_replacement_history(query: &str) -> bool {
         .any(|w| TOKENS.contains(&w))
 }
 
+/// Non-leaking summary of query matches in a `(corpus, layer)` scope outside the caller filter.
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct MatchingScope {
+    pub corpus: String,
+    pub layer: String,
+    pub match_count: usize,
+}
+
 /// Summary of a multi-part container (episode, chunked fact series, multi-episode source,
 /// multi-chunk vault/code file, or structured aggregate series) where some spans were
 /// selected/returned and sibling spans in authorized scope remain unretrieved.
@@ -127,6 +135,18 @@ pub struct CompletenessReport {
     /// Clean supersession pairs (active successor plus non-withdrawn superseded predecessor).
     #[serde(default)]
     pub resolved_supersessions: Vec<ResolvedSupersession>,
+    /// Suggested recovery action: `"retry_increase_budget"`, `"retry_broaden_scope"`, or absent.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recommended_action: Option<String>,
+    /// Suggested `token_budget` for a follow-up `memory_compile_context` retry.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recommended_token_budget: Option<usize>,
+    /// Human-readable retry guidance safe to surface to agents.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub recovery_hint: Option<String>,
+    /// Other active scopes with FTS matches (counts only; no titles, text, or IDs).
+    #[serde(default)]
+    pub other_matching_scopes: Vec<MatchingScope>,
 }
 
 impl Default for CompletenessReport {
@@ -151,6 +171,10 @@ impl Default for CompletenessReport {
             degraded: false,
             has_superseded_history: false,
             resolved_supersessions: Vec::new(),
+            recommended_action: None,
+            recommended_token_budget: None,
+            recovery_hint: None,
+            other_matching_scopes: Vec::new(),
         }
     }
 }
@@ -225,15 +249,28 @@ impl CompletenessReport {
         self.flags = flags;
 
         self.is_complete = has_returned_items && self.flags.is_empty();
+        let scope_excluded = self
+            .exclusion_reasons
+            .iter()
+            .any(|r| r == "excluded_by_scope");
+        let excluded_status = if scope_excluded {
+            "excluded_by_scope".to_string()
+        } else if self.excluded {
+            "excluded".to_string()
+        } else {
+            String::new()
+        };
         self.completeness_status = if self.is_complete {
             "complete".to_string()
         } else if !has_returned_items {
             if self.budget_displaced {
                 "budget_displaced".to_string()
             } else if self.excluded {
-                "excluded".to_string()
+                excluded_status
             } else if self.contradictory {
                 "contradictory".to_string()
+            } else if self.degraded {
+                "degraded".to_string()
             } else {
                 "missing".to_string()
             }
@@ -244,7 +281,7 @@ impl CompletenessReport {
         } else if self.partially_retrieved {
             "partially_retrieved".to_string()
         } else if self.excluded {
-            "excluded".to_string()
+            excluded_status
         } else if self.degraded {
             "degraded".to_string()
         } else {
@@ -332,6 +369,152 @@ pub fn build_supersession_line_prefixes(
         }
     }
     out
+}
+
+/// Tokenize lowercase alphanumeric terms for overlap checks (non-stopword when possible).
+pub fn tokenize_lexical_terms(text: &str) -> HashSet<String> {
+    text.split(|c: char| !c.is_alphanumeric() && c != '_' && c != '-')
+        .filter(|t| t.len() >= 2)
+        .map(|t| t.to_ascii_lowercase())
+        .collect()
+}
+
+/// True when any non-stopword query token appears in the selected item bodies.
+pub fn selected_covers_query_terms(query: &str, selected_texts: impl IntoIterator<Item = impl AsRef<str>>) -> bool {
+    let mut terms: Vec<String> = query
+        .split(|c: char| !c.is_alphanumeric() && c != '_' && c != '-')
+        .filter(|t| t.len() >= 2)
+        .map(|t| t.to_ascii_lowercase())
+        .filter(|t| !crate::memory::is_fts5_stop_word(t))
+        .collect();
+    if terms.is_empty() {
+        terms = query
+            .split(|c: char| !c.is_alphanumeric() && c != '_' && c != '-')
+            .filter(|t| t.len() >= 2)
+            .map(|t| t.to_ascii_lowercase())
+            .collect();
+    }
+    if terms.is_empty() {
+        return true;
+    }
+    let hay: HashSet<String> = selected_texts
+        .into_iter()
+        .flat_map(|t| tokenize_lexical_terms(t.as_ref()))
+        .collect();
+    terms.iter().any(|qt| hay.contains(qt))
+}
+
+/// Apply cross-corpus scope exclusion metadata without leaking foreign-scope content.
+pub fn apply_cross_scope_exclusion(
+    report: &mut CompletenessReport,
+    scopes: Vec<MatchingScope>,
+    total_other_matches: usize,
+) {
+    if total_other_matches == 0 || scopes.is_empty() {
+        return;
+    }
+    let mut sorted = scopes;
+    sorted.sort_by(|a, b| {
+        b.match_count
+            .cmp(&a.match_count)
+            .then_with(|| a.corpus.cmp(&b.corpus))
+            .then_with(|| a.layer.cmp(&b.layer))
+    });
+    sorted.truncate(5);
+    report.exclusion_reasons.retain(|r| r != "scope_filter");
+    report.excluded_count = total_other_matches;
+    if !report
+        .exclusion_reasons
+        .iter()
+        .any(|r| r == "excluded_by_scope")
+    {
+        report.exclusion_reasons.push("excluded_by_scope".to_string());
+    }
+    report.other_matching_scopes = sorted;
+    report.excluded = true;
+    report.recommended_action = Some("retry_broaden_scope".to_string());
+    let example = report
+        .other_matching_scopes
+        .first()
+        .map(|s| format!("corpus={}, layer={}", s.corpus, s.layer))
+        .unwrap_or_else(|| "another scope".to_string());
+    report.recovery_hint = Some(format!(
+        "{} matching record(s) exist outside the requested scope (e.g. {}). Retry without restricting corpus/layer or query that scope.",
+        total_other_matches, example
+    ));
+}
+
+/// Populate actionable budget / partial-container recovery hints (structured JSON only).
+pub fn apply_actionable_recovery_hints(
+    report: &mut CompletenessReport,
+    token_budget: usize,
+    tokens_used: usize,
+) {
+    if !(report.budget_displaced || report.partially_retrieved) {
+        return;
+    }
+    let mut missing_tokens = report.budget_displaced_tokens;
+    if report.partially_retrieved {
+        let partial_est: usize = report
+            .partial_containers
+            .iter()
+            .map(|p| {
+                let miss = p.total_spans.saturating_sub(p.retrieved_spans);
+                miss.saturating_mul(64)
+            })
+            .sum();
+        missing_tokens = missing_tokens.max(partial_est);
+    }
+    let rec = (((tokens_used.saturating_add(missing_tokens)) as f64 * 1.15).ceil() as usize)
+        .max(token_budget.saturating_add(missing_tokens).saturating_add(64))
+        .min(65_536);
+    report.recommended_token_budget = Some(rec);
+    report.recommended_action = Some("retry_increase_budget".to_string());
+    let partial_note = if report.partially_retrieved {
+        let missing_spans: usize = report
+            .partial_containers
+            .iter()
+            .map(|p| p.total_spans.saturating_sub(p.retrieved_spans))
+            .sum();
+        format!(" (including {missing_spans} partial container span(s) omitted)")
+    } else {
+        String::new()
+    };
+    report.recovery_hint = Some(format!(
+        "{} matching item(s) (~{} tokens) were omitted by token_budget={}. Retry memory_compile_context with token_budget={}.{}",
+        report.budget_displaced_count,
+        missing_tokens,
+        token_budget,
+        rec,
+        partial_note
+    ));
+}
+
+/// Whether `THALADEX_INCOMPLETE_INLINE_NOTICE=1` enables the L2b trailing notice line.
+pub fn incomplete_inline_notice_enabled() -> bool {
+    std::env::var("THALADEX_INCOMPLETE_INLINE_NOTICE")
+        .map(|v| v.trim() == "1")
+        .unwrap_or(false)
+}
+
+/// L2b: append one compact trailing incompleteness line without altering leading HTML comment.
+pub fn maybe_append_incomplete_inline_notice(compiled_text: &mut String, report: &CompletenessReport) {
+    if !incomplete_inline_notice_enabled() {
+        return;
+    }
+    if report.is_complete {
+        return;
+    }
+    if !(report.budget_displaced || report.partially_retrieved || report.excluded) {
+        return;
+    }
+    let Some(hint) = report.recovery_hint.as_ref() else {
+        return;
+    };
+    compiled_text.push_str(&format!(
+        "\n[INCOMPLETE_MEMORY: {} - {}]",
+        report.completeness_status, hint
+    ));
 }
 
 fn dedup_preserve_order(items: &mut Vec<String>) {

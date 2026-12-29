@@ -581,6 +581,12 @@ fn search_with_vector(
         }
     }
     completeness.finalize(!results.is_empty());
+    let faux_token_budget = effective_limit.saturating_mul(96).max(256);
+    crate::completeness::apply_actionable_recovery_hints(
+        &mut completeness,
+        faux_token_budget,
+        0,
+    );
 
     json!({
         "mode": mode,

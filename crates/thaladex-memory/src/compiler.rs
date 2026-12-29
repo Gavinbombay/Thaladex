@@ -2766,6 +2766,11 @@ pub fn fit_whole_items(
             &response.joined_refs,
         );
     response.completeness.finalize(!response.selected.is_empty());
+    crate::completeness::apply_actionable_recovery_hints(
+        &mut response.completeness,
+        response.token_budget,
+        response.tokens_used,
+    );
 }
 
 fn compute_diversity_score(selected_terms: &[HashSet<String>]) -> f64 {
@@ -4030,6 +4035,7 @@ fn publish(store: &MemoryStore, req: &CompileRequest, mut r: CompileResponse,
     );
     ensure!(store.store_gen()? == generation, "memory changed during compilation; retry");
     r.reinforcement_policy = Some(req.reinforcement_policy);
+    crate::completeness::maybe_append_incomplete_inline_notice(&mut r.compiled_text, &r.completeness);
     if credit {
         let mut ids: Vec<i64> = r.selected.iter().flat_map(|item| {
             std::iter::once(&item.id).chain(r.joined_refs.get(&item.id).into_iter().flatten())
@@ -5793,7 +5799,34 @@ pub(crate) fn compile_context_with_build(
         }
 
         response.completeness.partial_containers = partials;
+        if layer.is_some() || corpus.is_some() {
+            let probe_cross = response.selected.is_empty()
+                || !crate::completeness::selected_covers_query_terms(
+                    &req.query,
+                    response.selected.iter().map(|s| s.text.as_str()),
+                );
+            if probe_cross
+                && let Ok((scopes, total_other)) = store.diagnose_other_matching_scopes(
+                    &req.query,
+                    layer,
+                    corpus,
+                    as_of,
+                    strict_valid_time,
+                )
+            {
+                crate::completeness::apply_cross_scope_exclusion(
+                    &mut response.completeness,
+                    scopes,
+                    total_other,
+                );
+            }
+        }
         response.completeness.finalize(!response.selected.is_empty());
+        crate::completeness::apply_actionable_recovery_hints(
+            &mut response.completeness,
+            response.token_budget,
+            response.tokens_used,
+        );
     }
 
     ensure!(horizon.as_ref().is_none_or(|ts| ts>&memory::canonical_utc_rfc3339(chrono::Utc::now())), "temporal transition during compilation; retry");

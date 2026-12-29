@@ -247,14 +247,17 @@ fn excluded_distinguishes_scope_temporal_withdrawn_and_active_tail_without_leaks
     assert!(wrong_corpus.selected.is_empty());
     assert_eq!(wrong_corpus.why_empty.as_deref(), Some("excluded_by_scope"));
     assert!(!wrong_corpus.completeness.is_complete);
-    assert_eq!(wrong_corpus.completeness.completeness_status, "excluded");
+    assert_eq!(
+        wrong_corpus.completeness.completeness_status,
+        "excluded_by_scope"
+    );
     assert!(wrong_corpus.completeness.excluded);
     assert!(!wrong_corpus.completeness.missing);
     assert!(
         wrong_corpus
             .completeness
             .exclusion_reasons
-            .contains(&"scope_filter".to_string())
+            .contains(&"excluded_by_scope".to_string())
     );
 
     let search_wrong_corpus = mcp::call(
@@ -264,7 +267,10 @@ fn excluded_distinguishes_scope_temporal_withdrawn_and_active_tail_without_leaks
     )
     .unwrap();
     assert_eq!(search_wrong_corpus["why_empty"], "excluded_by_scope");
-    assert_eq!(search_wrong_corpus["completeness"]["completeness_status"], "excluded");
+    assert_eq!(
+        search_wrong_corpus["completeness"]["completeness_status"],
+        "excluded_by_scope"
+    );
     assert_eq!(search_wrong_corpus["completeness"]["excluded"], true);
     assert_eq!(search_wrong_corpus["completeness"]["missing"], false);
 

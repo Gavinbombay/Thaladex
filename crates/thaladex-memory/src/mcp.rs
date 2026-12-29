@@ -693,7 +693,31 @@ fn attach_memory_search(
         ) {
             completeness.partial_containers.extend(db_partials);
         }
+        if layer.is_some() || corpus.is_some() {
+            let overlap_ok = has_any_hits
+                && crate::completeness::selected_covers_query_terms(
+                    query,
+                    in_mem_items.iter().map(|(_, _, _, txt, _)| txt.as_str()),
+                );
+            if !overlap_ok
+                && let Ok((scopes, total_other)) = store.diagnose_other_matching_scopes(
+                    query, layer, corpus, as_of, false,
+                )
+            {
+                crate::completeness::apply_cross_scope_exclusion(
+                    &mut completeness,
+                    scopes,
+                    total_other,
+                );
+            }
+        }
         completeness.finalize(has_any_hits);
+        let search_faux_budget = limit.saturating_mul(96).max(256);
+        crate::completeness::apply_actionable_recovery_hints(
+            &mut completeness,
+            search_faux_budget,
+            0,
+        );
 
         if (memory_used_vectors && obj.get("mode").and_then(Value::as_str) == Some("keyword-only"))
             || (!mem_hits.is_empty() && obj.get("mode").and_then(Value::as_str) == Some("vector-only"))
