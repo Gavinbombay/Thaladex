@@ -493,6 +493,9 @@ pub struct CompileRequest {
     /// Optional hard ceiling on evidence tokens (never expanded past this value).
     #[serde(default)]
     pub evidence_budget_ceiling: Option<usize>,
+    /// When true (or `THALADEX_PREFIX_CACHE_MODE=1`), expose prefix and dynamic layout fields.
+    #[serde(default)]
+    pub prefix_cache_mode: bool,
 }
 
 impl CompileRequest {
@@ -597,6 +600,7 @@ impl Default for CompileRequest {
             reasoning_reserve: None,
             shared_reasoning_allowance: None,
             evidence_budget_ceiling: None,
+            prefix_cache_mode: false,
         }
     }
 }
@@ -682,6 +686,12 @@ pub struct CompileResponse {
     pub omitted_support: OmittedSupport,
     #[serde(default)]
     pub completeness: crate::completeness::CompletenessReport,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub prefix_text: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub dynamic_text: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub fingerprint: Option<crate::prefix_cache::ContextPackFingerprint>,
 }
 
 /// Deterministic, calibrated token estimator for pure-Rust budget enforcement.
@@ -2357,14 +2367,14 @@ fn supersession_line_prefix_map(
     crate::completeness::build_supersession_line_prefixes(&selected_ids, resolved)
 }
 
-fn confirmed_date_labels_from_policy(policy: &Value) -> HashMap<String, String> {
+pub(crate) fn confirmed_date_labels_from_policy(policy: &Value) -> HashMap<String, String> {
     policy
         .get("confirmed_date_labels")
         .and_then(|v| serde_json::from_value(v.clone()).ok())
         .unwrap_or_default()
 }
 
-fn line_prefixes_from_policy(policy: &Value) -> HashMap<String, String> {
+pub(crate) fn line_prefixes_from_policy(policy: &Value) -> HashMap<String, String> {
     policy
         .get("supersession_line_prefixes")
         .and_then(|v| serde_json::from_value(v.clone()).ok())
@@ -2435,51 +2445,49 @@ fn render_item_body(
     }
 }
 
-fn format_compiled_text_with_labels(
+/// Render a contiguous slice of selected items for prefix and dynamic layout splits.
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn compile_selected_section(
     query: &str,
     pack_format: PackFormat,
     selected: &[SelectedItem],
+    start_index: usize,
     tokens_used: usize,
     budget: usize,
     confirmed_date_labels: &HashMap<String, String>,
     line_prefixes: &HashMap<String, String>,
 ) -> String {
+    if selected.is_empty() {
+        return String::new();
+    }
     match pack_format {
         PackFormat::Markdown => {
             let mut out = String::new();
-            out.push_str("# Compiled Context\n");
-            out.push_str(&format!(
-                "<!-- query: {} | tokens: {}/{} | items: {} -->\n",
-                query.replace("-->", "-- >").replace('\n', " "),
-                tokens_used,
-                budget,
-                selected.len()
-            ));
-            if selected.is_empty() {
-                out.push_str("\n(empty)\n");
-                return out;
+            if start_index <= 1 {
+                out.push_str("# Compiled Context\n");
+                out.push_str(&format!(
+                    "<!-- query: {} | tokens: {}/{} | items: {} -->\n",
+                    query.replace("-->", "-- >").replace('\n', " "),
+                    tokens_used,
+                    budget,
+                    selected.len()
+                ));
             }
             for (idx, item) in selected.iter().enumerate() {
                 let cite = sanitize_header_field(&item.citation);
                 let kind = sanitize_header_field(&item.kind);
                 let body = render_item_body(item, pack_format, line_prefixes);
+                let ordinal = start_index + idx;
                 if let Some(lbl) = confirmed_date_labels.get(&item.id) {
                     let safe_lbl = sanitize_header_field(lbl);
                     out.push_str(&format!(
                         "\n## [{}] {} ({}, {})\n{}\n",
-                        idx + 1,
-                        cite,
-                        kind,
-                        safe_lbl,
-                        body
+                        ordinal, cite, kind, safe_lbl, body
                     ));
                 } else {
                     out.push_str(&format!(
                         "\n## [{}] {} ({})\n{}\n",
-                        idx + 1,
-                        cite,
-                        kind,
-                        body
+                        ordinal, cite, kind, body
                     ));
                 }
             }
@@ -2487,12 +2495,14 @@ fn format_compiled_text_with_labels(
         }
         PackFormat::Xml => {
             let mut out = String::new();
-            out.push_str(&format!(
-                "<compiled_context query=\"{}\" tokens_used=\"{}\" token_budget=\"{}\">\n",
-                xml_escape(query),
-                tokens_used,
-                budget
-            ));
+            if start_index <= 1 {
+                out.push_str(&format!(
+                    "<compiled_context query=\"{}\" tokens_used=\"{}\" token_budget=\"{}\">\n",
+                    xml_escape(query),
+                    tokens_used,
+                    budget
+                ));
+            }
             for item in selected {
                 let body = render_item_body(item, pack_format, line_prefixes);
                 if let Some(lbl) = confirmed_date_labels.get(&item.id) {
@@ -2520,7 +2530,9 @@ fn format_compiled_text_with_labels(
                     ));
                 }
             }
-            out.push_str("</compiled_context>\n");
+            if start_index <= 1 {
+                out.push_str("</compiled_context>\n");
+            }
             out
         }
         PackFormat::Json => {
@@ -2531,7 +2543,7 @@ fn format_compiled_text_with_labels(
                 "items": selected,
             });
             if let Some(items) = payload["items"].as_array_mut() {
-                for (value, item) in items.iter_mut().zip(selected) {
+                for (value, item) in items.iter_mut().zip(selected.iter()) {
                     if let Some(label) = confirmed_date_labels.get(&item.id) {
                         value["validity"] = Value::String(label.clone());
                     }
@@ -2541,31 +2553,66 @@ fn format_compiled_text_with_labels(
             serde_json::to_string_pretty(&payload).unwrap_or_else(|_| "{}".to_string())
         }
         PackFormat::Compact => {
-            if selected.is_empty() {
-                return "(empty)\n".to_string();
-            }
             let mut out = String::new();
             for (idx, item) in selected.iter().enumerate() {
                 let body = render_item_body(item, pack_format, line_prefixes);
+                let ordinal = start_index + idx;
                 if let Some(lbl) = confirmed_date_labels.get(&item.id) {
                     let cite = sanitize_header_field(&item.citation);
                     let kind = sanitize_header_field(&item.kind);
                     let safe_lbl = sanitize_header_field(lbl);
                     out.push_str(&format!(
                         "[{}] {} ({}, {}): {}\n",
-                        idx + 1,
-                        cite,
-                        kind,
-                        safe_lbl,
-                        body
+                        ordinal, cite, kind, safe_lbl, body
                     ));
                 } else {
-                    out.push_str(&format!("[{}] {}\n", idx + 1, body));
+                    out.push_str(&format!("[{}] {}\n", ordinal, body));
                 }
             }
             out
         }
     }
+}
+
+fn format_compiled_text_with_labels(
+    query: &str,
+    pack_format: PackFormat,
+    selected: &[SelectedItem],
+    tokens_used: usize,
+    budget: usize,
+    confirmed_date_labels: &HashMap<String, String>,
+    line_prefixes: &HashMap<String, String>,
+) -> String {
+    if selected.is_empty() {
+        return match pack_format {
+            PackFormat::Markdown => "# Compiled Context\n\n(empty)\n".to_string(),
+            PackFormat::Xml => format!(
+                "<compiled_context query=\"{}\" tokens_used=\"0\" token_budget=\"{}\">\n</compiled_context>\n",
+                xml_escape(query),
+                budget
+            ),
+            PackFormat::Json => {
+                serde_json::to_string_pretty(&json!({
+                    "query": query,
+                    "tokens_used": 0,
+                    "token_budget": budget,
+                    "items": [],
+                }))
+                .unwrap_or_else(|_| "{}".to_string())
+            }
+            PackFormat::Compact => "(empty)\n".to_string(),
+        };
+    }
+    compile_selected_section(
+        query,
+        pack_format,
+        selected,
+        1,
+        tokens_used,
+        budget,
+        confirmed_date_labels,
+        line_prefixes,
+    )
 }
 
 pub fn build_citation_map(
@@ -3590,6 +3637,9 @@ pub fn compile_candidates_with_options(
         citation_map: Vec::new(),
         omitted_support: OmittedSupport::default(),
         completeness: crate::completeness::CompletenessReport::default(),
+        prefix_text: None,
+        dynamic_text: None,
+        fingerprint: None,
     };
     {
         let active_tail_excl = resp
@@ -4067,8 +4117,17 @@ fn anchored_text(parent: &str, fact: &str) -> Option<String> {
 }
 
 /// Mutating effects are deliberately outside both ranking and cache reuse.
-fn publish(store: &MemoryStore, req: &CompileRequest, mut r: CompileResponse,
-           generation: i64, credit: bool) -> Result<CompileResponse> {
+#[allow(clippy::too_many_arguments)]
+fn publish(
+    store: &MemoryStore,
+    req: &CompileRequest,
+    mut r: CompileResponse,
+    generation: i64,
+    credit: bool,
+    reader_profile: ReaderProfile,
+    layer: Option<&str>,
+    corpus: Option<&str>,
+) -> Result<CompileResponse> {
     ensure!(
         store.db_inode() == 0 || store.db_inode() == store.current_path_inode(),
         "memory database replaced during compilation; retry"
@@ -4076,6 +4135,9 @@ fn publish(store: &MemoryStore, req: &CompileRequest, mut r: CompileResponse,
     ensure!(store.store_gen()? == generation, "memory changed during compilation; retry");
     r.reinforcement_policy = Some(req.reinforcement_policy);
     crate::completeness::maybe_append_incomplete_inline_notice(&mut r.compiled_text, &r.completeness);
+    if crate::prefix_cache::effective_prefix_cache_mode(req.prefix_cache_mode) {
+        crate::prefix_cache::compile_with_prefix_layout(store, reader_profile, layer, corpus, &mut r)?;
+    }
     if credit {
         let mut ids: Vec<i64> = r.selected.iter().flat_map(|item| {
             std::iter::once(&item.id).chain(r.joined_refs.get(&item.id).into_iter().flatten())
@@ -4297,7 +4359,16 @@ pub(crate) fn compile_context_with_build(
         if let Some(mut cached) = hit
             && store.db_inode() != 0 && store.db_inode() == store.current_path_inode() {
                 cached.cache_hit = true;
-                return publish(&store, req, cached, generation, should_credit_emitted);
+                return publish(
+                    &store,
+                    req,
+                    cached,
+                    generation,
+                    should_credit_emitted,
+                    resolved.profile,
+                    layer,
+                    corpus,
+                );
             }
         Some((cache_key_bytes, store_gen, tracked_vfp))
     } else {
@@ -5991,7 +6062,16 @@ pub(crate) fn compile_context_with_build(
         }
     }
 
-    publish(&store,req,response,generation,should_credit_emitted)
+    publish(
+        &store,
+        req,
+        response,
+        generation,
+        should_credit_emitted,
+        resolved.profile,
+        layer,
+        corpus,
+    )
 }
 
 #[cfg(test)]

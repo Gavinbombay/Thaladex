@@ -1107,6 +1107,7 @@ pub(crate) fn call_with_build(
             let envelope = args.get("delivery_envelope").map(|v| v.as_bool().context("expected boolean")).transpose()?.unwrap_or(false);
             let cap = args.get("max_envelope_bytes").map(|v| v.as_u64().context("expected byte limit")).transpose()?;
             ensure!(envelope || cap.is_none(),"byte limit requires delivery_envelope");
+            crate::prefix_cache::apply_request_prefix_cache_mode(&mut req);
             // Bounded probes are read-only. Never credit an undeliverable result.
             if envelope { req.speculative = true; req.pack_format=compiler::PackFormat::Compact; }
             let resp = compiler::compile_context_with_build(config, &req, build)?;

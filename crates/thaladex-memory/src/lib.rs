@@ -19,6 +19,7 @@ pub mod log;
 pub mod mcp;
 pub mod memory;
 pub mod payload_store;
+pub mod prefix_cache;
 pub mod ppr;
 pub mod proxy;
 pub mod reader_state;

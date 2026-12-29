@@ -1350,6 +1350,7 @@ async fn context_compile(
     {
         req.pack_format = fmt;
     }
+    crate::prefix_cache::apply_request_prefix_cache_mode(&mut req);
     match tokio::task::spawn_blocking(move || {
         let _permit = permit;
         compiler::compile_context_with_build(&config, &req, index::try_build)
