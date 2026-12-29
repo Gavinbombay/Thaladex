@@ -2231,6 +2231,10 @@ pub struct MemoryStore {
 }
 
 impl MemoryStore {
+    pub fn oversized_payload_bytes(&self) -> usize {
+        self.oversized_payload_bytes
+    }
+
     fn payload_root(&self) -> Result<&Path> {
         self.db_path
             .parent()

@@ -1,5 +1,5 @@
 use super::{
-    session::ProxySessionState,
+    session::{ProxySessionState, offload_oversized_tool_output},
     upstream::UpstreamClient,
 };
 use crate::{
@@ -286,13 +286,47 @@ fn check_json_secrets(value: &Value) -> Result<(), redaction::RedactionBlocked> 
     Ok(())
 }
 
-fn check_messages_secrets(messages: &[Value]) -> Result<(), redaction::RedactionBlocked> {
+fn check_messages_joined_content_secrets(
+    messages: &[Value],
+) -> Result<(), redaction::RedactionBlocked> {
     for msg in messages {
-        check_json_secrets(msg)?;
-        // Compilation joins text parts, which can reconstruct a split secret.
         if msg.get("content").is_some_and(Value::is_array) {
             redaction::check_secrets(&message_text(msg))?;
         }
+    }
+    Ok(())
+}
+
+fn offload_oversized_chat_tool_messages(
+    session: &ProxySessionState,
+    config: &Config,
+    payload: &mut Value,
+) -> Result<(), anyhow::Error> {
+    let Some(messages) = payload.get_mut("messages").and_then(Value::as_array_mut) else {
+        return Ok(());
+    };
+    for msg in messages {
+        let role = msg.get("role").and_then(Value::as_str).unwrap_or("");
+        if role != "assistant" && role != "tool" {
+            continue;
+        }
+        let Some(content) = msg.get("content").and_then(Value::as_str) else {
+            continue;
+        };
+        if content.len() < config.oversized_payload_bytes {
+            continue;
+        }
+        let replacement = session.with_store(|store| {
+            offload_oversized_tool_output(
+                store,
+                content,
+                config.oversized_payload_bytes,
+                "agent_memory",
+                "task",
+                "Chat tool output",
+            )
+        })?;
+        msg["content"] = Value::String(replacement);
     }
     Ok(())
 }
@@ -365,17 +399,38 @@ async fn chat_completions(State(state): State<AppState>, request: Request) -> Re
         Ok(v) => v,
         Err(_) => return generic_error(StatusCode::BAD_REQUEST),
     };
-    let messages = match payload.get("messages").and_then(Value::as_array) {
-        Some(m) if !m.is_empty() => m,
-        _ => return generic_error(StatusCode::BAD_REQUEST),
-    };
+    if payload
+        .get("messages")
+        .and_then(Value::as_array)
+        .is_none_or(|m| m.is_empty())
+    {
+        return generic_error(StatusCode::BAD_REQUEST);
+    }
 
-    if let Err(blocked) = check_messages_secrets(messages) {
+    if let Err(blocked) = check_json_secrets(&payload) {
         return proxy_json_error(
             StatusCode::BAD_REQUEST,
             json!({"error":"REDACTION_BLOCKED","code":"REDACTION_BLOCKED","rule":blocked.rule}),
         );
     }
+    if let Some(messages) = payload.get("messages").and_then(Value::as_array)
+        && let Err(blocked) = check_messages_joined_content_secrets(messages)
+    {
+        return proxy_json_error(
+            StatusCode::BAD_REQUEST,
+            json!({"error":"REDACTION_BLOCKED","code":"REDACTION_BLOCKED","rule":blocked.rule}),
+        );
+    }
+    if let Err(err) =
+        offload_oversized_chat_tool_messages(&state.session, &state.config, &mut payload)
+    {
+        crate::log::warn("proxy", format_args!("oversized message offload failed: {err:#}"));
+        return generic_error(StatusCode::BAD_REQUEST);
+    }
+    let messages = payload
+        .get("messages")
+        .and_then(Value::as_array)
+        .expect("messages validated");
 
     let request_id = state
         .session

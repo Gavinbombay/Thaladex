@@ -47,6 +47,10 @@ fn read_stdio_json_line(input: &mut impl BufRead, payload_limit: usize) -> Resul
             discard_until_newline(input.by_ref())?;
             bail!("MCP message exceeds tool limit");
         }
+        if mcp::stdio_extended_read_must_abort(line.as_bytes()) {
+            discard_until_newline(input.by_ref())?;
+            bail!("MCP message exceeds configured limit");
+        }
         let mut extra = String::new();
         let remaining = (payload_limit as u64)
             .saturating_add(1)
@@ -56,6 +60,10 @@ fn read_stdio_json_line(input: &mut impl BufRead, payload_limit: usize) -> Resul
             break;
         }
         line.push_str(&extra);
+        if mcp::stdio_extended_read_must_abort(line.as_bytes()) {
+            discard_until_newline(input.by_ref())?;
+            bail!("MCP message exceeds configured limit");
+        }
     }
     if line.len() > payload_limit {
         discard_until_newline(input.by_ref())?;
@@ -174,7 +182,7 @@ mod stdio_read_tests {
     use std::io::Cursor;
 
     #[test]
-    fn reads_store_payload_lines_past_default_cap() {
+    fn reads_store_payload_lines_past_default_cap_name_first() {
         let text = "a".repeat(1_100_000);
         let line = format!(
             "{{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{{\"name\":\"memory_store_payload\",\"arguments\":{{\"title\":\"log\",\"content\":\"{text}\"}}}}}}\n"
@@ -184,6 +192,25 @@ mod stdio_read_tests {
         let out = read_stdio_json_line(&mut input, limit).unwrap().unwrap();
         assert_eq!(out.len(), line.len());
         assert!(mcp::stdio_line_qualifies_for_payload_body(out.as_bytes()));
+    }
+
+    #[test]
+    fn reads_store_payload_lines_past_default_cap_serde_key_order() {
+        use serde_json::json;
+        let text = "a".repeat(1_100_000);
+        let mut line = serde_json::to_string(&json!({
+            "jsonrpc":"2.0","id":2,"method":"tools/call",
+            "params":{"name":"memory_store_payload","arguments":{"title":"log","content":text}}
+        }))
+        .unwrap();
+        line.push('\n');
+        assert!(line.len() > MCP_LIMIT);
+        let limit = 1_100_000usize.saturating_mul(6).saturating_add(16_384);
+        let mut input = Cursor::new(line.as_bytes());
+        let out = read_stdio_json_line(&mut input, limit).unwrap().unwrap();
+        assert_eq!(out.len(), line.len());
+        let request: serde_json::Value = serde_json::from_str(out.trim_end()).unwrap();
+        assert!(mcp::oversized_stdio_line_permitted(&request));
     }
 
     #[test]

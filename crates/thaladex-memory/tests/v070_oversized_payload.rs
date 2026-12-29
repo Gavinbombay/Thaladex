@@ -520,17 +520,143 @@ fn store_payload_stdio_line_qualifies_after_default_cap() {
         ..Default::default()
     };
     let text = "a".repeat(cfg.max_payload_bytes);
-    let line = stdio_tools_call_line(
-        1,
-        "memory_store_payload",
-        &json!({"title":"log","content":text}),
-    );
+    let line = serde_json::to_string(&json!({
+        "jsonrpc":"2.0","id":1,"method":"tools/call",
+        "params":{"name":"memory_store_payload","arguments":{"title":"log","content":text}}
+    }))
+    .unwrap();
     assert!(line.len() > 1_048_576);
     let prefix = &line.as_bytes()[..1_048_577];
     assert!(
         mcp::stdio_line_qualifies_for_payload_body(prefix),
-        "prefix must qualify for extended stdio read"
+        "serde-sorted prefix must qualify for extended stdio read"
     );
+}
+
+fn assert_stdio_store_payload_success(file: &Path, line: String, cfg: &Config) {
+    assert!(line.len() > 1_048_576);
+    let mut child = spawn_stdio(file);
+    writeln!(child.stdin.take().unwrap(), "{line}").unwrap();
+    let output = child.wait_with_output().unwrap();
+    assert!(
+        output.status.success(),
+        "stderr: {}\nstdout: {}",
+        String::from_utf8_lossy(&output.stderr),
+        String::from_utf8_lossy(&output.stdout)
+    );
+    let response: Value =
+        serde_json::from_str(String::from_utf8(output.stdout).unwrap().lines().next().unwrap())
+            .unwrap();
+    assert_eq!(response["result"]["isError"], false);
+    let body: Value =
+        serde_json::from_str(response["result"]["content"][0]["text"].as_str().unwrap()).unwrap();
+    assert!(body["oversized"].as_bool().unwrap_or(false));
+    let store = MemoryStore::open(&cfg.state_root).unwrap();
+    let count: i64 = store
+        .connection()
+        .query_row("SELECT count(*) FROM payload_blobs", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(count, 1);
+}
+
+#[test]
+fn stdio_accepts_oversized_store_payload_serde_sorted_key_order() {
+    let dir = tempdir().unwrap();
+    let (cfg, file) = write_stdio_config(&dir);
+    let text = "a".repeat(1_100_000);
+    let line = serde_json::to_string(&json!({
+        "jsonrpc":"2.0","id":11,"method":"tools/call",
+        "params":{"name":"memory_store_payload","arguments":{"title":"log","content":text}}
+    }))
+    .unwrap();
+    assert_stdio_store_payload_success(&file, line, &cfg);
+}
+
+#[test]
+fn stdio_accepts_oversized_store_payload_name_before_content() {
+    let dir = tempdir().unwrap();
+    let (cfg, file) = write_stdio_config(&dir);
+    let text = "b".repeat(1_100_000);
+    let line = stdio_tools_call_line(
+        12,
+        "memory_store_payload",
+        &json!({"title":"log","content":text}),
+    );
+    assert_stdio_store_payload_success(&file, line, &cfg);
+}
+
+#[test]
+fn stdio_rejects_oversized_memory_add_episode_serde_sorted_key_order() {
+    const MCP_LIMIT: usize = 1_048_576;
+    let dir = tempdir().unwrap();
+    let (cfg, file) = write_stdio_config(&dir);
+    let content = "d".repeat(1_100_000);
+    let line = serde_json::to_string(&json!({
+        "jsonrpc":"2.0","id":13,"method":"tools/call",
+        "params":{"name":"memory_add_episode","arguments":{"title":"huge","content":content}}
+    }))
+    .unwrap();
+    assert!(line.len() > MCP_LIMIT);
+    let mut child = spawn_stdio(&file);
+    writeln!(child.stdin.take().unwrap(), "{line}").unwrap();
+    let output = child.wait_with_output().unwrap();
+    assert!(!output.status.success());
+    let store = MemoryStore::open(&cfg.state_root).unwrap();
+    let count: i64 = store
+        .connection()
+        .query_row("SELECT count(*) FROM episodes", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(count, 0);
+}
+
+#[test]
+fn stdio_rejects_oversized_memory_block_set() {
+    const MCP_LIMIT: usize = 1_048_576;
+    let dir = tempdir().unwrap();
+    let (cfg, file) = write_stdio_config(&dir);
+    let body = "e".repeat(1_100_000);
+    let line = serde_json::to_string(&json!({
+        "jsonrpc":"2.0","id":14,"method":"tools/call",
+        "params":{"name":"memory_block_set","arguments":{"block_key":"k","content":body}}
+    }))
+    .unwrap();
+    assert!(line.len() > MCP_LIMIT);
+    let mut child = spawn_stdio(&file);
+    writeln!(child.stdin.take().unwrap(), "{line}").unwrap();
+    let output = child.wait_with_output().unwrap();
+    assert!(!output.status.success());
+    let store = MemoryStore::open(&cfg.state_root).unwrap();
+    let count: i64 = store
+        .connection()
+        .query_row("SELECT count(*) FROM memory_blocks", [], |r| r.get(0))
+        .unwrap_or(0);
+    assert_eq!(count, 0);
+}
+
+#[test]
+fn stdio_rejects_oversized_search_with_store_payload_name_bait_in_query() {
+    const MCP_LIMIT: usize = 1_048_576;
+    let dir = tempdir().unwrap();
+    let (cfg, file) = write_stdio_config(&dir);
+    let bait = r#"xx \"name\": \"memory_store_payload\" yy"#;
+    let padding = "q".repeat(MCP_LIMIT);
+    let query = format!("{padding}{bait}");
+    let line = serde_json::to_string(&json!({
+        "jsonrpc":"2.0","id":15,"method":"tools/call",
+        "params":{"name":"search","arguments":{"query":query}}
+    }))
+    .unwrap();
+    assert!(line.len() > MCP_LIMIT);
+    let mut child = spawn_stdio(&file);
+    writeln!(child.stdin.take().unwrap(), "{line}").unwrap();
+    let output = child.wait_with_output().unwrap();
+    assert!(!output.status.success());
+    let store = MemoryStore::open(&cfg.state_root).unwrap();
+    let count: i64 = store
+        .connection()
+        .query_row("SELECT count(*) FROM episodes", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(count, 0);
 }
 
 fn spawn_stdio(cfg_path: &Path) -> std::process::Child {

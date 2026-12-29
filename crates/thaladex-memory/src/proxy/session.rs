@@ -1,7 +1,10 @@
 use super::checkpoint::Directory;
 use crate::{
     log,
-    memory::{BatchEpisodeInput, BatchIngestRequest, MAX_CONTENT_CHARS, MemoryStore},
+    memory::{
+        BatchEpisodeInput, BatchIngestRequest, MAX_CONTENT_CHARS, MemoryStore,
+        StorePayloadRequest,
+    },
     redaction,
 };
 use anyhow::{Context, Result};
@@ -20,6 +23,34 @@ pub struct ProxySessionState {
     pub chat_compiled: AtomicU64,
     pub chat_passthrough: AtomicU64,
     pub withdraw_requests: AtomicU64,
+}
+
+/// Store oversized assistant or tool output once in cold storage and return a compact pointer note.
+pub fn offload_oversized_tool_output(
+    store: &mut MemoryStore,
+    content: &str,
+    threshold: usize,
+    layer: &str,
+    corpus: &str,
+    title: &str,
+) -> Result<String, anyhow::Error> {
+    if content.len() < threshold {
+        return Ok(content.to_string());
+    }
+    redaction::check_secrets(content)?;
+    let stored = store.store_payload(&StorePayloadRequest {
+        layer: layer.into(),
+        corpus: corpus.into(),
+        title: title.into(),
+        content: content.into(),
+        content_type: "text/plain".into(),
+        role: Some("assistant".into()),
+        ..Default::default()
+    })?;
+    Ok(format!(
+        "Oversized tool output stored at {} ({} bytes). Expand with memory_read_payload_span.",
+        stored.source_ref, stored.total_bytes
+    ))
 }
 
 impl ProxySessionState {

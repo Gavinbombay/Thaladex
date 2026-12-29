@@ -23,42 +23,182 @@ fn bytes_contains(haystack: &[u8], needle: &[u8]) -> bool {
     haystack.windows(needle.len()).any(|window| window == needle)
 }
 
-fn prefix_names_memory_store_payload(buf: &[u8]) -> bool {
-    const KEY: &[u8] = b"\"name\"";
-    const VAL: &[u8] = b"\"memory_store_payload\"";
-    let mut start = 0usize;
-    while start < buf.len() {
-        let Some(rel) = buf[start..]
-            .windows(KEY.len())
-            .position(|window| window == KEY)
-        else {
-            break;
-        };
-        let mut idx = start + rel + KEY.len();
-        while idx < buf.len() && buf[idx].is_ascii_whitespace() {
-            idx += 1;
-        }
-        if idx >= buf.len() || buf[idx] != b':' {
-            start = start + rel + 1;
-            continue;
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum TopLevelMethod {
+    ToolsCall,
+    Other,
+    NotYet,
+}
+
+#[derive(Clone, Copy, Debug, Eq, PartialEq)]
+enum NameKeyValue {
+    StorePayload,
+    Other,
+    NotYet,
+}
+
+fn skip_ascii_ws(buf: &[u8], mut idx: usize) -> usize {
+    while idx < buf.len() && buf[idx].is_ascii_whitespace() {
+        idx += 1;
+    }
+    idx
+}
+
+fn read_json_string_end(buf: &[u8], start_quote: usize) -> Option<usize> {
+    let mut idx = start_quote + 1;
+    let mut escape = false;
+    while idx < buf.len() {
+        let byte = buf[idx];
+        if escape {
+            escape = false;
+        } else if byte == b'\\' {
+            escape = true;
+        } else if byte == b'"' {
+            return Some(idx);
         }
         idx += 1;
-        while idx < buf.len() && buf[idx].is_ascii_whitespace() {
-            idx += 1;
-        }
-        if idx + VAL.len() <= buf.len() && &buf[idx..idx + VAL.len()] == VAL {
-            return true;
-        }
-        start = start + rel + 1;
     }
-    false
+    None
+}
+
+fn read_json_string_value(buf: &[u8], value_quote: usize) -> Option<&[u8]> {
+    let end = read_json_string_end(buf, value_quote)?;
+    Some(&buf[value_quote + 1..end])
+}
+
+fn scan_top_level_method(buf: &[u8]) -> TopLevelMethod {
+    const KEY: &[u8] = b"method";
+    let mut idx = 0usize;
+    while idx < buf.len() {
+        if buf[idx] != b'"' {
+            idx += 1;
+            continue;
+        }
+        let key_end = match read_json_string_end(buf, idx) {
+            Some(end) => end,
+            None => return TopLevelMethod::NotYet,
+        };
+        let key = &buf[idx + 1..key_end];
+        let mut cursor = skip_ascii_ws(buf, key_end + 1);
+        if cursor >= buf.len() || buf[cursor] != b':' {
+            idx += 1;
+            continue;
+        }
+        cursor = skip_ascii_ws(buf, cursor + 1);
+        if cursor >= buf.len() || buf[cursor] != b'"' {
+            idx += 1;
+            continue;
+        }
+        let Some(value_bytes) = read_json_string_value(buf, cursor) else {
+            return TopLevelMethod::NotYet;
+        };
+        if key == KEY {
+            if value_bytes == b"tools/call" {
+                return TopLevelMethod::ToolsCall;
+            }
+            return TopLevelMethod::Other;
+        }
+        idx = cursor + 1;
+    }
+    TopLevelMethod::NotYet
+}
+
+fn scan_name_key_values(buf: &[u8]) -> NameKeyValue {
+    const KEY: &[u8] = b"name";
+    const STORE: &[u8] = b"memory_store_payload";
+    let mut idx = 0usize;
+    while idx < buf.len() {
+        if buf[idx] != b'"' {
+            idx += 1;
+            continue;
+        }
+        let key_end = match read_json_string_end(buf, idx) {
+            Some(end) => end,
+            None => return NameKeyValue::NotYet,
+        };
+        let key = &buf[idx + 1..key_end];
+        let mut cursor = skip_ascii_ws(buf, key_end + 1);
+        if cursor >= buf.len() || buf[cursor] != b':' {
+            idx += 1;
+            continue;
+        }
+        cursor = skip_ascii_ws(buf, cursor + 1);
+        if cursor >= buf.len() || buf[cursor] != b'"' {
+            idx += 1;
+            continue;
+        }
+        let Some(value_bytes) = read_json_string_value(buf, cursor) else {
+            return NameKeyValue::NotYet;
+        };
+        if key == KEY {
+            if value_bytes == STORE {
+                return NameKeyValue::StorePayload;
+            }
+            return NameKeyValue::Other;
+        }
+        idx = cursor + 1;
+    }
+    NameKeyValue::NotYet
+}
+
+fn ends_inside_json_string(buf: &[u8]) -> bool {
+    let mut in_string = false;
+    let mut escape = false;
+    for &byte in buf {
+        if in_string {
+            if escape {
+                escape = false;
+            } else if byte == b'\\' {
+                escape = true;
+            } else if byte == b'"' {
+                in_string = false;
+            }
+        } else if byte == b'"' {
+            in_string = true;
+        }
+    }
+    in_string
+}
+
+fn incomplete_store_payload_name_suffix(buf: &[u8]) -> bool {
+    const NEEDLE: &[u8] = b"\"name\":\"memory_store_payload";
+    ends_inside_json_string(buf)
+        && buf
+            .windows(NEEDLE.len())
+            .any(|window| window == NEEDLE)
+}
+
+fn stdio_line_deferred_store_payload_candidate(buf: &[u8]) -> bool {
+    match serde_json::from_slice::<Value>(buf) {
+        Ok(request) => oversized_stdio_line_permitted(&request),
+        Err(_) => !incomplete_store_payload_name_suffix(buf),
+    }
+}
+
+/// True when an in-flight extended stdio read must abort before buffering further.
+pub fn stdio_extended_read_must_abort(buf: &[u8]) -> bool {
+    if matches!(scan_top_level_method(buf), TopLevelMethod::Other) {
+        return true;
+    }
+    matches!(scan_name_key_values(buf), NameKeyValue::Other)
 }
 
 /// True when a buffered MCP stdio line may continue past the default cap.
 pub fn stdio_line_qualifies_for_payload_body(buf: &[u8]) -> bool {
-    let tools_call =
-        bytes_contains(buf, b"\"tools/call\"") || bytes_contains(buf, b"tools/call");
-    tools_call && prefix_names_memory_store_payload(buf)
+    match scan_top_level_method(buf) {
+        TopLevelMethod::Other => return false,
+        TopLevelMethod::ToolsCall => {}
+        TopLevelMethod::NotYet => {
+            if !bytes_contains(buf, b"\"tools/call\"") && !bytes_contains(buf, b"tools/call") {
+                return false;
+            }
+        }
+    }
+    match scan_name_key_values(buf) {
+        NameKeyValue::StorePayload => true,
+        NameKeyValue::Other => false,
+        NameKeyValue::NotYet => stdio_line_deferred_store_payload_candidate(buf),
+    }
 }
 
 /// After JSON parse, allow lines larger than [`MCP_STDIO_DEFAULT_LIMIT`] only for store_payload.

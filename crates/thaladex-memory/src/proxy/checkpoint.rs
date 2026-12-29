@@ -2,7 +2,7 @@
 use anyhow::{Context, Result, ensure};
 use chrono::{DateTime, Utc};
 use rustix::{
-    fs::{AtFlags, Mode, OFlags, mkdirat, open, openat, renameat, unlinkat},
+    fs::{AtFlags, Mode, OFlags, fchmod, mkdirat, open, openat, renameat, unlinkat},
     io::Errno,
 };
 use serde::{Deserialize, Serialize};
@@ -56,6 +56,7 @@ impl Directory {
             Err(err) => return Err(err.into()),
         }
         let dir = openat(&root, "proxy", flags, Mode::empty()).context("open proxy directory")?;
+        fchmod(&dir, Mode::RWXU).context("tighten proxy directory mode")?;
         Ok(Self(File::from(dir)))
     }
 
@@ -71,6 +72,7 @@ impl Directory {
             meta.is_file() && meta.nlink() == 1,
             "unsafe withdrawal checkpoint"
         );
+        fchmod(&file, Mode::RUSR | Mode::WUSR).context("tighten withdrawal checkpoint mode")?;
         ensure!(meta.len() <= MAX_BYTES, "oversized withdrawal checkpoint");
         Ok(Some(file))
     }
@@ -115,7 +117,9 @@ impl Directory {
         );
         let flags =
             OFlags::WRONLY | OFlags::CREATE | OFlags::EXCL | OFlags::NOFOLLOW | OFlags::CLOEXEC;
-        let mut file = File::from(openat(&self.0, &tmp, flags, Mode::RUSR | Mode::WUSR)?);
+        let created = openat(&self.0, &tmp, flags, Mode::RUSR | Mode::WUSR)?;
+        fchmod(&created, Mode::RUSR | Mode::WUSR).context("tighten checkpoint temp mode")?;
+        let mut file = File::from(created);
         let result = (|| -> Result<()> {
             file.write_all(&serde_json::to_vec(&doc)?)?;
             file.sync_all()?;

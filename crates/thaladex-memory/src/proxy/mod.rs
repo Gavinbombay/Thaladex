@@ -16,7 +16,7 @@ use std::{sync::Arc, time::Duration};
 use upstream::{UpstreamClient, resolve_upstream_api_key, resolve_upstream_url};
 
 pub use listener::run_listener;
-pub use session::ProxySessionState as ProxySession;
+pub use session::{offload_oversized_tool_output, ProxySessionState as ProxySession};
 
 /// Start the native Rust context proxy HTTP listener on `config.bind` (loopback only).
 pub fn run_serve_proxy(cfg: Config) -> Result<()> {
