@@ -5,9 +5,9 @@ All notable changes to Thaladex are documented in this file.
 The format is based on [Keep a Changelog](https://keepachangelog.com/en/1.1.0/),
 and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [0.7.0] - Candidate (`71f5176`, Unreleased)
+## [0.7.0] - 2026-12-29
 
-Candidate version **`0.7.0`** (`Cargo.toml` and `Cargo.lock` bumped from `1.0.0-rc.1` to `0.7.0`, zero unrelated dependency changes; `thaladex-memory --version` and `GET /health` report `0.7.0`). `v0.7.0` is **not** `v1.0.0`: `v0.8`, `v0.9`, and `v1.0` milestones remain explicitly open in [docs/ROADMAP.md](docs/ROADMAP.md) (`77` Verified, `42` Incomplete, `2` Deferred, `5` Superseded across `126` rows).
+Release version **`0.7.0`** (`71f5176`, `Cargo.toml` and `Cargo.lock` bumped from `1.0.0-rc.1` to `0.7.0`, zero unrelated dependency changes; `thaladex-memory --version` and `GET /health` report `0.7.0`). `v0.7.0` is **not** `v1.0.0`: `v0.8`, `v0.9`, and `v1.0` milestones remain explicitly open in [docs/ROADMAP.md](docs/ROADMAP.md) (`77` Verified, `42` Incomplete, `2` Deferred, `5` Superseded across `126` rows).
 
 ### Fixed (v0.7.0 Closure, Option B)
 
@@ -20,7 +20,7 @@ Candidate version **`0.7.0`** (`Cargo.toml` and `Cargo.lock` bumped from `1.0.0-
 ### Verified (v0.7.0 Binary `47a22f4f...`)
 
 - **Tests & Security**: `596` passed, `0` failed, `3` ignored (opt-in heavy/live benchmarks); `0` clippy warnings; `0` `.py` edits vs `5bd8fdc`; `MEMORY_SCHEMA_VERSION = 8`; `#![forbid(unsafe_code)]`; `crew-scan.py` `0` new findings; `LUNA_AUDIT_V070_FINAL: PASS` (`gpt-6-luna` high, `0` Critical/High/Medium/Low, `1` Info coverage note).
-- **Retrieval & Unseen `511`-item Cohort**: `108/108` CL-Bench tasks byte-identical to Cycle 10 `21d60d73`; all `65` changed QA tasks live-requalified on Echo (`36 -> 37`, `1 F->P` on `disc_rust 195a1a1b` preference, `0 P->F`). Recommended default **`rust_only` (`configs/v10-rust-only.toml`)** scored **`308/511` (`+2.74 pp`)** on unseen (`0/0` LoCoMo-94/LME-60 regressions, `199->213/357` CL-Bench-Unseen-27, `67.6 ms` CLB p50). Optional **`combined` (`configs/v10-recommended.toml`)** scored `288/511` (`-0.59 pp`: QA `+1.06/+1.67 pp`, CL-Bench `197->192`, strict `9->6`, `12x-20x` slower compile).
+- **Retrieval & Unseen `511`-item Cohort**: `108/108` CL-Bench tasks byte-identical to Cycle 10 `21d60d73`; all `65` changed QA tasks live-requalified on local dual-GPU RTX 3060 (`36 -> 37`, `1 F->P` on `disc_rust 195a1a1b` preference, `0 P->F`). Recommended default **`rust_only` (`configs/v10-rust-only.toml`)** scored **`308/511` (`+2.74 pp`)** on unseen (`0/0` LoCoMo-94/LME-60 regressions, `199->213/357` CL-Bench-Unseen-27, `67.6 ms` CLB p50). Optional **`combined` (`configs/v10-recommended.toml`)** scored `288/511` (`-0.59 pp`: QA `+1.06/+1.67 pp`, CL-Bench `197->192`, strict `9->6`, `12x-20x` slower compile).
 - **Persistent-Agent Regressions**: `Q08` `0/2 -> 2/2 PASS` (`Q11-NC`/`Q12-NC` `2/2`, `NC_OK: True`); `P01` `5/5 PASS` (`1` `expand_span` recovery); `Temporal v2` `20/20 PASS` (`T01..T06-NC`, `NC_OK: True`).
 - **5-Trial Proxy Concurrency Reconciliation**: `>= 1000 ms` SYN-retransmit tail events: Rust `0`, Python `5` (`ThreadingHTTPServer` `request_queue_size=5`). Median (min..max): cold start `11.18 (10.58..12.31)` vs `134.47 (86.89..149.15) ms`; steady/peak RSS `11.79/18.86` vs `50.80/65.47 MiB`; SSE TTFT p50 `0.99 (0.60..1.31)` vs `11.04 (10.72..11.82) ms`; withdrawal `1.04 (0.65..2.44)` vs `3.76 (2.17..5.50) ms`; `c16` `1,860.04` vs `474.09 (14.85..1,153.09) RPS`; `c32` `1,418.73 (1,399.35..1,806.99)` vs `31.50 (25.94..1,620.47) RPS`.
 - **DX, Upgrade & Contracts**: `v0.6.0 -> v0.7.0` populated upgrade `ok: true`, `10/10` configs parse, `VACUUM INTO` SHA parity (`a52cbc82...`), `SIGTERM` WAL `0`, `SIGKILL` integrity `ok`, `23` MCP tools, `/health` returns only `mode, ok, uptime, version` (`"0.7.0"`), `/v1/proxy/status` `401/401/200`.
@@ -52,7 +52,7 @@ Candidate version **`0.7.0`** (`Cargo.toml` and `Cargo.lock` bumped from `1.0.0-
 - **RC.1 competitive shootout slot**: Pending locked post-RC reproduction per `docs/COMPETITIVE-BENCHMARK-PLAN.md` (no new unmeasured headline deltas claimed here).
 - **Carried v0.6.0 qualification facts** (unchanged for schema v8): LoCoMo `62/93` (`66.67%`), LongMemEval `36/60` (`60.00%`), CL-Bench 27 `288/376` (`76.60%`, `-13.76%` reader tokens vs `v0.5.1` on the combined profile) per `[0.6.0]`.
 
-### Cycle 9 Final Qualification Summary (`d15bca8`, binary `bea490fecb...`, awaiting release approval)
+### Cycle 9 Final Qualification Summary (`d15bca8`, binary `bea490fecb...`, historical Cycle 9 control)
 
 - **Security (`LUNA_AUDIT_V10_FINAL: PASS`)**: Moved `tombstone_epoch` and `store_gen` off public `GET /health` to authenticated loopback `GET /v1/proxy/status` (Critical `0`, High `0`, Medium `0`, Low `0`, Info `0`).
 - **Native Rust proxy vs legacy Python (historical C9 single-trial superseded by v0.7.0 5-trial reconciliation above)**: Single-trial C9 bursts hit Python's `request_queue_size=5` SYN-retransmit timer (`1025-1854 ms` tails). Use the v0.7.0 5-trial medians and ranges above for all performance claims. Legacy Python retained only as deprecated historical archive outside production packaging.

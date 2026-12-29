@@ -1,21 +1,21 @@
-<svg xmlns="http://www.w3.org/2000/svg" width="268" height="20" role="img" aria-label="security audit: 0 confirmed | 4-wave v0.6.0">
-  <title>Cloudflare 4-Wave Security Audit: 0 confirmed, 1 deployment-mitigated needs_validation, v0.6.0</title>
+<svg xmlns="http://www.w3.org/2000/svg" width="248" height="20" role="img" aria-label="security audit: 0 C/H/M/L | v0.7.0 audit">
+  <title>Security Audit Re-Qualification: 0 Critical/High/Medium/Low, 1 Info note, v0.7.0</title>
   <linearGradient id="b" x2="0" y2="100%">
     <stop offset="0" stop-color="#bbb" stop-opacity=".1"/>
     <stop offset="1" stop-opacity=".1"/>
   </linearGradient>
   <mask id="a">
-    <rect width="268" height="20" rx="3" fill="#fff"/>
+    <rect width="248" height="20" rx="3" fill="#fff"/>
   </mask>
   <g mask="url(#a)">
     <path fill="#555" d="M0 0h88v20H0z"/>
-    <path fill="#25615a" d="M88 0h180v20H88z"/>
-    <path fill="url(#b)" d="M0 0h268v20H0z"/>
+    <path fill="#25615a" d="M88 0h160v20H88z"/>
+    <path fill="url(#b)" d="M0 0h248v20H0z"/>
   </g>
   <g fill="#fff" text-anchor="middle" font-family="DejaVu Sans,Verdana,Geneva,sans-serif" font-size="11">
     <text x="44" y="15" fill="#010101" fill-opacity=".3">security audit</text>
     <text x="44" y="14">security audit</text>
-    <text x="178" y="15" fill="#010101" fill-opacity=".3">0 confirmed | 4-wave v0.6.0</text>
-    <text x="178" y="14">0 confirmed | 4-wave v0.6.0</text>
+    <text x="168" y="15" fill="#010101" fill-opacity=".3">0 C/H/M/L | v0.7.0 audit</text>
+    <text x="168" y="14">0 C/H/M/L | v0.7.0 audit</text>
   </g>
 </svg>

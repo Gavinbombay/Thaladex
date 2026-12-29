@@ -529,9 +529,9 @@ Same LoCoMo (`conv-26`, 93 QA including 20 Cat 5 Adversarial) and LongMemEval (`
 ## 2.0-v1.0 Cycle 9 Qualification Summary (`d15bca8`, binary `bea490fecb...`)
 
 Candidate binary for all Cycle 9 lanes: `release/v1.0.0-candidate` (`d15bca8`, SHA-256 `bea490fecb34fa94417c700e4c8ab2a32558c0ffc3dc8484e5f840c3293b58da`). Per-lane baseline and model matrix (local-only execution, `$0.00` cloud spend asserted with no external billing ledger attached):
-- `C9-L1` & `Q08`: frozen `v0.6.0` (`10a1b2f7cc11`) vs `bea490fecb`, Echo `qwen3-30b-instruct-q4km` reader & judge (`seed=42`, `temp=0.0`, Empty-KV double-erase).
-- `P01`: `c6_cand` (`a6ec264a`) vs `bea490fecb`, Echo `qwen3-30b-instruct-q4km`.
-- `32K` `N02` & `V02`: `c6_cand` (`a6ec264a`) vs `bea490fecb`, Echo `qwen3-30b-instruct-iq2xxs` at `ctx_size=32768`.
+- `C9-L1` & `Q08`: frozen `v0.6.0` (`10a1b2f7cc11`) vs `bea490fecb`, local RTX 3060 `qwen3-30b-instruct-q4km` reader & judge (`seed=42`, `temp=0.0`, Empty-KV double-erase).
+- `P01`: `c6_cand` (`a6ec264a`) vs `bea490fecb`, local RTX 3060 `qwen3-30b-instruct-q4km`.
+- `32K` `N02` & `V02`: `c6_cand` (`a6ec264a`) vs `bea490fecb`, local RTX 3060 `qwen3-30b-instruct-iq2xxs` at `ctx_size=32768`.
 - `C9-L2`: `Qwen3-8B` (`Q8_0`, `Q4_K_M`) and `Qwen3-30B-A3B` (`UD-IQ2_XXS`, `Q4_K_M`) answering models, pinned `qwen3-30b-instruct-q4km` judge.
 - `C9-L3`: native Rust proxy (`bea490fecb`) vs legacy Python proxy with benchmark-only authenticated withdrawal adapter.
 
@@ -564,7 +564,7 @@ The C9 single-trial concurrency spike (`15.59 / 17.25 RPS` on Python) was caused
 - `P01` (`PARTIAL_RUN`, `c6_cand` `a6ec264a` vs `bea490fecb`, 1-scenario slice): `C6` `1/5` (`6` calls, `30,759` tok) -> `v1.0` `5/5` (`3` calls, `14,777` tok, `-52.0%` tokens, `4` `ENGINE_ATTRIBUTABLE` `F->P` flips; summary rollup reports `REGRESSION_OR_OVERCAUTION` / `NC_OK is false` / `ENGINE_REGRESSION` because NCs were omitted).
 - `N02` (`PARTIAL_RUN`, `32K`, `UD-IQ2_XXS`, `a6ec264a` vs `bea490fecb`, 1-scenario slice): `C6` `0/4` (`94,389` tok, `err=1`) -> `v1.0` `2/4` (`26,203` tok, `err=0`, `-72.2%` tokens, `memory_expand_span` called twice on chunks 5 and 8, `2` `ENGINE_ATTRIBUTABLE` `F->P` flips; summary rollup reports `REGRESSION_OR_OVERCAUTION` / `NC_OK is false` / `ENGINE_REGRESSION` because NCs were omitted). `V02` baseline overflowed `32K` at `39,354` tokens.
 
-## 2.0-v0.7 Thaladex v0.7.0 Candidate Benchmarks (`71f5176`, binary `47a22f4f...`)
+## 2.0-v0.7 Thaladex v0.7.0 Benchmarks (`71f5176`, binary `47a22f4f...`)
 
 Candidate: `release/v0.7.0-candidate` @ `71f5176eb081480753952a08f61649f757b71753`, `thaladex-memory 0.7.0` (`47a22f4fc2cc45491bf22941e0d420d2c76374a05bc631291c95fa51efa5e11e`), `596` passed / `0` failed / `3` ignored (`integration.rs:481`, `v03_disk_ann.rs:840`, `ann.rs:1590`).
 
@@ -577,11 +577,11 @@ Unseen `511`-item held-out cohort (`FREEZE_MANIFEST_C10_UNSEEN.json` SHA-256 `8f
 | **`rust_only` (Default)** | 53->53 (0.00pp, 0/0, p=1.0) | 42->42 (0.00pp, 0/0, p=1.0) | **199->213 (+3.92pp, 29/15, 0.0488 / 0.2403)** | 8->8 (3/3) | **294->308 (+2.74pp)** | 102.7 / 81.8 / 67.6 ms |
 | `combined` (Optional) | 53->54 (+1.06pp, 3/2, p=1.0) | 41->42 (+1.67pp, 2/1, p=1.0) | 197->192 (-1.40pp, 16/21, 0.5114 / 1.0) | 9->6 (0/3) | 291->288 (-0.59pp) | 396.9 / 954.4 / 1328.6 ms |
 
-- **v0.7.0 authority-fix requalification vs Cycle 10 (`21d60d73`)**: `108/108` CL-Bench tasks byte-identical across discovery and unseen suites. All `65` changed QA tasks were live-requalified on Echo (`36 -> 37`, `1 F->P` on `disc_rust 195a1a1b` preference, `0 P->F`, `p=1.0`).
+- **v0.7.0 authority-fix requalification vs Cycle 10 (`21d60d73`)**: `108/108` CL-Bench tasks byte-identical across discovery and unseen suites. All `65` changed QA tasks were live-requalified on local dual-GPU RTX 3060 (`36 -> 37`, `1 F->P` on `disc_rust 195a1a1b` preference, `0 P->F`, `p=1.0`).
 - **Effective v0.7.0 discovery totals** (vs C9 Control `bea490fecb`): `disc_rust` (`rc=32`) `378/529` (`LOC 60/93`, `LME 36/60`, `CLB 282/376`, strict `11/27`, clustered `p=0.2992`); `disc_comb_rc60` (`rc=60`) `373/529` (`LOC 64/93`, `LME 35/60`, `CLB 274/376`, strict `11/27`, clustered `p=0.9497`).
 - **Statistical & ceiling honesty**: Task-clustered CL-Bench permutation p-values remain `>= 0.2196` due to `N=27` task clusters (`30ca87d9` Chunk `19` = `34` rubrics; `5b42dfa1` = `35` rubrics). On Cycle 9 combined oracle diagnostics, `41/56` (`73.2%`) failures remained unsolved even with exact oracle evidence under `qwen3-30b-instruct-q4km` + `96`-tok cap.
 
-### B. Persistent-Agent Capabilities (Exact `v0.7.0` Binary `47a22f4f...` on Echo)
+### B. Persistent-Agent Capabilities (Exact `v0.7.0` Binary `47a22f4f...` on Local RTX 3060)
 
 - **`Q08` supersession**: `v0.6.0` `0/2` -> `v0.7.0` **`2/2` (PASS, `1` call)**; `Q11-NC` / `Q12-NC` **`2/2`, `2/2` (`NC_OK: True`)**.
 - **`P01` targeted cold-memory recovery**: **`5/5` (PASS, `3` calls, `1` `expand_span` recovery)** (note: subset omits `P05-NC`/`P06-NC`).

@@ -4,14 +4,14 @@
 
 [![License: Apache License 2.0](docs/badges/license.svg)](LICENSE)
 [![Build: Rust forbid(unsafe_code)](docs/badges/build.svg)](#quickstart)
-[![Security audit: 0 confirmed, 4-wave v0.6.0](docs/badges/security-audit.svg)](AUDIT.md)
+[![Security audit: 0 C/H/M/L, v0.7.0](docs/badges/security-audit.svg)](AUDIT.md)
 
-![Thaladex v0.6.0: Your context window is not your memory](docs/assets/thaladex-v06-release.png)
+![Thaladex v0.7.0: Your context window is not your memory](docs/assets/thaladex-v07-release.png)
 
-**Thaladex is a portable, single-binary, `#![forbid(unsafe_code)]` Rust memory engine (`v0.6.0`) built to make the AI resources you already have go further, without demanding bigger context windows, bigger GPUs, or extra LLM calls.** Its core memory engine requires `0 B` GPU VRAM (running locally on CPU or Intel NPU/iGPU; optional inference backends vary), delivers `0.224 ms` p50 compiled-context cache hits (`2.34 ms` warm p50 ANN at `1M` vectors), and works with both local models and MCP clients including Claude, Gemini, Codex, Cursor, and OpenCode. It combines Markdown/code vault indexing with SQLite-backed episodic and bi-temporal factual memory, hybrid lexical/vector retrieval with selective Stage-2 reranking (upgraded pure-Rust heuristic + companion [Cadence v2.0](https://github.com/Gavinbombay/Cadence)), multi-hop graph expansion, a token-budget context compiler, a tamper-evident SHA-256 audit ledger, and an embedded zero-CDN web explorer.
+**Thaladex is a portable, single-binary, `#![forbid(unsafe_code)]` Rust memory engine (`v0.7.0`) built to make the AI resources you already have go further, without demanding bigger context windows, bigger GPUs, or extra LLM calls.** Its core memory engine requires `0 B` GPU VRAM (running locally on CPU or Intel NPU/iGPU; optional inference backends vary), delivers `0.224 ms` p50 compiled-context cache hits (`2.34 ms` warm p50 ANN at `1M` vectors), and works with both local models and MCP clients including Claude, Gemini, Codex, Cursor, and OpenCode. It combines Markdown/code vault indexing with SQLite-backed episodic and bi-temporal factual memory, hybrid lexical/vector retrieval with selective Stage-2 reranking (upgraded pure-Rust heuristic + companion [Cadence v2.0](https://github.com/Gavinbombay/Cadence)), multi-hop graph expansion, a token-budget context compiler, a tamper-evident SHA-256 audit ledger, and an embedded zero-CDN web explorer.
 
 
-> **v0.7.0 Candidate Status (`71f5176`):** Qualified release candidate (`thaladex-memory 0.7.0`, binary `47a22f4f...`, `596` passed / `0` failed / `3` ignored, `LUNA_AUDIT_V070_FINAL: PASS` 0/0/0/0, native Rust `rust_only` recommended default, zero Python runtime deps, `MEMORY_SCHEMA_VERSION = 8`). Not `v1.0.0`: see the revised 126-row roadmap (`v0.7 -> v0.8 -> v0.9 -> v1.0`) in [docs/ROADMAP.md](docs/ROADMAP.md), plus [CHANGELOG.md](CHANGELOG.md) and [BENCHMARKS.md](BENCHMARKS.md). Awaiting explicit operator approval to merge/tag.
+> **v0.7.0 Release (`71f5176`):** `thaladex-memory 0.7.0` ships a native Rust recommended default (`configs/v10-rust-only.toml`), zero mandatory Python runtime dependencies (`serve-proxy`), corpus-local BM25 (`OPP-12`), structured-role hard authority (`eligibility.rs`), `596` passed / `0` failed / `3` ignored tests, `MEMORY_SCHEMA_VERSION = 8`, and `0` C/H/M/L findings in the `v0.7.0` security re-audit. This release is **not** `v1.0.0`: `42` tracked commitments remain open across `v0.8`, `v0.9`, and `v1.0` in [docs/ROADMAP.md](docs/ROADMAP.md). See [CHANGELOG.md](CHANGELOG.md) and [BENCHMARKS.md](BENCHMARKS.md).
 
 ### 3-Command Quickstart
 
@@ -40,7 +40,7 @@ Add to Claude Code, Cursor, Codex, or OpenCode MCP config:
 
 Thaladex is **NPU-first and zero-GPU-VRAM by design**: its reference memory path runs both embeddings and [Cadence v2.0](https://github.com/Gavinbombay/Cadence) cross-encoder reranking on an Intel NPU 3720, so 100% of your discrete GPU VRAM stays free for the LLM. Don't have an NPU? It remains hardware-agnostic: point it at any OpenAI-compatible `/v1/embeddings` and `/v1/rerank` endpoint on your iGPU or CPU (Diffuser, Ollama, llama.cpp, vLLM, OpenVINO, or cloud providers), and it degrades gracefully to built-in SQLite FTS5 BM25 lexical search when those backends are offline or unconfigured.
 
-[For AI agents](#for-ai-agents) · [What's new in v0.6.0](#whats-new-in-v060) · [Road to v1.0](#road-to-v10) · [Capabilities & limitations](#capabilities-and-current-limitations) · [Architecture](#architecture) · [Benchmarks](BENCHMARKS.md) · [Quickstart](#quickstart) · [Design](DESIGN.md) · [Security notes](docs/SECURITY.md) · [Security audit](AUDIT.md)
+[For AI agents](#for-ai-agents) · [What's new in v0.7.0](#whats-new-in-v070) · [Road to v1.0](#road-to-v10) · [Capabilities & limitations](#capabilities-and-current-limitations) · [Architecture](#architecture) · [Benchmarks](BENCHMARKS.md) · [Quickstart](#quickstart) · [Design](DESIGN.md) · [Security notes](docs/SECURITY.md) · [Security audit](AUDIT.md)
 
 ## Why Thaladex exists
 
@@ -49,6 +49,18 @@ Thaladex targets recurring failure modes in local agent memory setups:
 2. **Temporal Overwrites & Drift**: Mutating facts in place erases historical context and hides contradictions. Thaladex tracks bi-temporal validity windows (`valid_from`, `valid_until`, `ingested_at`, `supersedes_fact_id`) with point-in-time `as_of` queries and automated contradiction consolidation.
 3. **Lexical Erasure**: Pure vector pipelines with hard cosine cutoffs frequently drop exact identifiers such as UUIDs, commit SHAs, kernel flags, and error codes. Thaladex fuses SQLite FTS5 BM25 and cosine similarity via Reciprocal Rank Fusion (`k=60`) with no hard cosine floor.
 4. **VRAM Contention**: Memory stacks that run embedders and rerankers on the same discrete GPU as the LLM shrink the context and model size you can afford. Thaladex keeps its accelerated path on the NPU and iGPU.
+
+## What's new in v0.7.0
+
+`v0.7.0` establishes a pure-Rust production runtime with zero mandatory Python dependencies, strengthens corpus isolation and hard role-authority provenance, and documents an honest four-stage roadmap (`v0.7 -> v0.8 -> v0.9 -> v1.0`) rather than prematurely calling the engine `v1.0.0`.
+
+### Highlights in `v0.7.0`
+
+1. **Native Rust default (`rust_only`) + corpus-local BM25 (`OPP-12`) + hard role authority (`eligibility.rs`):** On a zero-overlap unseen `511`-item holdout (`LoCoMo conv-43` `94` QA, `LongMemEval-Unseen-60`, `CL-Bench-Unseen-27` `357` rubrics), recommended default `configs/v10-rust-only.toml` improved **`294 -> 308/511` (`+2.74 pp`)** with **`0/0` QA regressions** and gains across all three CL-Bench categories (`199 -> 213/357`, `+3.92 pp`, `67.6 ms` CLB p50). Optional Combined/Cadence (`configs/v10-recommended.toml`) remains available for QA-focused setups (`LoCoMo-94` `53->54`, `LME-60` `41->42`), with its CL-Bench trade-offs disclosed honestly (`197->192`, strict `9->6`, `12x-20x` slower compile). Hard `UserAuthored` and `AssistantAuthored` eligibility checks now strictly require structured `episodes.role` provenance (`resolve_structured_role`), limiting inline speaker labels to display and soft tie-breaking.
+2. **Native Rust `serve-proxy` (`0` Python production runtime deps):** Reconciled across 5 independent trials with equal authenticated HTTP `200`/`401` withdrawal during a `2 s` upstream stall. `>= 1000 ms` SYN-retransmit tail events: **Rust `0`, Python `5`** (Python stdlib `ThreadingHTTPServer` inherits `request_queue_size = 5`). Median comparisons: cold start `11.18 ms` vs `134.47 ms`, steady RSS **`11.79` vs `50.80 MiB`** (`peak 18.86` vs `65.47 MiB`), SSE TTFT p50 **`0.99` vs `11.04 ms`**, withdrawal `1.04` vs `3.76 ms`, and `c32` throughput **`1,418.73` vs `31.50 RPS`** (`p95 18.40 ms` vs `1,013.92 ms`).
+3. **Fixed `12 GB` VRAM efficiency (`Qwen3-8B`, `n = 24` stratified QA):** Bounded context compilation lets higher-precision weights fit in `12 GB` VRAM without touching GPU attention kernels: `Q8_0` raw `32K` failed to allocate; `Q4_K_M` raw `16K` scored `9/24` (`6,820.8 ms` prefill, `5.46 Wh`); `Q4_K_M` + Thaladex `4K` scored `12/24` (`1,411.4 ms`, `1.47 Wh`); and **`Q8_0` + Thaladex `4K` fit in `8,492 MiB` and scored `13/24` (`1,296.6 ms`, `5.3x` faster prefill, `1.55 Wh`)**. *Note:* `n = 24` is a compact hardware-fit demonstration, and no physical KV-cache compression is claimed.
+4. **Persistent-agent qualification on the exact `v0.7.0` binary (`47a22f4f`):** `Q08` supersession improved from `v0.6.0` `0/2` to **`2/2` (`1` call)** with `Q11-NC` / `Q12-NC` **`2/2`** (`NC_OK: True`); `P01` targeted cold-memory recovery via `memory_expand_span` passed **`5/5`** (`3` calls, `1` expand); and `Temporal v2` passed **`20/20`** across all `6` scenarios (`NC_OK: True`).
+5. **Security, contracts & durability:** **`596` passed, `0` failed, `3` ignored** (opt-in heavy/live benchmarks); `clippy --all-targets -- -D warnings` clean; `0` `.py` production edits; `MEMORY_SCHEMA_VERSION = 8`; `#![forbid(unsafe_code)]`; `23` MCP tools; `/health` reports only `mode`, `ok`, `uptime`, and `version` (`"0.7.0"`); `VACUUM INTO` backup/restore SHA-256 parity; `SIGTERM` WAL `0` bytes; `SIGKILL` integrity `ok`; and `LUNA_AUDIT_V070_FINAL: PASS` (`0` Critical, `0` High, `0` Medium, `0` Low, `1` Info coverage note).
 
 ## What's new in v0.6.0
 
@@ -331,7 +343,7 @@ See [BENCHMARKS.md](BENCHMARKS.md) and [`benchmarks/external/README.md`](benchma
 
 Thaladex enforces `#![forbid(unsafe_code)]` across the workspace, validates upstream embedding/rerank URLs against loopback/allowlist rules, blocks cloud metadata endpoints, enforces pre-write secret redaction, hash-chains every new audit record, and applies strict CSP/framing headers to embedded UI routes. GitHub Actions CI runs `cargo check`, `cargo clippy -D warnings`, `cargo test`, an unsafe-code guard, and an em/en dash style check, and benchmark script syntax checks on pushes to `main` and on pull requests.
 
-See [AUDIT.md](AUDIT.md) for the v0.6.0 4-wave Cloudflare Security Audit (0 confirmed vulnerabilities, 1 deployment-mitigated `needs_validation` note) and prior release audit trail. See [docs/SECURITY.md](docs/SECURITY.md) for vulnerability disclosure procedures.
+See [AUDIT.md](AUDIT.md) for the v0.7.0 security closure (`0` Critical/High/Medium/Low, `1` Info note), the v0.6.0 4-wave Cloudflare Security Audit (`0` confirmed vulnerabilities, `1` deployment-mitigated `needs_validation` note), and the prior release audit trail. See [docs/SECURITY.md](docs/SECURITY.md) for vulnerability disclosure procedures.
 
 ## Road to v1.0
 
@@ -343,8 +355,7 @@ Thaladex follows a four-stage path (`v0.7 -> v0.8 -> v0.9 -> v1.0`, see [docs/RO
 | **`v0.4.0`** | Shipped | Cadence v2.0 NPU 4-bucket reranking, fixed `12 GB` GPU VRAM proof, long-query recall hardening, zero-compile release packaging |
 | **`v0.5.0`** | **Shipped (2026-12-12)** | Subtractive audit, schema v8 + `0.224 ms` compile LRU cache, selective Cadence margin gating (`-23.5%` calls), upgraded pure-Rust reranker, table-aware chunking, packaged context proxy (`24/32` held-out RTX 3060 coding, `0` overflows), `98.7%` 120-session replay token reduction, persistence chaos + live-verified `v0.4.0` rollback |
 | **`v0.6.0`** | **Shipped (2026-12-22)** | Combined default (`cand_margin015`), `+10.71%` LoCoMo / `+20.00%` LongMemEval / `+4.35%` CL-Bench 27 (`-13.76%` tokens vs `v0.5.1`), `16/16` live local RTX 3060 / dual-GPU OpenCode/LMX finalizers (`0` overflows), durable `source_ref_tombstones` (`409`), 7 security patches, 4-wave Cloudflare audit (`0` confirmed), hardened systemd packaging, and refreshed scientific-instrumentation release visuals |
-| **`v0.7.0`** | Next | Multi-message chronological event-date resolution, broader unseen generalization evaluation, `dirfd` + `O_NOFOLLOW` checkpoint locking, and duplicate-header rejection in `thaladex_proxy.py` |
-| **`v0.7.0`** | Qualified RC (`71f5176`) | Corpus-local BM25 (`OPP-12`), structured-role hard authority (`eligibility.rs`), unseen `511`-item holdout (`rust_only` `308/511`), 5-trial proxy reconciliation, native Rust default |
+| **`v0.7.0`** | **Shipped (2026-12-29)** | Corpus-local BM25 (`OPP-12`), structured-role hard authority (`eligibility.rs`), unseen `511`-item holdout (`rust_only` `308/511`), 5-trial proxy reconciliation, native Rust default (`0` Python runtime deps), `LUNA_AUDIT_V070_FINAL: PASS` (`0` C/H/M/L) |
 | **`v0.8.x`** | Open (`23` rows) | Memory intelligence & substantive architectural completion (role/structural scoring, additive `OPP-10` PPR, `OPP-11..18/21`, durable prefs, NOD A/B/C, HorizonKV A/B/C) |
 | **`v0.9.x`** | Open (`17` rows) | Remaining architecture closure, scalability, competitive benchmarking, interoperability, sustained validation, `.tseg` format freeze |
 | **`v1.0.0`** | Target (`2` rows: `125`, `126`) | Simplification, redundancy reduction, stability, documentation, final security & confidence qualification |

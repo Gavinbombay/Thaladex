@@ -1,5 +1,16 @@
 # Security Audit Summary (Thaladex)
 
+## v0.7.0 Security Closure & Authority Hardening (2026-12-29, Code Commit `71f5176`)
+
+- **Base -> Release Code:** `cbba612ea085d872a04dbf3e3a9d13e1d78419fd` -> `71f5176eb081480753952a08f61649f757b71753` (version `0.7.0`).
+- **Release Binary SHA-256:** `47a22f4fc2cc45491bf22941e0d420d2c76374a05bc631291c95fa51efa5e11e`.
+- **Finding Resolved (`eligibility.rs:443`, Cycle 10 Luna Low):** Added `resolve_structured_role(source_role: Option<&str>) -> EffectiveRole` in `crates/thaladex-memory/src/eligibility.rs`. Hard `RoleCondition::{UserAuthored, AssistantAuthored}` verification now strictly requires structured `episodes.role` provenance (`user`/`human` or `assistant`/`ai`/`model`). Inline speaker labels (`User:`, `Human:`, `Assistant:`, `AI:`) remain strictly limited to `SelectedItem.inferred_role` display and soft `1.12x` preference tie-breaking when `episodes.role` is absent, and never override structured roles.
+- **Regression Tests:** `crates/thaladex-memory/tests/v070_role_authority_hardening.rs` (`5/5 PASS`: `adv1`, `adv2`, `adv3`, `legit1`, `legit2`). Full workspace suite: `596` passed, `0` failed, `3` ignored opt-in heavy/live benchmarks; `clippy --all-targets -- -D warnings` clean; `#![forbid(unsafe_code)]`; `MEMORY_SCHEMA_VERSION = 8`.
+- **Independent Audits:**
+  - **Security Re-Audit (`gpt-6-luna`, `reasoning effort: high` verified):** **`LUNA_AUDIT_V070_FINAL: PASS`** (`0` Critical, `0` High, `0` Medium, `0` Low, `1` Info coverage note: empty structured roles and inline `Human:`/`AI:` variants are handled in `resolve_structured_role` but not directly asserted in `v070_role_authority_hardening.rs`).
+  - **Hygiene Scan (`crew-scan.py` on clean `git archive`):** `c10=128`, `v070=128`, `NEW=[]`, `namegrep hits: 0`.
+  - **Independent Evidence Audit (`grok-4.7` medium):** **`GROK_AUDIT_V070_FINAL: PASS`** (verified SHAs, counts, arithmetic, 126-row roadmap, launch docs, and charts).
+
 ## v0.6.0 Security Hardening & 4-Wave Cloudflare Security Audit (2026-12-22, RC `46d49e1`)
 
 - **Base -> Hardened RC:** `b7c6748047a00e354c4085fbf60e908219b93b6a` -> `46d49e1bc09426d45d34b2cee65160bb5637f4fa` (`8 files changed, 1117 insertions(+), 24 deletions(-)`).
