@@ -70,6 +70,21 @@ pub struct PartialSourceSpan {
     pub container_kind: String,
     pub retrieved_spans: usize,
     pub total_spans: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub layer: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub corpus: Option<String>,
+}
+
+pub(crate) fn partial_source_call_key(
+    layer: Option<&str>,
+    corpus: Option<&str>,
+    container_id: &str,
+) -> String {
+    match (layer, corpus) {
+        (Some(layer), Some(corpus)) => format!("{layer}\u{1e}{corpus}\u{1e}{container_id}"),
+        _ => container_id.to_string(),
+    }
 }
 
 /// Keep public container IDs stable and retain the scoped call only until
@@ -199,14 +214,20 @@ impl CompletenessReport {
             self.excluded_count = self.exclusion_reasons.len();
         }
 
-        // Deduplicate partial_containers by (container_kind, container_id), keeping minimal ratio.
-        let mut by_key: BTreeMap<(String, String), PartialSourceSpan> = BTreeMap::new();
+        // Deduplicate partial_containers by scoped key, keeping minimal ratio.
+        let mut by_key: BTreeMap<(String, String, Option<String>, Option<String>), PartialSourceSpan> =
+            BTreeMap::new();
         for span in self.partial_containers.drain(..) {
             let min_spans = if is_cold_payload_partial(&span) { 1 } else { 2 };
             if span.total_spans < min_spans || span.retrieved_spans >= span.total_spans {
                 continue;
             }
-            let key = (span.container_kind.clone(), span.container_id.clone());
+            let key = (
+                span.container_kind.clone(),
+                span.container_id.clone(),
+                span.layer.clone(),
+                span.corpus.clone(),
+            );
             match by_key.get_mut(&key) {
                 Some(existing) => {
                     existing.retrieved_spans = existing.retrieved_spans.min(span.retrieved_spans);
@@ -567,10 +588,25 @@ pub(crate) fn apply_scoped_recovery_hints(
             .find(|p| is_cold_payload_partial(p))
     {
         let max_pos = p.total_spans.saturating_sub(1);
+        let call_key = partial_source_call_key(
+            p.layer.as_deref(),
+            p.corpus.as_deref(),
+            &p.container_id,
+        );
         if let Some(call) = source_calls
-            .get(&p.container_id)
+            .get(&call_key)
+            .or_else(|| source_calls.get(&p.container_id))
             .cloned()
-            .or_else(|| span_call(&p.container_id, 0, 0, None))
+            .or_else(|| {
+                span_call(
+                    &p.container_id,
+                    0,
+                    0,
+                    p.layer
+                        .as_deref()
+                        .zip(p.corpus.as_deref()),
+                )
+            })
         {
             report.recovery_hint = Some(format!(
                 "Cold payload stub only; valid chunk_start is 0..{max_pos} (chunk indices are NOT line numbers). Pick only the needed chunk range from the Chunk index, e.g. {call}."
@@ -582,14 +618,27 @@ pub(crate) fn apply_scoped_recovery_hints(
         && let Some(call) = report.partial_containers.iter()
             .filter(|p| p.container_kind == "source_ref")
             .find_map(|p| {
-                if let Some(call) = source_calls.get(&p.container_id) {
+                let call_key = partial_source_call_key(
+                    p.layer.as_deref(),
+                    p.corpus.as_deref(),
+                    &p.container_id,
+                );
+                if let Some(call) = source_calls
+                    .get(&call_key)
+                    .or_else(|| source_calls.get(&p.container_id))
+                {
                     return Some(call.clone());
                 }
                 // Direct callers can supply the source reference as the ID.
                 if p.container_id.starts_with("source_episode_group:") {
                     return None;
                 }
-                span_call(&p.container_id, 0, p.total_spans.saturating_sub(1) as i64, None)
+                span_call(
+                    &p.container_id,
+                    0,
+                    p.total_spans.saturating_sub(1) as i64,
+                    p.layer.as_deref().zip(p.corpus.as_deref()),
+                )
             })
     {
         hint.push_str(&format!(" Retrieve omitted chunks with {call}."));
@@ -788,6 +837,8 @@ where
                 container_kind: "aggregate_series".to_string(),
                 retrieved_spans: 1,
                 total_spans: 2,
+                layer: None,
+                corpus: None,
             });
         }
         let frames = extract_chunk_frames(text);
@@ -885,6 +936,8 @@ where
                     container_kind: "chunked_fact_series".to_string(),
                     retrieved_spans: covered.max(1),
                     total_spans: total_n,
+                    layer: None,
+                    corpus: None,
                 });
             }
         }

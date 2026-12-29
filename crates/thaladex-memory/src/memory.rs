@@ -64,6 +64,52 @@ pub const MAX_SPAN_CHUNKS: usize = 32;
 pub const MAX_SPAN_CHARS: usize = 65_536;
 pub const MAX_SOURCE_REF_CHARS: usize = 512;
 
+/// Stable identity for an open `memory_layers.sqlite` file (device + inode on Unix).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub struct DbFileIdentity {
+    pub dev: u64,
+    pub ino: u64,
+}
+
+impl DbFileIdentity {
+    pub fn from_path(path: &Path) -> Self {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::MetadataExt;
+            std::fs::metadata(path)
+                .map(|m| Self {
+                    dev: m.dev(),
+                    ino: m.ino(),
+                })
+                .unwrap_or_default()
+        }
+        #[cfg(not(unix))]
+        {
+            let _ = path;
+            Self::default()
+        }
+    }
+
+    pub fn is_live(self) -> bool {
+        self.ino != 0
+    }
+}
+
+/// Episode rows excluded from default FTS retrieval when withdrawn out-of-band.
+macro_rules! episode_retrieval_filters {
+    () => {
+        "
+                       AND NOT EXISTS(SELECT 1 FROM v06_sources s WHERE s.episode_id = e.id AND s.withdrawn = 1)
+                       AND NOT EXISTS(SELECT 1 FROM payload_blobs pb WHERE pb.pointer_episode_id = e.id AND pb.withdrawn = 1)
+                       AND NOT EXISTS(
+                         SELECT 1 FROM source_ref_tombstones t
+                         WHERE e.source_ref IS NOT NULL AND TRIM(e.source_ref) != ''
+                           AND t.source_ref = TRIM(e.source_ref)
+                           AND (t.scope_layer = '' OR t.scope_layer = e.layer)
+                           AND (t.scope_corpus = '' OR t.scope_corpus = e.corpus))"
+    };
+}
+
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(deny_unknown_fields)]
 pub struct ExpandSpanRequest {
@@ -2329,7 +2375,7 @@ pub struct MemoryStore {
     max_payload_bytes: usize,
     conn: PooledConn,
     db_path: PathBuf,
-    db_ino: u64,
+    db_identity: DbFileIdentity,
 }
 
 impl MemoryStore {
@@ -2592,7 +2638,10 @@ impl Drop for MemoryStore {
         let Some(conn) = self.conn.0.take() else {
             return;
         };
-        if self.db_ino != 0 && conn.is_autocommit() && Self::path_inode(&self.db_path) == self.db_ino {
+        let live = self.db_identity.is_live()
+            && conn.is_autocommit()
+            && Self::path_identity(&self.db_path) == self.db_identity;
+        if live {
             let mut pool = Self::conn_pool()
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner);
@@ -2600,7 +2649,9 @@ impl Drop for MemoryStore {
             if total >= 8 {
                 pool.clear();
             }
-            let bucket = pool.entry((self.db_path.clone(), self.db_ino)).or_default();
+            let bucket = pool
+                .entry((self.db_path.clone(), self.db_identity))
+                .or_default();
             if bucket.len() < 2 {
                 bucket.push(conn);
                 return;
@@ -2622,24 +2673,20 @@ pub(crate) struct CrossScopeProbeInput<'a> {
 }
 
 impl MemoryStore {
-    fn conn_pool() -> &'static std::sync::Mutex<HashMap<(PathBuf, u64), Vec<Connection>>> {
+    fn conn_pool() -> &'static std::sync::Mutex<HashMap<(PathBuf, DbFileIdentity), Vec<Connection>>> {
         #[allow(clippy::type_complexity)]
-        static POOL: std::sync::OnceLock<std::sync::Mutex<HashMap<(PathBuf, u64), Vec<Connection>>>> =
-            std::sync::OnceLock::new();
+        static POOL: std::sync::OnceLock<
+            std::sync::Mutex<HashMap<(PathBuf, DbFileIdentity), Vec<Connection>>>,
+        > = std::sync::OnceLock::new();
         POOL.get_or_init(|| std::sync::Mutex::new(HashMap::new()))
     }
 
+    fn path_identity(path: &Path) -> DbFileIdentity {
+        DbFileIdentity::from_path(path)
+    }
+
     fn path_inode(path: &Path) -> u64 {
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::MetadataExt;
-            std::fs::metadata(path).map(|m| m.ino()).unwrap_or(0)
-        }
-        #[cfg(not(unix))]
-        {
-            let _ = path;
-            0
-        }
+        Self::path_identity(path).ino
     }
 
     pub fn db_path(state_root: &Path) -> PathBuf {
@@ -2651,7 +2698,15 @@ impl MemoryStore {
     }
 
     pub fn db_inode(&self) -> u64 {
-        self.db_ino
+        self.db_identity.ino
+    }
+
+    pub fn db_file_identity(&self) -> DbFileIdentity {
+        self.db_identity
+    }
+
+    pub fn current_path_identity(&self) -> DbFileIdentity {
+        Self::path_identity(&self.db_path)
     }
 
     pub fn current_path_inode(&self) -> u64 {
@@ -2709,12 +2764,12 @@ impl MemoryStore {
 
     pub fn open(state_root: &Path) -> Result<Self> {
         let db_path = Self::db_path(state_root);
-        let existing_ino = Self::path_inode(&db_path);
-        if existing_ino != 0 {
+        let existing_identity = Self::path_identity(&db_path);
+        if existing_identity.is_live() {
             let pooled = Self::conn_pool()
                 .lock()
                 .unwrap_or_else(std::sync::PoisonError::into_inner)
-                .get_mut(&(db_path.clone(), existing_ino))
+                .get_mut(&(db_path.clone(), existing_identity))
                 .and_then(Vec::pop);
             if let Some(conn) = pooled {
                 let ver: i64 = conn
@@ -2726,7 +2781,7 @@ impl MemoryStore {
                         max_payload_bytes: crate::config::default_max_payload_bytes(),
                         conn: PooledConn(Some(conn)),
                         db_path,
-                        db_ino: existing_ino,
+                        db_identity: existing_identity,
                     });
                 }
             }
@@ -3078,17 +3133,12 @@ impl MemoryStore {
         }
 
         {
-            #[cfg(unix)]
-            let db_ino: u64 = {
-                use std::os::unix::fs::MetadataExt;
-                std::fs::metadata(&db_path).map(|m| m.ino()).unwrap_or(0)
-            };
-            #[cfg(not(unix))]
-            let db_ino: u64 = 0;
-            static READY_DBS: std::sync::OnceLock<std::sync::Mutex<HashSet<(PathBuf, u64)>>> =
-                std::sync::OnceLock::new();
-            let ready_key = (db_path.clone(), db_ino);
-            let already_ready = db_ino != 0
+            let db_identity = Self::path_identity(&db_path);
+            static READY_DBS: std::sync::OnceLock<
+                std::sync::Mutex<HashSet<(PathBuf, DbFileIdentity)>>,
+            > = std::sync::OnceLock::new();
+            let ready_key = (db_path.clone(), db_identity);
+            let already_ready = db_identity.is_live()
                 && user_version >= MEMORY_SCHEMA_VERSION
                 && READY_DBS
                     .get_or_init(|| std::sync::Mutex::new(HashSet::new()))
@@ -3099,7 +3149,7 @@ impl MemoryStore {
                 crate::scenes::ensure_scenes_schema(&conn)?;
                 Self::ensure_scene_store_gen_triggers(&conn)?;
                 Self::ensure_track_b_side_tables(&conn)?;
-                if db_ino != 0 {
+                if db_identity.is_live() {
                     let mut g = READY_DBS
                         .get_or_init(|| std::sync::Mutex::new(HashSet::new()))
                         .lock()
@@ -3136,13 +3186,13 @@ impl MemoryStore {
              );
              CREATE INDEX IF NOT EXISTS idx_payload_blobs_sha256 ON payload_blobs(sha256);",
         )?;
-        let db_ino = Self::path_inode(&db_path);
+        let db_identity = Self::path_identity(&db_path);
         Ok(Self {
             oversized_payload_bytes: crate::config::default_oversized_payload_bytes(),
             max_payload_bytes: crate::config::default_max_payload_bytes(),
             conn: PooledConn(Some(conn)),
             db_path,
-            db_ino,
+            db_identity,
         })
     }
 
@@ -3359,9 +3409,9 @@ impl MemoryStore {
     pub fn aux_table_presence(&self, store_gen: i64) -> Result<AuxTablePresence> {
         #[allow(clippy::type_complexity)]
         static AUX_CACHE: std::sync::OnceLock<
-            std::sync::Mutex<HashMap<(PathBuf, u64, i64), AuxTablePresence>>,
+            std::sync::Mutex<HashMap<(PathBuf, DbFileIdentity, i64), AuxTablePresence>>,
         > = std::sync::OnceLock::new();
-        let key = (self.db_path.clone(), self.db_ino, store_gen);
+        let key = (self.db_path.clone(), self.db_identity, store_gen);
         {
             let guard = AUX_CACHE
                 .get_or_init(|| std::sync::Mutex::new(HashMap::new()))
@@ -6903,13 +6953,16 @@ impl MemoryStore {
         #[allow(clippy::type_complexity)]
         static HORIZON_CACHE: std::sync::OnceLock<
             std::sync::Mutex<
-                HashMap<(PathBuf, u64, i64, Option<String>, Option<String>), (String, Option<String>)>,
+                HashMap<
+                    (PathBuf, DbFileIdentity, i64, Option<String>, Option<String>),
+                    (String, Option<String>),
+                >,
             >,
         > = std::sync::OnceLock::new();
         let sgen = self.store_gen()?;
         let cache_key = (
             self.db_path.clone(),
-            self.db_ino,
+            self.db_identity,
             sgen,
             layer.map(str::to_string),
             corpus.map(str::to_string),
@@ -6974,13 +7027,16 @@ impl MemoryStore {
         #[allow(clippy::type_complexity)]
         static ELIG_CACHE: std::sync::OnceLock<
             std::sync::Mutex<
-                HashMap<(PathBuf, u64, i64, Option<String>, Option<String>), (String, Option<String>, bool)>,
+                HashMap<
+                    (PathBuf, DbFileIdentity, i64, Option<String>, Option<String>),
+                    (String, Option<String>, bool),
+                >,
             >,
         > = std::sync::OnceLock::new();
         let Ok(sgen) = self.store_gen() else { return false; };
         let cache_key = (
             self.db_path.clone(),
-            self.db_ino,
+            self.db_identity,
             sgen,
             layer.map(str::to_string),
             corpus.map(str::to_string),
@@ -7947,25 +8003,26 @@ impl MemoryStore {
             lexical_scored.extend(fact_rows);
 
             let ep_rows: Vec<(RecordKey, f64)> = if fast_all_eligible {
-                let mut ep_stmt = self.conn.prepare_cached(
+                let mut ep_stmt = self.conn.prepare_cached(concat!(
                     "SELECT e.id, -bm25(episodes_fts) AS bm25_score
                      FROM episodes_fts
                      JOIN episodes e ON e.id = episodes_fts.rowid
                      WHERE episodes_fts MATCH ?1
                        AND (?2 IS NULL OR e.layer = ?2)
                        AND (?3 IS NULL OR e.corpus = ?3)
-                       AND (e.event_time IS NULL OR e.event_time <= ?4)
-                       AND NOT EXISTS(SELECT 1 FROM v06_sources s WHERE s.episode_id = e.id)
+                       AND (e.event_time IS NULL OR e.event_time <= ?4)",
+                    episode_retrieval_filters!(),
+                    "
                      ORDER BY bm25(episodes_fts), e.id
-                     LIMIT ?5",
-                )?;
+                     LIMIT ?5"
+                ))?;
                 ep_stmt
                     .query_map(params![fts_q, layer, corpus, ref_time, pool_limit], |r| {
                         Ok((RecordKey::Episode(r.get(0)?), r.get::<_, f64>(1)?))
                     })?
                     .collect::<std::result::Result<Vec<_>, _>>()?
             } else {
-                let mut ep_stmt = self.conn.prepare_cached(
+                let mut ep_stmt = self.conn.prepare_cached(concat!(
                     "SELECT e.id, -bm25(episodes_fts) AS bm25_score
                      FROM episodes_fts
                      JOIN v06_parents e ON e.id = episodes_fts.rowid
@@ -7975,10 +8032,12 @@ impl MemoryStore {
                        AND (?4 = 0 OR (e.event_time IS NOT NULL AND TRIM(e.event_time) != '' AND e.event_time <= ?5))
                        AND (e.event_time IS NULL OR e.event_time <= ?5)
                        AND NOT EXISTS(SELECT 1 FROM facts c WHERE c.episode_id=e.id
-                           AND (c.valid_from > ?5 OR c.valid_until <= ?5 OR (?4=1 AND c.valid_from=c.ingested_at)))
+                           AND (c.valid_from > ?5 OR c.valid_until <= ?5 OR (?4=1 AND c.valid_from=c.ingested_at)))",
+                    episode_retrieval_filters!(),
+                    "
                      ORDER BY bm25(episodes_fts), e.id
-                     LIMIT ?6",
-                )?;
+                     LIMIT ?6"
+                ))?;
                 ep_stmt
                     .query_map(params![fts_q, layer, corpus, strict_flag, ref_time, pool_limit], |r| {
                         Ok((RecordKey::Episode(r.get(0)?), r.get::<_, f64>(1)?))
@@ -8097,7 +8156,7 @@ impl MemoryStore {
                                    AND (?8 = 0 OR f.valid_from != f.ingested_at)
                    AND NOT EXISTS(SELECT 1 FROM episodes src WHERE src.id=f.episode_id AND src.event_time > ?6)",
                             )?;
-                            let mut ep_check = self.conn.prepare(
+                            let mut ep_check = self.conn.prepare(concat!(
                                 "SELECT 1
                                  FROM v06_parents e
                                  JOIN memory_vectors mv
@@ -8111,7 +8170,8 @@ impl MemoryStore {
                    AND (e.event_time IS NULL OR e.event_time <= ?7)
                    AND NOT EXISTS(SELECT 1 FROM facts c WHERE c.episode_id=e.id
                        AND (c.valid_from > ?7 OR c.valid_until <= ?7 OR (?6=1 AND c.valid_from=c.ingested_at)))",
-                            )?;
+                                episode_retrieval_filters!()
+                            ))?;
                             let mut matched_filtered = 0usize;
                             let mut disk_scored_keys: HashSet<RecordKey> = HashSet::new();
                             for hit in disk_hits {
@@ -8661,15 +8721,17 @@ impl MemoryStore {
             }
 
             // 2. Probe matching non-withdrawn episodes in episodes_fts (bounded to 64 hits).
-            let mut estmt = self.conn.prepare(
+            let mut estmt = self.conn.prepare(concat!(
                 "SELECT e.layer, e.corpus, e.event_time, COALESCE(s.withdrawn, 0)
                  FROM episodes_fts
                  JOIN episodes e ON e.id = episodes_fts.rowid
                  LEFT JOIN v06_sources s ON s.episode_id = e.id
-                 WHERE episodes_fts MATCH ?1
+                 WHERE episodes_fts MATCH ?1",
+                episode_retrieval_filters!(),
+                "
                  ORDER BY bm25(episodes_fts), e.id
-                 LIMIT 64",
-            )?;
+                 LIMIT 64"
+            ))?;
             let erows = estmt.query_map(params![fts_q], |r| {
                 Ok((
                     r.get::<_, String>(0)?,
@@ -8995,6 +9057,8 @@ impl MemoryStore {
                         container_kind: "episode".to_string(),
                         retrieved_spans: covered.max(1),
                         total_spans: total,
+                        layer: None,
+                        corpus: None,
                     });
                 }
             }
@@ -9051,6 +9115,8 @@ impl MemoryStore {
                             container_kind: "source_ref".to_string(),
                             retrieved_spans: covered.max(1),
                             total_spans: siblings.len(),
+                            layer: None,
+                            corpus: None,
                         });
                     }
                 }
@@ -9085,19 +9151,26 @@ impl MemoryStore {
                     && !Self::source_withdrawn(&self.conn, &sref, &elayer, &ecorpus)?
                     && checked_cold_payloads.insert((elayer.clone(), ecorpus.clone(), sref.clone()))
                 {
+                    let call_key = crate::completeness::partial_source_call_key(
+                        Some(elayer.as_str()),
+                        Some(ecorpus.as_str()),
+                        &sref,
+                    );
                     if let Some(call) = crate::completeness::span_call(
                         &sref,
                         0,
                         0,
                         Some((&elayer, &ecorpus)),
                     ) {
-                        partials.source_calls.insert(sref.clone(), call);
+                        partials.source_calls.insert(call_key, call);
                     }
                     partials.spans.push(crate::completeness::PartialSourceSpan {
                         container_id: sref,
                         container_kind: "source_ref".to_string(),
                         retrieved_spans: 0,
                         total_spans: total,
+                        layer: Some(elayer),
+                        corpus: Some(ecorpus),
                     });
                 }
             }
@@ -10446,12 +10519,14 @@ impl MemoryStore {
     ) -> Result<(usize, usize)> {
         #[allow(clippy::type_complexity)]
         static FOOTPRINT_CACHE: std::sync::OnceLock<
-            std::sync::Mutex<HashMap<(PathBuf, u64, i64, Option<String>, Option<String>), (usize, usize)>>,
+            std::sync::Mutex<
+                HashMap<(PathBuf, DbFileIdentity, i64, Option<String>, Option<String>), (usize, usize)>,
+            >,
         > = std::sync::OnceLock::new();
         let sgen = self.store_gen().unwrap_or(0);
         let cache_key = (
             self.db_path.clone(),
-            self.db_ino,
+            self.db_identity,
             sgen,
             layer.map(str::to_string),
             corpus.map(str::to_string),

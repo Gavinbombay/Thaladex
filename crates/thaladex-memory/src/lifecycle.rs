@@ -63,7 +63,7 @@ pub struct HotSpanCacheStats {
 
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub(crate) struct SpanCacheKey {
-    pub db_ino: u64,
+    pub db_identity: crate::memory::DbFileIdentity,
     pub source_ref: String,
     pub layer: String,
     pub corpus: String,
@@ -79,7 +79,7 @@ impl SpanCacheKey {
         chunk_end: i64,
     ) -> Self {
         Self {
-            db_ino: store.db_inode(),
+            db_identity: store.db_file_identity(),
             source_ref: req.source_ref.trim().to_owned(),
             layer: req.layer.clone().unwrap_or_default(),
             corpus: req.corpus.clone().unwrap_or_default(),
@@ -369,6 +369,28 @@ pub(crate) fn hot_span_snapshot_for_request(
 #[cfg(test)]
 mod unit_tests {
     use super::*;
+
+    #[test]
+    fn span_cache_key_separates_same_inode_across_devices() {
+        let mut map = std::collections::HashMap::new();
+        let base = SpanCacheKey {
+            db_identity: crate::memory::DbFileIdentity { dev: 1, ino: 42 },
+            source_ref: "blob:sha256:aa".into(),
+            layer: "project".into(),
+            corpus: "manual".into(),
+            chunk_start: 0,
+            chunk_end: 0,
+        };
+        let other_dev = SpanCacheKey {
+            db_identity: crate::memory::DbFileIdentity { dev: 2, ino: 42 },
+            ..base.clone()
+        };
+        map.insert(base.clone(), 1u8);
+        map.insert(other_dev.clone(), 2u8);
+        assert_eq!(map.len(), 2);
+        assert_eq!(map.get(&base), Some(&1));
+        assert_eq!(map.get(&other_dev), Some(&2));
+    }
 
     #[test]
     fn withdrawn_precedes_superseded_and_obsolete() {

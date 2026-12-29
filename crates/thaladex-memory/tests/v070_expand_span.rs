@@ -492,6 +492,8 @@ fn only_partial_source_refs_receive_expand_hints_even_under_budget_pressure() {
                     container_kind: kind.into(),
                     retrieved_spans: 1,
                     total_spans: 100,
+                    layer: None,
+                    corpus: None,
                 }],
                 budget_displaced_count: displaced,
                 ..Default::default()

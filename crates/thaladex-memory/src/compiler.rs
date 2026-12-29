@@ -4015,7 +4015,7 @@ fn build_compile_cache_key(
     corpus: Option<&str>,
     as_of: Option<&str>,
     max_candidates: usize,
-    db_ino: u64,
+    db_identity: crate::memory::DbFileIdentity,
     store_gen: i64,
     vault_fp: Option<(i64, i64, u64, u64)>,
 ) -> [u8; 32] {
@@ -4025,7 +4025,8 @@ fn build_compile_cache_key(
     let cond_margin = config.effective_rerank_conditional_margin();
     let payload = serde_json::json!({
         "state_root": canonical_state.to_string_lossy(),
-        "db_ino": db_ino,
+        "db_ino": db_identity.ino,
+        "db_dev": db_identity.dev,
         "store_gen": store_gen,
         "vault_fp": vault_fp,
         "model": config.model,
@@ -4134,8 +4135,9 @@ fn publish(
     layer: Option<&str>,
     corpus: Option<&str>,
 ) -> Result<CompileResponse> {
+    let live = store.db_file_identity();
     ensure!(
-        store.db_inode() == 0 || store.db_inode() == store.current_path_inode(),
+        !live.is_live() || live == store.current_path_identity(),
         "memory database replaced during compilation; retry"
     );
     ensure!(store.store_gen()? == generation, "memory changed during compilation; retry");
@@ -4343,7 +4345,7 @@ pub(crate) fn compile_context_with_build(
         corpus,
         as_of,
         max_candidates,
-        store.db_inode(),
+        store.db_file_identity(),
         generation,
         tracked_vfp,
     );
@@ -4362,8 +4364,9 @@ pub(crate) fn compile_context_with_build(
             .lock()
             .unwrap_or_else(std::sync::PoisonError::into_inner)
             .get(&cache_key_bytes, &now_utc);
-        if let Some(mut cached) = hit
-            && store.db_inode() != 0 && store.db_inode() == store.current_path_inode() {
+        if let Some(mut cached) = hit {
+            let id = store.db_file_identity();
+            if id.is_live() && id == store.current_path_identity() {
                 cached.cache_hit = true;
                 return publish(
                     &store,
@@ -4376,6 +4379,7 @@ pub(crate) fn compile_context_with_build(
                     corpus,
                 );
             }
+        }
         Some((cache_key_bytes, store_gen, tracked_vfp))
     } else {
         None
@@ -5971,6 +5975,8 @@ pub(crate) fn compile_context_with_build(
                     container_kind: "vault_page".to_string(),
                     retrieved_spans: sel_cnt,
                     total_spans: tot_cnt,
+                    layer: None,
+                    corpus: None,
                 });
             }
         }
@@ -7475,7 +7481,19 @@ mod tests {
         let key_of = |req: &CompileRequest| {
             let rs = req.resolve_reader_state().unwrap();
             let ro = req.resolve_options().unwrap();
-            build_compile_cache_key(&cfg, req, &ro, &rs, None, None, None, 32, 7, 11, None)
+            build_compile_cache_key(
+                &cfg,
+                req,
+                &ro,
+                &rs,
+                None,
+                None,
+                None,
+                32,
+                crate::memory::DbFileIdentity { dev: 0, ino: 7 },
+                11,
+                None,
+            )
         };
         let k_base = key_of(&base_req);
 
