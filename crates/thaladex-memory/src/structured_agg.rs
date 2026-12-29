@@ -2893,7 +2893,11 @@ fn col_stats(rows: &[Vec<String>], indices: &[usize], col_idx: usize) -> Option<
             n += 1;
         }
     }
-    (n > 0).then(|| (n, sum, sum / n as f64))
+    if n > 0 {
+        Some((n, sum, sum / n as f64))
+    } else {
+        None
+    }
 }
 
 fn expand_token_forms(w: &str) -> [String; 3] {
