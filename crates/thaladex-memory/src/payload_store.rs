@@ -139,6 +139,73 @@ pub(crate) struct Offset {
     chunk_sha256: String,
 }
 
+impl Offset {
+    pub(crate) fn line_start(&self) -> usize {
+        self.line_start
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct ChunkLineRange {
+    pub chunk_pos: i64,
+    pub line_start: usize,
+    pub line_end: usize,
+}
+
+pub(crate) const CHUNK_LINE_MAP_CAP: usize = 32;
+
+pub(crate) fn chunk_line_map(index: &[Offset], cap: usize) -> Vec<ChunkLineRange> {
+    index
+        .iter()
+        .enumerate()
+        .take(cap)
+        .map(|(pos, off)| ChunkLineRange {
+            chunk_pos: i64::try_from(pos).unwrap_or(i64::MAX),
+            line_start: off.line_start(),
+            line_end: off.line_end,
+        })
+        .collect()
+}
+
+pub(crate) fn chunk_pos_for_line(index: &[Offset], line: usize) -> Option<usize> {
+    index.iter().position(|off| {
+        line >= off.line_start() && line <= off.line_end
+    })
+}
+
+pub(crate) fn expand_span_range_hint(
+    index: &[Offset],
+    total_lines: usize,
+    chunk_start: i64,
+    chunk_end: i64,
+) -> String {
+    let max_chunk_pos = index.len().saturating_sub(1);
+    let max_i64 = i64::try_from(max_chunk_pos).unwrap_or(i64::MAX);
+    let mut hint = format!(
+        "Valid chunk_pos range is 0..={max_i64} ({total_lines} lines)."
+    );
+    let line_like = chunk_start > max_i64
+        && chunk_start >= 1
+        && usize::try_from(chunk_start)
+            .ok()
+            .is_some_and(|line| line <= total_lines);
+    if line_like {
+        let line = usize::try_from(chunk_start).unwrap_or(1);
+        if let Some(pos) = chunk_pos_for_line(index, line) {
+            let off = &index[pos];
+            let pos_i64 = i64::try_from(pos).unwrap_or(i64::MAX);
+            hint.push_str(&format!(
+                " Line {line} is in chunk_pos {pos_i64} (lines {}..={}).",
+                off.line_start(),
+                off.line_end
+            ));
+        }
+    } else if chunk_start > max_i64 || chunk_end > max_i64 {
+        hint.push_str(" chunk_start/chunk_end are chunk positions, not line numbers.");
+    }
+    hint
+}
+
 pub(crate) fn offsets(text: &str) -> Vec<Offset> {
     let mut offsets = Vec::new();
     let mut start = 0;

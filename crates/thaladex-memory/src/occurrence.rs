@@ -280,11 +280,12 @@ impl MemoryStore {
                         validate_timestamp(s, "event_time")
                             .unwrap_or_else(|_| s.to_string())
                     });
+                let title = crate::compiler::sanitize_span_preview(&ep.title).into_owned();
                 let excerpt = bounded_excerpt(&ep.title, &ep.content);
                 OccurrenceEntry {
                     occurrence_index: idx + 1,
                     episode_id: ep.id,
-                    title: ep.title,
+                    title,
                     excerpt,
                     timestamp,
                     source_time_basis: ep

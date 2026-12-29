@@ -2,7 +2,8 @@ pub use crate::occurrence::{
     OccurrenceEntry, OccurrenceRecallRequest, OccurrenceRecallResult,
 };
 pub use crate::payload_store::{
-    PayloadChunk, PayloadSpanResult, ReadPayloadSpanRequest, StorePayloadRequest, StorePayloadResult,
+    ChunkLineRange, PayloadChunk, PayloadSpanResult, ReadPayloadSpanRequest, StorePayloadRequest,
+    StorePayloadResult,
 };
 use crate::{
     cognitive,
@@ -122,6 +123,14 @@ pub struct ExpandSpanResult {
     pub truncated: bool,
     pub withdrawn: bool,
     pub completeness_status: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub max_chunk_pos: Option<i64>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub total_lines: Option<usize>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub range_hint: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub chunk_line_map: Option<Vec<ChunkLineRange>>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -4905,6 +4914,11 @@ impl MemoryStore {
                 source_ref: canonical_source.to_owned(),
                 withdrawn: payload.withdrawn,
                 completeness_status: payload.completeness_status,
+                chunks: vec![],
+                max_chunk_pos: None,
+                total_lines: None,
+                range_hint: None,
+                chunk_line_map: None,
                 ..Default::default()
             });
         }
@@ -4941,7 +4955,7 @@ impl MemoryStore {
                 revision: None,
             });
         }
-        Ok(ExpandSpanResult {
+        let mut result = ExpandSpanResult {
             source_ref: canonical_source.to_owned(),
             chunks,
             missing_chunk_positions: (start..=end.min(
@@ -4958,7 +4972,55 @@ impl MemoryStore {
             has_more_after: payload.has_more_after,
             completeness_status: payload.completeness_status,
             ..Default::default()
-        })
+        };
+        if let Ok(index) = self.payload_chunk_index(canonical_source, layer, corpus) {
+            Self::apply_cold_blob_expand_metadata(
+                &mut result,
+                &index,
+                payload.line_count,
+                start,
+                end,
+            );
+        }
+        Ok(result)
+    }
+
+    fn payload_chunk_index(
+        &self,
+        source_ref: &str,
+        layer: &str,
+        corpus: &str,
+    ) -> Result<Vec<payload_store::Offset>> {
+        let json: String = self.conn.query_row(
+            "SELECT chunk_index_json FROM payload_blobs
+             WHERE source_ref=?1 AND layer=?2 AND corpus=?3 AND withdrawn=0",
+            params![source_ref, layer, corpus],
+            |r| r.get(0),
+        )?;
+        let index: Vec<payload_store::Offset> = serde_json::from_str(&json)?;
+        Ok(index)
+    }
+
+    fn apply_cold_blob_expand_metadata(
+        result: &mut ExpandSpanResult,
+        index: &[payload_store::Offset],
+        line_count: usize,
+        chunk_start: i64,
+        chunk_end: i64,
+    ) {
+        let max_chunk_pos = i64::try_from(index.len().saturating_sub(1)).unwrap_or(0);
+        result.max_chunk_pos = Some(max_chunk_pos);
+        result.total_lines = Some(line_count);
+        result.chunk_line_map = Some(payload_store::chunk_line_map(
+            index,
+            payload_store::CHUNK_LINE_MAP_CAP,
+        ));
+        result.range_hint = Some(payload_store::expand_span_range_hint(
+            index,
+            line_count,
+            chunk_start,
+            chunk_end,
+        ));
     }
 
     /// Read tombstones, coordinates and bodies from one SQLite snapshot. Only
@@ -5121,6 +5183,16 @@ impl MemoryStore {
         } else {
             "complete"
         }.into();
+        result.max_chunk_pos = Some(max_pos);
+        if result.chunks.is_empty()
+            && !result.withdrawn
+            && result.total_known_chunks > 0
+            && (start > max_pos || end > max_pos)
+        {
+            result.range_hint = Some(format!(
+                "Valid chunk_pos range is 0..={max_pos}."
+            ));
+        }
         store_hot_span_cache(self, req, start, end, store_gen, tombstone_count, &result);
         Ok(result)
     }

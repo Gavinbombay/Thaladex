@@ -641,3 +641,91 @@ fn oversized_payload_pointer_expand_span_and_uppercase_withdraw() {
         .join(format!("{}.blob", saved.sha256));
     assert!(!blob.exists());
 }
+
+fn cold_blob_420_lines_14_chunks() -> String {
+    (1..=420)
+        .map(|n| format!("line-{n:0120}\n"))
+        .collect()
+}
+
+#[test]
+fn cold_blob_line_mistake_surfaces_chunk_range_and_withdrawn_stays_clean() {
+    let (_dir, _cfg, store) = fixture();
+    let content = cold_blob_420_lines_14_chunks();
+    let saved = store
+        .store_payload(&StorePayloadRequest {
+            title: "Four hundred twenty lines".into(),
+            content,
+            layer: "project".into(),
+            corpus: "manual".into(),
+            ..Default::default()
+        })
+        .unwrap();
+    assert_eq!(saved.line_count, 420);
+    assert_eq!(
+        saved.chunk_count, 14,
+        "fixture must stay 14 chunks for chunk-vs-line regression"
+    );
+    let span = store
+        .expand_span(&ExpandSpanRequest {
+            source_ref: saved.source_ref.clone(),
+            layer: Some("project".into()),
+            corpus: Some("manual".into()),
+            chunk_start: Some(225),
+            chunk_end: Some(235),
+            ..Default::default()
+        })
+        .unwrap();
+    let value = serde_json::to_value(&span).unwrap();
+    assert!(value["chunks"].as_array().unwrap().is_empty());
+    assert_eq!(value["max_chunk_pos"], 13);
+    assert_eq!(value["total_lines"], 420);
+    let hint = value["range_hint"].as_str().expect("range_hint");
+    assert!(hint.contains("0..=13"), "{hint}");
+    assert!(hint.contains("420 lines"), "{hint}");
+    let map = value["chunk_line_map"].as_array().expect("chunk_line_map");
+    assert_eq!(map.len(), 14);
+    let chunk_for_225 = map
+        .iter()
+        .find(|entry| {
+            let line = 225_u64;
+            entry["line_start"]
+                .as_u64()
+                .is_some_and(|ls| line >= ls)
+                && entry["line_end"].as_u64().is_some_and(|le| line <= le)
+        })
+        .expect("chunk_line_map must cover line 225");
+    let pos = chunk_for_225["chunk_pos"].as_i64().unwrap();
+    let ls = chunk_for_225["line_start"].as_u64().unwrap();
+    let le = chunk_for_225["line_end"].as_u64().unwrap();
+    assert!(
+        hint.contains(&format!(
+            "Line 225 is in chunk_pos {pos} (lines {ls}..={le})."
+        )),
+        "{hint}"
+    );
+
+    store
+        .withdraw_source(
+            Some(&saved.source_ref),
+            Some("project"),
+            Some("manual"),
+            Some("chunk hint withdraw"),
+        )
+        .unwrap();
+    let withdrawn = store
+        .expand_span(&ExpandSpanRequest {
+            source_ref: saved.source_ref,
+            layer: Some("project".into()),
+            corpus: Some("manual".into()),
+            chunk_start: Some(225),
+            chunk_end: Some(235),
+            ..Default::default()
+        })
+        .unwrap();
+    assert!(withdrawn.withdrawn);
+    assert!(withdrawn.chunks.is_empty());
+    assert!(withdrawn.range_hint.is_none());
+    assert!(withdrawn.chunk_line_map.is_none());
+    assert!(withdrawn.total_lines.is_none());
+}

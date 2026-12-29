@@ -1668,7 +1668,44 @@ pub(crate) fn call_with_build(
     }
 }
 
-fn span_preview(value: &Value) -> String {
+fn append_line_number_chunk_tip(text: &mut String, value: &Value, args: &Value, max: i64) {
+    use std::fmt::Write;
+    let Some(start) = args.get("chunk_start").and_then(Value::as_i64) else {
+        return;
+    };
+    if start <= max {
+        return;
+    }
+    let Some(lines) = value["total_lines"].as_u64() else {
+        return;
+    };
+    let Some(map) = value["chunk_line_map"].as_array() else {
+        return;
+    };
+    if start < 1 || start > lines as i64 {
+        return;
+    }
+    let line = start as usize;
+    let Some(entry) = map.iter().find(|entry| {
+        entry["line_start"]
+            .as_u64()
+            .is_some_and(|ls| line >= ls as usize)
+            && entry["line_end"]
+                .as_u64()
+                .is_some_and(|le| line <= le as usize)
+    }) else {
+        return;
+    };
+    let chunk_pos = entry["chunk_pos"].as_i64().unwrap_or(start);
+    let ls = entry["line_start"].as_u64().unwrap_or(0);
+    let le = entry["line_end"].as_u64().unwrap_or(0);
+    let _ = write!(
+        text,
+        "\nTip: requested value {start} looks like a line number; line {start} is in chunk_pos {chunk_pos} (lines {ls}..={le}). Call memory_expand_span with chunk_start={chunk_pos}, chunk_end={chunk_pos}."
+    );
+}
+
+fn span_preview(value: &Value, args: &Value) -> String {
     use std::fmt::Write;
     let chunks = value["chunks"].as_array().expect("serialized span chunks");
     let mut text = format!(
@@ -1679,6 +1716,14 @@ fn span_preview(value: &Value) -> String {
         value["missing_chunk_positions"],
         value["withdrawn_chunk_positions"],
     );
+    if let Some(max) = value["max_chunk_pos"].as_i64() {
+        let _ = write!(text, "\nValid chunk range 0..={max}");
+        if let Some(lines) = value["total_lines"].as_u64() {
+            let _ = write!(text, " ({lines} lines)");
+        }
+        text.push('.');
+        append_line_number_chunk_tip(&mut text, value, args, max);
+    }
     for chunk in chunks {
         let body = chunk["content"].as_str().unwrap_or_default();
         let end = body.char_indices().nth(240).map_or(body.len(), |(i, _)| i);
@@ -1708,7 +1753,7 @@ pub fn dispatch(config: &Config, request: &Value) -> Option<Value> {
             );
             match outcome {
                 Ok(value) if params["name"] == "memory_expand_span" => {
-                    let preview = span_preview(&value);
+                    let preview = span_preview(&value, &params["arguments"]);
                     json!({"structuredContent":value,"content":[{"type":"text","text":preview}],"isError":false})
                 }
                 Ok(value) if params["name"] == "memory_recall_occurrences" => {
