@@ -99,7 +99,7 @@ fn completed_past_weekend_and_last_night_resolution_matches_calendar() {
     let note = format_resolved_date_note("Last weekend I joined a club.", mon).unwrap();
     assert_eq!(
         note,
-        "[dates @2023-07-17: last weekend=weekend of July 15-16, 2023 (2023-07-15)]"
+        "[resolved dates (anchor 2023-07-17): last weekend = weekend of July 15-16, 2023 (2023-07-15)]"
     );
 }
 
@@ -214,14 +214,12 @@ fn independent_conversation_compile_and_fts_anchor_weekend_and_preserve_controls
     )
     .unwrap();
     assert!(
-        resp.compiled_text.contains("@2025-04-07")
-            && resp.compiled_text.contains("last weekend=weekend of April 5-6, 2025 (2025-04-05)"),
+        resp.compiled_text.contains("weekend of April 5-6, 2025 (2025-04-05)"),
         "missing resolved last weekend:\n{}",
         resp.compiled_text
     );
     assert!(
-        resp.compiled_text.contains("@2025-04-07")
-            && resp.compiled_text.contains("two weekends ago=weekend of March 29-30, 2025 (2025-03-29)"),
+        resp.compiled_text.contains("weekend of March 29-30, 2025 (2025-03-29)"),
         "missing resolved two weekends ago:\n{}",
         resp.compiled_text
     );

@@ -92,24 +92,13 @@ fn compile_query(
 }
 
 #[test]
-fn compact_date_annotation_keeps_anchor_and_iso_and_shrinks_tag() {
-    let verbose = "[resolved dates (anchor 2025-07-20): yesterday = July 19, 2025 (2025-07-19)]";
+fn resolved_date_annotation_preserves_anchor_phrase_and_iso() {
     let note =
         format_resolved_date_note("The prototype shipped yesterday.", "2025-07-20T12:00:00Z")
             .expect("explicit anchor must resolve yesterday");
     assert_eq!(
         note,
-        "[dates @2025-07-20: yesterday=July 19, 2025 (2025-07-19)]"
-    );
-    assert!(note.contains("@2025-07-20"), "anchor dropped: {note}");
-    assert!(note.contains("July 19, 2025"), "readable prose dropped: {note}");
-    assert!(note.contains("(2025-07-19)"), "iso dropped: {note}");
-    let saved_bytes = verbose.len().saturating_sub(note.len());
-    assert!(
-        saved_bytes >= 16,
-        "expected >= 16 fewer tag bytes while keeping readable prose, saved {saved_bytes} (verbose {}, compact {})",
-        verbose.len(),
-        note.len()
+        "[resolved dates (anchor 2025-07-20): yesterday = July 19, 2025 (2025-07-19)]"
     );
 
     let bare = format_resolved_dates(&[ResolvedRelativeDate {
@@ -119,7 +108,10 @@ fn compact_date_annotation_keeps_anchor_and_iso_and_shrinks_tag() {
         anchor_date: None,
     }])
     .unwrap();
-    assert_eq!(bare, "[dates: yesterday=July 19, 2025 (2025-07-19)]");
+    assert_eq!(
+        bare,
+        "[resolved dates: yesterday = July 19, 2025 (2025-07-19)]"
+    );
 
     let switched = format_resolved_dates(
         &resolve_relative_dates_opt(
@@ -130,10 +122,8 @@ fn compact_date_annotation_keeps_anchor_and_iso_and_shrinks_tag() {
     .unwrap();
     assert_eq!(
         switched,
-        "[dates @2025-07-20: yesterday=July 19, 2025 (2025-07-19), @2024-03-02: yesterday=March 1, 2024 (2024-03-01)]"
+        "[resolved dates (anchors 2024-03-02, 2025-07-20): yesterday = July 19, 2025 (2025-07-19) (anchor 2025-07-20); yesterday = March 1, 2024 (2024-03-01) (anchor 2024-03-02)]"
     );
-    assert!(switched.contains("@2025-07-20") && switched.contains("@2024-03-02"));
-    assert!(switched.contains("2025-07-19") && switched.contains("2024-03-01"));
 }
 
 #[test]
@@ -349,7 +339,7 @@ fn disqualified_anchor_does_not_steal_neighbor_slot() {
 }
 
 #[test]
-fn compact_date_annotation_preserves_month_and_weekend_prose() {
+fn resolved_date_annotation_preserves_month_and_weekend_prose() {
     let weekend = format_resolved_dates(&[ResolvedRelativeDate {
         phrase: "last weekend".into(),
         iso_date: "2023-07-15".into(),
@@ -359,7 +349,7 @@ fn compact_date_annotation_preserves_month_and_weekend_prose() {
     .unwrap();
     assert_eq!(
         weekend,
-        "[dates @2023-07-17: last weekend=weekend of July 15-16, 2023 (2023-07-15)]"
+        "[resolved dates (anchor 2023-07-17): last weekend = weekend of July 15-16, 2023 (2023-07-15)]"
     );
     let iso_only = format_resolved_dates(&[ResolvedRelativeDate {
         phrase: "yesterday".into(),
@@ -368,7 +358,10 @@ fn compact_date_annotation_preserves_month_and_weekend_prose() {
         anchor_date: Some("2023-07-17".into()),
     }])
     .unwrap();
-    assert_eq!(iso_only, "[dates @2023-07-17: yesterday=2023-07-16]");
+    assert_eq!(
+        iso_only,
+        "[resolved dates (anchor 2023-07-17): yesterday = 2023-07-16]"
+    );
 }
 
 #[test]

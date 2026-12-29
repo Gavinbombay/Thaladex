@@ -76,7 +76,7 @@ fn undated_transcript_does_not_bleed_ingestion_resolved_dates() {
     )
     .unwrap();
     assert!(
-        !res.compiled_text.contains("[dates") && !res.compiled_text.contains("[resolved dates"),
+        !res.compiled_text.contains("[resolved dates"),
         "compile must not stamp ingestion anchors:\n{}",
         res.compiled_text
     );
@@ -284,9 +284,7 @@ fn non_temporal_compile_pack_unchanged_without_relative_phrases() {
     let first = compile_context(&cfg, &req).unwrap();
     let second = compile_context(&cfg, &req).unwrap();
     assert_eq!(first.compiled_text, second.compiled_text);
-    assert!(
-        !first.compiled_text.contains("[dates") && !first.compiled_text.contains("[resolved dates")
-    );
+    assert!(!first.compiled_text.contains("[resolved dates"));
 }
 
 #[test]
@@ -400,7 +398,7 @@ fn resolved_date_note_includes_valid_from_anchor_provenance() {
     .expect("explicit valid_from must resolve yesterday");
     assert_eq!(
         note,
-        "[dates @2025-07-20: yesterday=July 19, 2025 (2025-07-19)]"
+        "[resolved dates (anchor 2025-07-20): yesterday = July 19, 2025 (2025-07-19)]"
     );
 }
 
@@ -417,7 +415,7 @@ fn resolved_date_note_includes_event_time_anchor_provenance() {
     .expect("world-event basis must resolve yesterday");
     assert_eq!(
         note,
-        "[dates @2024-03-02: yesterday=March 1, 2024 (2024-03-01)]"
+        "[resolved dates (anchor 2024-03-02): yesterday = March 1, 2024 (2024-03-01)]"
     );
 }
 
@@ -430,7 +428,7 @@ fn resolved_date_note_includes_inline_anchor_provenance() {
     .expect("inline date must anchor yesterday");
     assert_eq!(
         note,
-        "[dates @2024-03-02: yesterday=March 1, 2024 (2024-03-01)]"
+        "[resolved dates (anchor 2024-03-02): yesterday = March 1, 2024 (2024-03-01)]"
     );
 }
 
@@ -457,7 +455,7 @@ fn resolved_date_note_lists_switched_inline_anchors() {
     let note = format_resolved_dates(&resolved).expect("inline switch must format");
     assert_eq!(
         note,
-        "[dates @2025-07-20: yesterday=July 19, 2025 (2025-07-19), @2024-03-02: yesterday=March 1, 2024 (2024-03-01)]"
+        "[resolved dates (anchors 2024-03-02, 2025-07-20): yesterday = July 19, 2025 (2025-07-19) (anchor 2025-07-20); yesterday = March 1, 2024 (2024-03-01) (anchor 2024-03-02)]"
     );
 }
 
@@ -482,7 +480,7 @@ fn undated_ingest_basis_resolved_date_note_stays_empty() {
 }
 
 #[test]
-fn format_resolved_dates_without_anchor_keeps_phrase_iso() {
+fn format_resolved_dates_without_anchor_keeps_legacy_shape() {
     let resolved = [ResolvedRelativeDate {
         phrase: "yesterday".into(),
         iso_date: "2025-07-19".into(),
@@ -491,6 +489,6 @@ fn format_resolved_dates_without_anchor_keeps_phrase_iso() {
     }];
     assert_eq!(
         format_resolved_dates(&resolved).as_deref(),
-        Some("[dates: yesterday=July 19, 2025 (2025-07-19)]")
+        Some("[resolved dates: yesterday = July 19, 2025 (2025-07-19)]")
     );
 }

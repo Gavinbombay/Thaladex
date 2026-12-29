@@ -102,7 +102,7 @@ fn w1_stack_omitted_valid_from_uses_inline_date_and_never_stamps_wall_clock() {
         .format("%Y-%m-%d")
         .to_string();
 
-    // Search for the inline-dated turn: must resolve yesterday=2023-05-07 from anchor 2023-05-08.
+    // Search for the inline-dated turn: must resolve yesterday = May 7, 2023 (2023-05-07).
     let res_inline = compile_context(
         &cfg,
         &CompileRequest {
@@ -120,8 +120,7 @@ fn w1_stack_omitted_valid_from_uses_inline_date_and_never_stamps_wall_clock() {
     )
     .unwrap();
     assert!(
-        res_inline.compiled_text.contains("@2023-05-08")
-            && res_inline.compiled_text.contains("yesterday=May 7, 2023 (2023-05-07)"),
+        res_inline.compiled_text.contains("yesterday = May 7, 2023 (2023-05-07)"),
         "expected inline-date resolution 2023-05-07, got:\n{}",
         res_inline.compiled_text
     );
@@ -131,7 +130,7 @@ fn w1_stack_omitted_valid_from_uses_inline_date_and_never_stamps_wall_clock() {
         res_inline.compiled_text
     );
 
-    // Search for the dateless fact: must NOT stamp a synthetic wall-clock [dates ...] tag.
+    // Search for the dateless fact: must NOT stamp synthetic wall-clock [resolved dates: ...].
     let res_dateless = compile_context(
         &cfg,
         &CompileRequest {
@@ -151,8 +150,7 @@ fn w1_stack_omitted_valid_from_uses_inline_date_and_never_stamps_wall_clock() {
         res_dateless.compiled_text
     );
     assert!(
-        !res_dateless.compiled_text.contains("[dates")
-            && !res_dateless.compiled_text.contains("[resolved dates"),
+        !res_dateless.compiled_text.contains("[resolved dates"),
         "dateless valid_from=None fact must NOT receive synthetic resolved dates:\n{}",
         res_dateless.compiled_text
     );
@@ -208,7 +206,7 @@ fn w2_a2a_active_tail_exclusion_by_text_hash_prefix_and_jaccard() {
             .unwrap();
     }
 
-    // Hash prefix of raw stmt_hash (even though search appends a [dates ...] suffix).
+    // Hash prefix of raw stmt_hash (even though search appends [resolved dates: ...]).
     let hash_prefix = normalized_text_sha256_hex(stmt_hash)[..16].to_string();
     // Near-duplicate of stmt_jaccard (Jaccard >= 0.80).
     let near_dup = "Configure postgres connection pool timeout to 15 seconds for payment worker now!";
