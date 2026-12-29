@@ -1613,6 +1613,98 @@ fn is_supersession_eligible_predicate(predicate: &str) -> bool {
     SINGLE_VALUED_PREFIXES.iter().any(|pre| p.starts_with(pre))
 }
 
+#[derive(Debug, PartialEq, Eq, PartialOrd, Ord)]
+enum SupersessionKey {
+    Triple(i64, String),
+    Copula {
+        subject: String,
+        verb: &'static str,
+        family: &'static str,
+    },
+}
+
+fn present_copula(statement: &str) -> Option<(&str, &'static str, &str)> {
+    let text = strip_statement_prefixes_for_parsing(statement);
+    let lower = text.to_ascii_lowercase();
+    [" is ", " are "]
+        .into_iter()
+        .filter_map(|verb| lower.find(verb).map(|idx| (idx, verb)))
+        .min()
+        .map(|(idx, verb)| (&text[..idx], verb.trim(), &text[idx + verb.len()..]))
+}
+
+fn supersession_key(
+    subject_id: i64,
+    predicate: &str,
+    object: &str,
+    statement: &str,
+) -> Option<(SupersessionKey, String)> {
+    if is_passive_event_statement(statement) {
+        return None;
+    }
+    let copula = present_copula(statement);
+    if copula.is_some_and(|(_, _, rhs)| {
+        copula_complement_head(rhs)
+            .split_whitespace()
+            .any(|word| {
+                ["not", "never", "neither"]
+                    .iter()
+                    .any(|negation| clause_token(word).eq_ignore_ascii_case(negation))
+            })
+    }) {
+        return None;
+    }
+    if is_supersession_eligible_predicate(predicate) {
+        return Some((
+            SupersessionKey::Triple(subject_id, predicate.to_owned()),
+            normalize_object_compare(object),
+        ));
+    }
+
+    // Bare copulas can describe several independent properties of a subject.
+    // Match only complete state values from the same mutually exclusive set.
+    // Recover the full subject from prose, including for previously indexed triples.
+    const STATE_SETS: &[&[&str]] = &[
+        &["enabled", "disabled"],
+        &["on", "off"],
+        &["true", "false"],
+        &["active", "inactive"],
+        &["open", "closed"],
+        &["required", "optional"],
+        &["allowed", "denied"],
+        &["locked", "unlocked"],
+        &["running", "stopped", "paused"],
+        &["available", "unavailable"],
+        &["online", "offline"],
+        &["connected", "disconnected"],
+        &["muted", "unmuted"],
+        &["approved", "rejected", "pending"],
+        &["current", "expired"],
+    ];
+    let (subject, verb, rhs) = copula?;
+    if statement.trim_end().ends_with('?')
+        || subject.contains([',', ';', ':', '?', '!'])
+        || is_invalid_triple_subject(subject)
+    {
+        return None;
+    }
+    let state = normalize_object_compare(rhs);
+    let family = STATE_SETS
+        .iter()
+        .find(|values| values.contains(&state.as_str()))?[0];
+    let subject = subject
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .join(" ")
+        .to_ascii_lowercase();
+    Some((SupersessionKey::Copula { subject, verb, family }, state))
+}
+
+fn supersession_roles_allow(older: Option<&str>, newer: Option<&str>) -> bool {
+    !(older.is_some_and(|role| role.trim().eq_ignore_ascii_case("user"))
+        && newer.is_some_and(|role| role.trim().eq_ignore_ascii_case("assistant")))
+}
+
 fn extract_triple_deterministic(
     statement: &str,
     known_entity_lookup: &dyn Fn(&str) -> bool,
@@ -4679,33 +4771,52 @@ impl MemoryStore {
         let mut final_status = "active".to_string();
         let mut final_valid_until = valid_until.map(str::to_string);
 
-        if is_passive_event_statement(statement) {
-            return Ok((final_supersedes, final_status, final_valid_until));
-        }
-
         let Some((subj_id, subj_canon, pred, new_obj)) = triple_info else {
             return Ok((final_supersedes, final_status, final_valid_until));
         };
-        if !is_supersession_eligible_predicate(&pred) {
+        let Some((key, new_obj_cmp)) = supersession_key(subj_id, &pred, &new_obj, statement) else {
             return Ok((final_supersedes, final_status, final_valid_until));
-        }
+        };
 
-        let new_obj_cmp = normalize_object_compare(&new_obj);
-        let candidates: Vec<(i64, String, String, String)> = {
+        let new_role: Option<String> = tx.query_row(
+            "SELECT e.role FROM facts f JOIN episodes e ON e.id = f.episode_id WHERE f.id = ?1",
+            params![new_id],
+            |r| r.get(0),
+        )?;
+        // Older copula triples may have different subject/predicate splits.
+        let is_copula = matches!(&key, SupersessionKey::Copula { .. });
+        let candidates = {
             let mut stmt = tx.prepare(
-                "SELECT f.id, f.valid_from, t.object_value, f.statement
-                 FROM fact_triples t
-                 JOIN facts f ON f.id = t.fact_id
-                 WHERE t.subject_entity_id = ?1
-                   AND t.predicate = ?2
-                   AND f.layer = ?3
+                "WITH candidates AS (
+                     SELECT fact_id FROM fact_triples
+                     WHERE NOT ?6 AND subject_entity_id = ?1 AND predicate = ?2
+                     UNION ALL
+                     SELECT id FROM facts
+                     WHERE ?6 AND layer = ?3 AND corpus = ?4 AND status = 'active'
+                 )
+                 SELECT f.id, f.valid_from, t.subject_entity_id, t.predicate,
+                        t.object_value, f.statement, e.role
+                 FROM candidates c
+                 JOIN facts f ON f.id = c.fact_id
+                 JOIN fact_triples t ON t.fact_id = f.id
+                 JOIN episodes e ON e.id = f.episode_id
+                 WHERE f.layer = ?3
                    AND f.corpus = ?4
                    AND f.status = 'active'
                    AND f.id != ?5
+                   AND NOT EXISTS(SELECT 1 FROM v06_sources s WHERE s.episode_id = e.id AND s.withdrawn = 1)
                  ORDER BY f.valid_from DESC, f.id DESC",
             )?;
-            stmt.query_map(params![subj_id, pred, layer, corpus, new_id], |r| {
-                Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?))
+            stmt.query_map(params![subj_id, pred, layer, corpus, new_id, is_copula], |r| {
+                Ok((
+                    r.get::<_, i64>(0)?,
+                    r.get::<_, String>(1)?,
+                    r.get::<_, i64>(2)?,
+                    r.get::<_, String>(3)?,
+                    r.get::<_, String>(4)?,
+                    r.get::<_, String>(5)?,
+                    r.get::<_, Option<String>>(6)?,
+                ))
             })?
             .collect::<std::result::Result<Vec<_>, _>>()?
         };
@@ -4713,15 +4824,19 @@ impl MemoryStore {
         let mut newest_superseded: Option<i64> = None;
         let mut earliest_later_neighbor: Option<(i64, String)> = None;
 
-        for (old_id, old_valid_from, old_obj, old_stmt) in candidates {
-            if is_passive_event_statement(&old_stmt) {
+        for (old_id, old_valid_from, old_subj, old_pred, old_obj, old_stmt, old_role) in candidates {
+            let Some((old_key, old_obj_cmp)) = supersession_key(old_subj, &old_pred, &old_obj, &old_stmt)
+            else {
                 continue;
-            }
-            if normalize_object_compare(&old_obj) == new_obj_cmp {
+            };
+            if old_key != key || old_obj_cmp == new_obj_cmp {
                 continue;
             }
             match compare_timestamps(&old_valid_from, valid_from) {
                 std::cmp::Ordering::Greater => {
+                    if !supersession_roles_allow(new_role.as_deref(), old_role.as_deref()) {
+                        continue;
+                    }
                     // Later independent update exists: never overwrite it; track earliest later neighbor.
                     match &earliest_later_neighbor {
                         None => earliest_later_neighbor = Some((old_id, old_valid_from)),
@@ -4740,6 +4855,9 @@ impl MemoryStore {
                     continue;
                 }
                 std::cmp::Ordering::Less => {}
+            }
+            if !supersession_roles_allow(old_role.as_deref(), new_role.as_deref()) {
+                continue;
             }
 
             if let CloseOutcome::Closed { .. } = Self::close_fact_interval_on(
@@ -5037,8 +5155,7 @@ impl MemoryStore {
         Ok(fact)
     }
 
-    /// Detect contradicting active facts in the same `(layer, corpus)` sharing
-    /// `(subject_entity_id, predicate)` with differing `object_value`.
+    /// Detect conflicting scalar triples and copula state assignments in the same `(layer, corpus)`.
     /// When `apply` is true, supersedes older conflicting active facts
     /// non-destructively (preserving `as_of` history), links
     /// `supersedes_fact_id`, and writes `consolidation_supersede` audit entries.
@@ -5066,18 +5183,27 @@ impl MemoryStore {
             predicate: String,
             object_value: String,
             statement: String,
+            role: Option<String>,
         }
 
+        let tx = if apply {
+            Some(self.begin_immediate_tx()?)
+        } else {
+            None
+        };
         let rows: Vec<TripleRow> = {
-            let mut stmt = self.conn.prepare(
+            let mut stmt = tx.as_deref().unwrap_or(&self.conn).prepare(
                 "SELECT f.id, f.layer, f.corpus, f.valid_from, f.supersedes_fact_id,
-                        t.subject_entity_id, e.canonical_name, t.predicate, t.object_value, f.statement
+                        t.subject_entity_id, e.canonical_name, t.predicate, t.object_value,
+                        f.statement, ep.role
                  FROM facts f
                  JOIN fact_triples t ON t.fact_id = f.id
                  JOIN entities e ON e.id = t.subject_entity_id
+                 JOIN episodes ep ON ep.id = f.episode_id
                  WHERE f.status = 'active'
                    AND (?1 IS NULL OR f.layer = ?1)
                    AND (?2 IS NULL OR f.corpus = ?2)
+                   AND NOT EXISTS(SELECT 1 FROM v06_sources s WHERE s.episode_id = ep.id AND s.withdrawn = 1)
                  ORDER BY f.valid_from ASC, f.id ASC
                  LIMIT ?3",
             )?;
@@ -5093,27 +5219,26 @@ impl MemoryStore {
                     predicate: r.get(7)?,
                     object_value: r.get(8)?,
                     statement: r.get(9)?,
+                    role: r.get(10)?,
                 })
             })?
             .collect::<std::result::Result<Vec<_>, _>>()?
         };
 
-        let mut groups: BTreeMap<(String, String, i64, String), Vec<TripleRow>> = BTreeMap::new();
+        let mut groups = BTreeMap::<_, Vec<_>>::new();
         for row in rows {
-            if !is_supersession_eligible_predicate(&row.predicate)
-                || is_passive_event_statement(&row.statement)
-            {
+            let Some((key, object_cmp)) = supersession_key(
+                row.subject_entity_id,
+                &row.predicate,
+                &row.object_value,
+                &row.statement,
+            ) else {
                 continue;
-            }
+            };
             groups
-                .entry((
-                    row.layer.clone(),
-                    row.corpus.clone(),
-                    row.subject_entity_id,
-                    row.predicate.clone(),
-                ))
+                .entry((row.layer.clone(), row.corpus.clone(), key))
                 .or_default()
-                .push(row);
+                .push((row, object_cmp));
         }
 
         let mut conflicts = Vec::new();
@@ -5121,35 +5246,35 @@ impl MemoryStore {
 
         // Collect chronological pairwise transitions so 3+ horizon chains (T1 -> T2 -> T3)
         // close each older fact at the next conflicting fact's valid_from.
-        let tx = if apply {
-            Some(self.begin_immediate_tx()?)
-        } else {
-            None
-        };
-
-        for group in groups.values() {
+        for ((_, _, key), group) in &groups {
             if group.len() < 2 {
                 continue;
             }
             let mut linked_supersedes: HashSet<i64> = HashSet::new();
 
             for i in 0..(group.len() - 1) {
-                let older = &group[i];
-                let older_obj_cmp = normalize_object_compare(&older.object_value);
-                let Some(newer) = group[i + 1..].iter().find(|cand| {
-                    normalize_object_compare(&cand.object_value) != older_obj_cmp
+                let (older, older_obj_cmp) = &group[i];
+                let Some((newer, _)) = group[i + 1..].iter().find(|(cand, cand_obj_cmp)| {
+                    cand_obj_cmp != older_obj_cmp
                         && compare_timestamps(&cand.valid_from, &older.valid_from)
                             == std::cmp::Ordering::Greater
+                        && supersession_roles_allow(older.role.as_deref(), cand.role.as_deref())
                 }) else {
                     continue;
                 };
 
+                let (subject, predicate) = match key {
+                    SupersessionKey::Triple(..) => {
+                        (newer.subject_canon.as_str(), newer.predicate.as_str())
+                    }
+                    SupersessionKey::Copula { subject, verb, .. } => (subject.as_str(), *verb),
+                };
                 let conflict = json!({
                     "layer": newer.layer,
                     "corpus": newer.corpus,
-                    "subject": newer.subject_canon,
+                    "subject": subject,
                     "subject_entity_id": newer.subject_entity_id,
-                    "predicate": newer.predicate,
+                    "predicate": predicate,
                     "older_fact_id": older.id,
                     "older_object": older.object_value,
                     "older_valid_from": older.valid_from,
@@ -5182,10 +5307,8 @@ impl MemoryStore {
                         &newer.corpus,
                         &format!("fact:{}", newer.id),
                         &format!(
-                            "Consolidated conflicting fact:{} on ({} {}: '{}' -> '{}')",
+                            "Consolidated conflicting fact:{} on ({subject} {predicate}: '{}' -> '{}')",
                             older.id,
-                            newer.subject_canon,
-                            newer.predicate,
                             older.object_value,
                             newer.object_value
                         ),
@@ -6177,10 +6300,8 @@ impl MemoryStore {
             )
             .optional()?
             .flatten();
-        let new_role_norm = new_role.as_deref().unwrap_or("").trim().to_ascii_lowercase();
-        let old_role_norm = old_role.as_deref().unwrap_or("").trim().to_ascii_lowercase();
         ensure!(
-            !(old_role_norm == "user" && new_role_norm == "assistant"),
+            supersession_roles_allow(old_role.as_deref(), new_role.as_deref()),
             "assistant episode cannot supersede user fact {old_fact_id}"
         );
         Ok(())
