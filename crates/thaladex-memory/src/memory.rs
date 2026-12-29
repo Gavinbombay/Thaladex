@@ -2709,6 +2709,11 @@ impl MemoryStore {
         Self::path_identity(&self.db_path)
     }
 
+    fn hot_span_cache_enabled(&self) -> bool {
+        let id = self.db_file_identity();
+        id.is_live() && self.current_path_identity() == id
+    }
+
     pub fn current_path_inode(&self) -> u64 {
         Self::path_inode(&self.db_path)
     }
@@ -5095,14 +5100,16 @@ impl MemoryStore {
             req.layer.as_deref(),
             req.corpus.as_deref(),
         )?;
-        if let Some(cached) = try_hot_span_cache_hit(
-            self,
-            req,
-            start,
-            end,
-            store_gen,
-            tombstone_count,
-        )? {
+        if self.hot_span_cache_enabled()
+            && let Some(cached) = try_hot_span_cache_hit(
+                self,
+                req,
+                start,
+                end,
+                store_gen,
+                tombstone_count,
+            )?
+        {
             return Ok(cached);
         }
         let tx = self.conn.unchecked_transaction()?;
@@ -5252,7 +5259,9 @@ impl MemoryStore {
                 "Valid chunk_pos range is 0..={max_pos}."
             ));
         }
-        store_hot_span_cache(self, req, start, end, store_gen, tombstone_count, &result);
+        if self.hot_span_cache_enabled() {
+            store_hot_span_cache(self, req, start, end, store_gen, tombstone_count, &result);
+        }
         Ok(result)
     }
 

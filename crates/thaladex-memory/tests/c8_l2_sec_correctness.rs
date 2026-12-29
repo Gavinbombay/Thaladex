@@ -10,7 +10,10 @@ use thaladex_memory::{
     compiler::{CompileRequest, compile_context},
     config::Config,
     index,
-    memory::{ExpandSpanRequest, MemoryStore, StorePayloadRequest},
+    memory::{
+        BatchEpisodeInput, BatchIngestRequest, ExpandSpanRequest, MemoryStore,
+        StorePayloadRequest,
+    },
 };
 
 fn test_config(root: &Path) -> Config {
@@ -33,6 +36,32 @@ fn cold_marker_content(marker: &str) -> String {
         .collect()
 }
 
+const HOT_SPAN_SOURCE: &str = "doc://c8-l2-hot-span-isolation";
+
+fn ingest_episode_span(store: &MemoryStore, marker: &str) {
+    store
+        .ingest_batch(
+            &BatchIngestRequest {
+                episodes: vec![BatchEpisodeInput {
+                    layer: "project".into(),
+                    corpus: "manual".into(),
+                    title: "probe".into(),
+                    content: cold_marker_content(marker),
+                    source: "c8-test".into(),
+                    source_ref: Some(HOT_SPAN_SOURCE.into()),
+                    producer_id: Some("producer".into()),
+                    event_id: Some(format!("evt-{marker}")),
+                    chunk_pos: Some(0),
+                    ..Default::default()
+                }],
+                facts: vec![],
+            },
+            None,
+            "none",
+        )
+        .unwrap();
+}
+
 #[test]
 fn hot_span_cache_does_not_leak_across_distinct_store_roots() {
     let _serial = hot_span_cache_serial_guard();
@@ -48,53 +77,119 @@ fn hot_span_cache_does_not_leak_across_distinct_store_roots() {
     let store_a = MemoryStore::open(&cfg_a.state_root).unwrap();
     let store_b = MemoryStore::open(&cfg_b.state_root).unwrap();
 
-    let saved_a = store_a
-        .store_payload(&StorePayloadRequest {
-            title: "Store A cold".into(),
-            content: cold_marker_content("store-a-c8"),
-            layer: "project".into(),
-            corpus: "manual".into(),
-            ..Default::default()
-        })
-        .unwrap();
-    let _saved_b = store_b
-        .store_payload(&StorePayloadRequest {
-            title: "Store B cold".into(),
-            content: cold_marker_content("store-b-c8"),
-            layer: "project".into(),
-            corpus: "manual".into(),
-            ..Default::default()
-        })
-        .unwrap();
+    ingest_episode_span(&store_a, "store-a-c8");
+    ingest_episode_span(&store_b, "store-b-c8");
 
-    let req_a = ExpandSpanRequest {
-        source_ref: saved_a.source_ref.clone(),
+    let req = ExpandSpanRequest {
+        source_ref: HOT_SPAN_SOURCE.into(),
         layer: Some("project".into()),
         corpus: Some("manual".into()),
         chunk_start: Some(0),
         chunk_end: Some(0),
         ..Default::default()
     };
-    let warm = store_a.expand_span(&req_a).unwrap();
+    let warm = store_a.expand_span(&req).unwrap();
     assert!(!warm.chunks.is_empty());
     assert!(warm.chunks[0].content.contains("store-a-c8"));
+    assert_eq!(thaladex_memory::lifecycle::hot_span_cache_stats().entries, 1);
 
-    let hit_b = store_b
-        .expand_span(&ExpandSpanRequest {
-            source_ref: saved_a.source_ref.clone(),
-            layer: Some("project".into()),
-            corpus: Some("manual".into()),
-            chunk_start: Some(0),
-            chunk_end: Some(0),
-            ..Default::default()
-        })
-        .unwrap();
+    let hit_b = store_b.expand_span(&req).unwrap();
     assert!(
-        hit_b.completeness_status == "not_found"
-            || hit_b.chunks.is_empty()
-            || hit_b.withdrawn,
+        hit_b.chunks.iter().any(|c| c.content.contains("store-b-c8")),
+        "store B must read its own SQLite rows, not store A hot cache: {:?}",
+        hit_b.chunks.first().map(|c| &c.content)
+    );
+    assert!(
+        !hit_b.chunks.iter().any(|c| c.content.contains("store-a-c8")),
         "other store root must not reuse hot cache payload from store A"
     );
+}
+
+#[test]
+fn hot_span_cache_bypasses_when_db_file_replaced_on_disk() {
+    let _serial = hot_span_cache_serial_guard();
+    clear_hot_span_cache();
+    hot_span_cache_configure_for_tests(64, thaladex_memory::memory::DEFAULT_HOT_SPAN_MAX_BYTES);
+
+    let dir_a = tempdir().unwrap();
+    let dir_b = tempdir().unwrap();
+    let cfg_a = test_config(dir_a.path());
+    let cfg_b = test_config(dir_b.path());
+    index::build(&cfg_a).unwrap();
+    index::build(&cfg_b).unwrap();
+    let store_a = MemoryStore::open(&cfg_a.state_root).unwrap();
+    let store_b = MemoryStore::open(&cfg_b.state_root).unwrap();
+    ingest_episode_span(&store_a, "replace-alpha-c8");
+    ingest_episode_span(&store_b, "replace-beta-c8");
+
+    let req = ExpandSpanRequest {
+        source_ref: HOT_SPAN_SOURCE.into(),
+        layer: Some("project".into()),
+        corpus: Some("manual".into()),
+        chunk_start: Some(0),
+        chunk_end: Some(0),
+        ..Default::default()
+    };
+    store_a.expand_span(&req).unwrap();
+    store_a.expand_span(&req).unwrap();
+    let warm_stats = thaladex_memory::lifecycle::hot_span_cache_stats();
+    assert!(warm_stats.hits >= 1, "expected hot cache hit before replacement: {warm_stats:?}");
+
+    MemoryStore::close_and_checkpoint_pool(&cfg_a.state_root).unwrap();
+    MemoryStore::close_and_checkpoint_pool(&cfg_b.state_root).unwrap();
+    let db_a = MemoryStore::db_path(&cfg_a.state_root);
+    let db_b = MemoryStore::db_path(&cfg_b.state_root);
+    let tmp_copy = cfg_a.state_root.join("restored.sqlite");
+    fs::copy(&db_b, &tmp_copy).unwrap();
+    let _ = fs::remove_file(cfg_a.state_root.join("memory_layers.sqlite-wal"));
+    let _ = fs::remove_file(cfg_a.state_root.join("memory_layers.sqlite-shm"));
+    fs::rename(&tmp_copy, &db_a).unwrap();
+
+    let store_reopened = MemoryStore::open(&cfg_a.state_root).unwrap();
+    let after = store_reopened.expand_span(&req).unwrap();
+    assert!(
+        after.chunks.iter().any(|c| c.content.contains("replace-beta-c8")),
+        "replaced database file must be read from disk, got: {:?}",
+        after.chunks.first().map(|c| &c.content)
+    );
+    assert!(
+        !after.chunks.iter().any(|c| c.content.contains("replace-alpha-c8")),
+        "hot span cache must not return payload from pre-replacement inode"
+    );
+}
+
+#[cfg(not(unix))]
+#[test]
+fn hot_span_cache_disabled_when_db_identity_not_live() {
+    let _serial = hot_span_cache_serial_guard();
+    clear_hot_span_cache();
+    hot_span_cache_configure_for_tests(64, thaladex_memory::memory::DEFAULT_HOT_SPAN_MAX_BYTES);
+
+    let dir = tempdir().unwrap();
+    let cfg = test_config(dir.path());
+    index::build(&cfg).unwrap();
+    let store = MemoryStore::open(&cfg.state_root).unwrap();
+    assert!(
+        !store.db_file_identity().is_live(),
+        "non-Unix fallback identity must be non-live for this harness"
+    );
+    ingest_episode_span(&store, "non-unix-c8");
+    let req = ExpandSpanRequest {
+        source_ref: HOT_SPAN_SOURCE.into(),
+        layer: Some("project".into()),
+        corpus: Some("manual".into()),
+        chunk_start: Some(0),
+        chunk_end: Some(0),
+        ..Default::default()
+    };
+    store.expand_span(&req).unwrap();
+    store.expand_span(&req).unwrap();
+    let stats = thaladex_memory::lifecycle::hot_span_cache_stats();
+    assert_eq!(
+        stats.entries, 0,
+        "non-live identity must never populate process-global hot span cache: {stats:?}"
+    );
+    assert_eq!(stats.hits, 0, "non-live identity must not hit hot span cache: {stats:?}");
 }
 
 #[test]
