@@ -66,9 +66,9 @@ fn main() -> anyhow::Result<()> {
     let compiled = compile_context(
         &cfg,
         &CompileRequest {
-            query: "retrieval hardening standup".into(),
-            layer: Some("agent_memory".into()),
-            corpus: Some("demo".into()),
+            query: "dx-example-token rotor log".into(),
+            layer: Some("project".into()),
+            corpus: Some("manual".into()),
             token_budget: 1024,
             include_vault: false,
             ..Default::default()
@@ -78,6 +78,12 @@ fn main() -> anyhow::Result<()> {
         "compile completeness_status={} is_complete={}",
         compiled.completeness.completeness_status, compiled.completeness.is_complete
     );
+    let hint = compiled
+        .completeness
+        .recovery_hint
+        .as_deref()
+        .unwrap_or("(no recovery hint)");
+    println!("recovery_hint: {hint}");
 
     let span = store.expand_span(&ExpandSpanRequest {
         source_ref: payload.source_ref.clone(),

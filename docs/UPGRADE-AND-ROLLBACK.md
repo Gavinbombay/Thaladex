@@ -45,7 +45,8 @@ The shipped units (`deploy/thaladex-memory-http.service` and `deploy/thaladex-me
 
 | Profile | CPU | RAM | Disk | GPU / NPU |
 | :--- | :--- | :--- | :--- | :--- |
-| Minimal CPU-only (`configs/v10-rust-only.toml`, empty `endpoints`, `rerank_mode = "rust_heuristic"`) | 2 cores | 4 GiB | 10 GiB for state + modest vault | None |
+| Rust-heuristic HTTP profile (`configs/v10-rust-only.toml`, optional loopback `endpoints = ["http://127.0.0.1:18610/v1/embeddings"]`, `rerank_mode = "rust_heuristic"`) | 2 cores | 4 GiB | 10 GiB for state + modest vault | Optional embedding sidecar on loopback |
+| True zero-sidecar CPU-only (`deploy/thaladex-memory-rust-only.toml.example`, empty `endpoints`, `rerank_mode = "rust_heuristic"`) | 2 cores | 4 GiB | 10 GiB for state + modest vault | None |
 | Recommended (`configs/v10-recommended.toml` with local embeddings + optional Cadence reranker) | 4 cores | 8 GiB | 20 GiB+ state/vault | Optional: embedding host (for example `bge-small-en-v1.5`) and optional Cadence v2.0 rerank sidecar on loopback |
 | Native context proxy (`serve-proxy` with `[proxy]`) | 4 cores | 8 GiB | Same as HTTP profile | Upstream chat host per `llm_endpoint` / `proxy.upstream_url` |
 
@@ -79,6 +80,8 @@ Systemd units set `MemoryMax=4G` as a conservative starter; raise it when indexe
 ## Upgrading from v0.6.0 to v1.0.0-rc.1
 
 Schema user_version stays `8`; the RC upgrades the binary and documentation contract without an in-place migration.
+
+The **1.0.0-rc.1** name is the consolidated release track (documentation, configs, operator guides). Individual integration lanes may still ship a crate and binary that report **`0.6.1`** via `thaladex-memory --version` and `/health` until C8-L5 bumps `Cargo.toml` to `1.0.0-rc.1`. Treat the RC as the compatibility boundary in docs, not the semver string on the binary, when they differ.
 
 1. Stop the running service cleanly so SQLite checkpoints the WAL:
    ```bash

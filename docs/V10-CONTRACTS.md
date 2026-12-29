@@ -1,6 +1,6 @@
 # Thaladex v1.0 Contract Surface
 
-Status: Documents the `1.0.0-rc.1` compatibility boundary (schema user_version `8` unchanged).
+Status: Documents the `1.0.0-rc.1` compatibility boundary (schema user_version `8` unchanged). The RC track name is `1.0.0-rc.1`; `thaladex-memory --version` and `/health` may still report `0.6.1` on pre-consolidation builds until the crate version is bumped.
 
 Scope: Stable CLI entrypoints, HTTP routes, MCP tools, completeness diagnostics, and shipped configuration profiles for operators and integrators.
 
@@ -111,7 +111,7 @@ Partial cold payload behavior is covered by `crates/thaladex-memory/tests/c7_col
 
 ## Configuration compatibility
 
-- Shipped profiles: `configs/v05-*.toml`, `configs/v06-*.toml`, `configs/v10-*.toml`, and `deploy/*.toml.example` must parse through `Config::load` (see `tests/c8_l4_shipped_configs.rs`).
+- Shipped profiles: `configs/v05-*.toml`, `configs/v06-*.toml`, `configs/v10-*.toml`, and `deploy/*.toml.example` must parse through `Config::load` (see `crates/thaladex-memory/tests/c8_l4_shipped_configs.rs`).
 - `bind` must remain loopback (`127.0.0.1` or `::1`).
 - SQLite `user_version` remains `8` (`MEMORY_SCHEMA_VERSION`); newer schemas fail closed.
 - v0.6.x configs without `[proxy]` continue to load; native `serve-proxy` is opt-in via `[proxy]`.

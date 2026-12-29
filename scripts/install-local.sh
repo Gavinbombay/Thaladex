@@ -84,7 +84,13 @@ while [ $# -gt 0 ]; do
   esac
 done
 
+if [ -n "${VERIFY_SHA}" ]; then
+  VERIFY_SHA="$(printf '%s' "${VERIFY_SHA}" | tr '[:upper:]' '[:lower:]')"
+fi
+
 DEST_BIN="${PREFIX%/}/bin/${BIN_NAME}"
+CFG_DIR="${PREFIX%/}/share/thaladex-memory"
+CFG_PATH="${CFG_DIR}/config.toml"
 
 run() {
   if [ "${DRY_RUN}" -eq 1 ]; then
@@ -95,6 +101,14 @@ run() {
 }
 
 if [ "${UNINSTALL}" -eq 1 ]; then
+  if [ "${DRY_RUN}" -eq 1 ]; then
+    if [ -e "${DEST_BIN}" ]; then
+      echo "[dry-run] would remove ${DEST_BIN}"
+    else
+      echo "not installed: ${DEST_BIN}"
+    fi
+    exit 0
+  fi
   if [ -e "${DEST_BIN}" ]; then
     run rm -f "${DEST_BIN}"
     echo "removed ${DEST_BIN}"
@@ -127,6 +141,18 @@ if [ -n "${VERIFY_SHA}" ]; then
   echo "SHA-256 ok: ${ACTUAL}"
 fi
 
+if [ "${DRY_RUN}" -eq 1 ]; then
+  echo "[dry-run] would install ${BIN_SRC} -> ${DEST_BIN}"
+  if [ "${INIT_CONFIG}" -eq 1 ]; then
+    if [ -f "${CFG_PATH}" ]; then
+      echo "keeping existing config intact: ${CFG_PATH}"
+    else
+      echo "[dry-run] would write starter config to ${CFG_PATH}"
+    fi
+  fi
+  exit 0
+fi
+
 mkdir -p "${PREFIX%/}/bin"
 TMP="$(mktemp "${PREFIX%/}/bin/.${BIN_NAME}.XXXXXX")"
 cleanup() {
@@ -134,21 +160,14 @@ cleanup() {
 }
 trap cleanup EXIT
 
-if [ "${DRY_RUN}" -eq 1 ]; then
-  run install -m 0755 "${BIN_SRC}" "${TMP}"
-  run mv -f "${TMP}" "${DEST_BIN}"
-else
-  install -m 0755 "${BIN_SRC}" "${TMP}"
-  mv -f "${TMP}" "${DEST_BIN}"
-fi
+install -m 0755 "${BIN_SRC}" "${TMP}"
+mv -f "${TMP}" "${DEST_BIN}"
 
 if [ "${INIT_CONFIG}" -eq 1 ]; then
-  CFG_DIR="${PREFIX%/}/share/thaladex-memory"
-  CFG_PATH="${CFG_DIR}/config.toml"
-  run mkdir -p "${CFG_DIR}"
-  if [ "${DRY_RUN}" -eq 1 ]; then
-    echo "[dry-run] write starter config to ${CFG_PATH}"
+  if [ -f "${CFG_PATH}" ]; then
+    echo "keeping existing config intact: ${CFG_PATH}"
   else
+    mkdir -p "${CFG_DIR}"
     cat >"${CFG_PATH}" <<'TOML'
 # Starter loopback profile (pure-Rust Stage-2 reranker, local embeddings optional).
 vault_root = "./vault"

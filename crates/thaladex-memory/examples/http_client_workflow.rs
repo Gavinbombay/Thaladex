@@ -4,8 +4,10 @@
 //! Usage:
 //!   cargo run --example http_client_workflow --locked -- http://127.0.0.1:18640
 //!
-//! Start the server in another terminal (loopback only):
+//! Start the server in another terminal (loopback only, from repo root):
+//!   mkdir -p vault state
 //!   thaladex-memory configs/v10-rust-only.toml serve-http
+//! Or copy `deploy/thaladex-memory-rust-only.toml.example` and set absolute vault/state paths.
 //! ```
 #![forbid(unsafe_code)]
 
@@ -53,7 +55,7 @@ fn main() -> anyhow::Result<()> {
     println!("health: {}", health);
 
     let cold_lines: String = (1..=220)
-        .map(|n| format!("http-example-line-{n:04}\n"))
+        .map(|n| format!("http-example-line-{n:04} unique-token\n"))
         .collect();
     let stored = post_json(
         &client,

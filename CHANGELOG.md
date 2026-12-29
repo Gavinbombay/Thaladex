@@ -7,9 +7,11 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [1.0.0-rc.1] - Unreleased
 
+Release track **1.0.0-rc.1** names the v1.0 compatibility boundary in docs and configs. `Cargo.toml` may remain `0.6.1` on this lane, so `thaladex-memory --version` can still print `0.6.1` until a later consolidation bump.
+
 ### Added
 
-- **Production DX (C8-L4)**: Runnable Rust examples (`examples/embedded_memory.rs`, `examples/http_client_workflow.rs`), POSIX `scripts/install-local.sh` (user-prefix install, SHA-256 verification, dry-run, uninstall), `configs/v10-*.toml`, `docs/V10-CONTRACTS.md`, and populated upgrade verification (`scripts/test_c8_l4_dx_upgrade.py` outside the repo root).
+- **Production DX (C8-L4)**: Runnable Rust examples (`crates/thaladex-memory/examples/embedded_memory.rs`, `crates/thaladex-memory/examples/http_client_workflow.rs`), Bash `scripts/install-local.sh` (user-prefix install, SHA-256 verification, dry-run, uninstall), `configs/v10-*.toml`, `docs/V10-CONTRACTS.md`, and populated upgrade verification (`scripts/test_c8_l4_dx_upgrade.py` outside the repo root).
 - **v1.0 contract documentation**: Stable CLI, HTTP, MCP (23 tools), and completeness semantics frozen in `docs/V10-CONTRACTS.md` with schema user_version `8` unchanged.
 
 ### Changed
