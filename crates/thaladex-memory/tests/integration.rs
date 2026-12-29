@@ -173,6 +173,7 @@ fn setup() -> (tempfile::TempDir, Config) {
         default_pack_format: None,
         default_episode_decay: None,
         compile_cache_entries: None,
+        proxy: None,
     };
     (temp, config)
 }

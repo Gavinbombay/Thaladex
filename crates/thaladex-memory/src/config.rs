@@ -123,6 +123,66 @@ pub struct Config {
     /// 100% v0.4.0 compatibility).
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub compile_cache_entries: Option<usize>,
+    /// Optional native Rust context proxy settings (`thaladex-memory CONFIG serve-proxy`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub proxy: Option<ProxyConfig>,
+}
+
+/// Loopback-only native context proxy options (Phase 1 alpha).
+#[derive(Clone, Debug, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ProxyConfig {
+    #[serde(default = "default_proxy_ctx_size")]
+    pub ctx_size: usize,
+    #[serde(default = "default_proxy_compile_budget")]
+    pub compile_budget: usize,
+    #[serde(default = "default_proxy_tail_msgs")]
+    pub tail_msgs: usize,
+    #[serde(default = "default_proxy_tool_overhead")]
+    pub tool_and_template_overhead: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub upstream_url: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub auth_token: Option<String>,
+}
+
+fn default_proxy_ctx_size() -> usize {
+    8192
+}
+
+fn default_proxy_compile_budget() -> usize {
+    1200
+}
+
+fn default_proxy_tail_msgs() -> usize {
+    4
+}
+
+fn default_proxy_tool_overhead() -> usize {
+    256
+}
+
+impl ProxyConfig {
+    pub fn validate(&self, config: &Config) -> Result<()> {
+        ensure!(self.ctx_size >= 512, "proxy.ctx_size must be at least 512");
+        ensure!(self.compile_budget > 0, "proxy.compile_budget must be positive");
+        ensure!(
+            self.tail_msgs > 0 && self.tail_msgs <= 64,
+            "proxy.tail_msgs must be in 1..=64"
+        );
+        if let Some(ref url) = self.upstream_url {
+            config.validate_chat_endpoint(url)?;
+        }
+        if config.llm_endpoint.is_none()
+            && self
+                .upstream_url
+                .as_deref()
+                .is_none_or(|s| s.trim().is_empty())
+        {
+            anyhow::bail!("proxy upstream requires proxy.upstream_url or llm_endpoint");
+        }
+        Ok(())
+    }
 }
 
 impl Default for Config {
@@ -164,6 +224,7 @@ impl Default for Config {
             default_pack_format: None,
             default_episode_decay: None,
             compile_cache_entries: None,
+            proxy: None,
         }
     }
 }
@@ -492,6 +553,9 @@ impl Config {
         }
         if let Some(ref endpoint) = self.llm_endpoint {
             self.validate_chat_endpoint(endpoint)?;
+        }
+        if let Some(ref proxy) = self.proxy {
+            proxy.validate(self)?;
         }
         Ok(())
     }

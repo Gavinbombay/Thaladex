@@ -19,6 +19,7 @@ pub mod log;
 pub mod mcp;
 pub mod memory;
 pub mod ppr;
+pub mod proxy;
 pub mod reader_state;
 pub mod redaction;
 pub mod rerank;

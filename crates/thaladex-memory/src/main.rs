@@ -7,7 +7,7 @@ use std::{
 };
 use thaladex_memory::{config::Config, demo, index, mcp};
 
-const USAGE: &str = "usage: thaladex-memory <init [DIR] [--force] | demo [--port PORT] [--seed-only] | CONFIG [index|serve|serve-http|verify-ledger]>";
+const USAGE: &str = "usage: thaladex-memory <init [DIR] [--force] | demo [--port PORT] [--seed-only] | CONFIG [index|serve|serve-http|serve-proxy|verify-ledger]>";
 
 fn main() -> Result<()> {
     let mut args = std::env::args().skip(1);
@@ -57,8 +57,11 @@ fn main() -> Result<()> {
         index::build(&config)?;
         return thaladex_memory::http::serve(config);
     }
+    if mode == "serve-proxy" {
+        return thaladex_memory::proxy::run_serve_proxy(config);
+    }
     if mode != "serve" {
-        bail!("expected index, serve, serve-http or verify-ledger");
+        bail!("expected index, serve, serve-http, serve-proxy or verify-ledger");
     }
     // SSH stdio transport creates no network listener. Config still rejects nonloopback binds.
     index::build(&config)?;
