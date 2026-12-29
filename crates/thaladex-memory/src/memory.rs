@@ -4719,11 +4719,132 @@ impl MemoryStore {
         Ok(usize::try_from(count).unwrap_or(0))
     }
 
+    fn canonical_blob_source_ref(source_ref: &str) -> Result<Option<String>> {
+        if source_ref.len() >= payload_store::PREFIX.len()
+            && source_ref[..payload_store::PREFIX.len()].eq_ignore_ascii_case(payload_store::PREFIX)
+        {
+            let sha = payload_store::parse_sha(&format!(
+                "{}{}",
+                payload_store::PREFIX,
+                &source_ref[payload_store::PREFIX.len()..]
+            ))?;
+            return Ok(Some(format!("{}{sha}", payload_store::PREFIX)));
+        }
+        Ok(None)
+    }
+
+    fn resolve_payload_expand_source(
+        &self,
+        source_ref: &str,
+        layer: &Option<String>,
+        corpus: &Option<String>,
+    ) -> Result<Option<String>> {
+        if let Some(canonical) = Self::canonical_blob_source_ref(source_ref)? {
+            return Ok(Some(canonical));
+        }
+        let layer = layer.as_deref().unwrap_or("agent_memory");
+        let corpus = corpus.as_deref().unwrap_or("default");
+        validate_label(layer, "layer")?;
+        validate_label(corpus, "corpus")?;
+        self.conn
+            .query_row(
+                "SELECT source_ref FROM payload_blobs WHERE source_ref=?1 AND layer=?2 AND corpus=?3",
+                params![source_ref, layer, corpus],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(Into::into)
+    }
+
+    fn expand_payload_span(
+        &self,
+        req: &ExpandSpanRequest,
+        canonical_source: &str,
+        start: i64,
+        end: i64,
+    ) -> Result<ExpandSpanResult> {
+        let layer = req.layer.as_deref().unwrap_or("agent_memory");
+        let corpus = req.corpus.as_deref().unwrap_or("default");
+        validate_label(layer, "layer")?;
+        validate_label(corpus, "corpus")?;
+        let read = ReadPayloadSpanRequest {
+            source_ref: canonical_source.to_string(),
+            layer: layer.into(),
+            corpus: corpus.into(),
+            chunk_start: usize::try_from(start).context("invalid chunk_start")?,
+            chunk_end: Some(usize::try_from(end).context("invalid chunk_end")?),
+            verify_sha256: req.verify_sha256.unwrap_or(true),
+        };
+        let payload = self.read_payload_span(&read)?;
+        if payload.withdrawn || payload.chunks.is_empty() && payload.status != "ok" {
+            return Ok(ExpandSpanResult {
+                source_ref: canonical_source.to_owned(),
+                withdrawn: payload.withdrawn,
+                completeness_status: payload.completeness_status,
+                ..Default::default()
+            });
+        }
+        let meta = self
+            .conn
+            .query_row(
+                "SELECT pointer_episode_id, title FROM payload_blobs
+                 WHERE source_ref=?1 AND layer=?2 AND corpus=?3",
+                params![canonical_source, layer, corpus],
+                |r| Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?)),
+            )
+            .optional()?;
+        let (pointer_episode_id, title) = meta.unwrap_or((0, String::new()));
+        let window = end - start + 1;
+        let mut known = vec![false; usize::try_from(window).unwrap_or(0)];
+        let mut chunks = Vec::with_capacity(payload.chunks.len());
+        for chunk in payload.chunks {
+            let pos = i64::try_from(chunk.chunk_pos).context("invalid chunk position")?;
+            if (start..=end).contains(&pos) {
+                let idx = usize::try_from(pos - start).unwrap_or(0);
+                if idx < known.len() {
+                    known[idx] = true;
+                }
+            }
+            chunks.push(ExpandedChunk {
+                episode_id: pointer_episode_id,
+                chunk_pos: pos,
+                title: title.clone(),
+                content: chunk.content,
+                content_sha256: chunk.chunk_sha256,
+                event_time: None,
+                source_time_basis: None,
+                role: None,
+                revision: None,
+            });
+        }
+        Ok(ExpandSpanResult {
+            source_ref: canonical_source.to_owned(),
+            chunks,
+            missing_chunk_positions: (start..=end.min(
+                payload.total_chunks.saturating_sub(1) as i64,
+            ))
+                .filter(|pos| {
+                    usize::try_from(pos - start)
+                        .ok()
+                        .is_some_and(|idx| idx < known.len() && !known[idx])
+                })
+                .collect(),
+            total_known_chunks: payload.total_chunks,
+            has_more_before: payload.has_more_before,
+            has_more_after: payload.has_more_after,
+            completeness_status: payload.completeness_status,
+            ..Default::default()
+        })
+    }
+
     /// Read tombstones, coordinates and bodies from one SQLite snapshot. Only
     /// fetch bodies by ID after checking visibility and the first withdrawal.
     pub fn expand_span(&self, req: &ExpandSpanRequest) -> Result<ExpandSpanResult> {
         let (start, end) = req.bounds()?;
         let source_ref = req.source_ref.trim();
+        if let Some(canonical) = self.resolve_payload_expand_source(source_ref, &req.layer, &req.corpus)? {
+            return self.expand_payload_span(req, &canonical, start, end);
+        }
         let tx = self.conn.unchecked_transaction()?;
         let scope = params![source_ref, req.layer, req.corpus];
         let withdrawn: bool = tx.query_row(
@@ -9071,7 +9192,7 @@ impl MemoryStore {
                 "provide a source reference or a complete event key");
         let mut withdrawn_episodes: Vec<i64> = Vec::new();
         let mut tombstoned = 0usize;
-        let mut withdrawn_blob = None;
+        let mut withdrawn_blob: Option<String> = None;
 
         if let (Some(pid), Some(eid)) = (
             producer_id.map(str::trim).filter(|s| !s.is_empty()),
@@ -9098,7 +9219,19 @@ impl MemoryStore {
             withdrawn_episodes.extend(ids);
         }
 
-        if let Some(sref) = source_ref.map(str::trim).filter(|s| !s.is_empty()) {
+        if let Some(raw) = source_ref.map(str::trim).filter(|s| !s.is_empty()) {
+            let mut sref = raw.to_string();
+            if sref.len() >= payload_store::PREFIX.len()
+                && sref[..payload_store::PREFIX.len()].eq_ignore_ascii_case(payload_store::PREFIX)
+            {
+                let sha = payload_store::parse_sha(&format!(
+                    "{}{}",
+                    payload_store::PREFIX,
+                    &sref[payload_store::PREFIX.len()..]
+                ))?;
+                sref = format!("{}{sha}", payload_store::PREFIX);
+            }
+            let sref = sref.as_str();
             let mut stmt = tx.prepare(
                 "SELECT id, producer_id, event_id FROM episodes
                  WHERE (source_ref = ?1 OR (source_ref IS NULL AND source = ?1))
@@ -9115,7 +9248,7 @@ impl MemoryStore {
                     params![sref, sha, scope_layer, scope_corpus],
                 )?;
                 if matched > 0 {
-                    withdrawn_blob = Some(sha);
+                    withdrawn_blob = Some(sha.to_string());
                 }
             }
             let should_tombstone_sref = (scope_layer.is_none() && scope_corpus.is_none())
@@ -9198,7 +9331,7 @@ impl MemoryStore {
             )?;
         }
         tx.commit()?;
-        if let Some(sha) = withdrawn_blob {
+        if let Some(sha) = withdrawn_blob.as_deref() {
             self.remove_unreferenced_payload(sha)?;
         }
         Ok(json!({

@@ -12,8 +12,10 @@ use std::{
 use tempfile::tempdir;
 use thaladex_memory::{
     config::Config,
-    http, mcp,
-    memory::{MemoryStore, ReadPayloadSpanRequest, StorePayloadRequest},
+    http, index, mcp,
+    memory::{
+        ExpandSpanRequest, MemoryStore, ReadPayloadSpanRequest, StorePayloadRequest,
+    },
 };
 
 fn request(content: String) -> StorePayloadRequest {
@@ -476,7 +478,12 @@ fn mcp_catalog_and_stdio_payload_round_trip() {
     }
     drop(stdin);
     let output = child.wait_with_output().unwrap();
-    assert!(output.status.success());
+    assert!(
+        output.status.success(),
+        "stderr: {}\nstdout: {}",
+        String::from_utf8_lossy(&output.stderr),
+        String::from_utf8_lossy(&output.stdout)
+    );
     let replies: Vec<Value> = String::from_utf8(output.stdout)
         .unwrap()
         .lines()
@@ -490,4 +497,88 @@ fn mcp_catalog_and_stdio_payload_round_trip() {
     assert_eq!(replies[0]["sha256"], sha);
     assert_eq!(replies[1]["chunks"][0]["chunk_pos"], 1);
     assert_eq!(replies[1]["chunks"][0]["content"], &text[4096..8192]);
+}
+
+#[test]
+fn store_payload_stdio_line_qualifies_after_default_cap() {
+    let cfg = Config {
+        max_payload_bytes: 1_100_000,
+        ..Default::default()
+    };
+    let text = "a".repeat(cfg.max_payload_bytes);
+    let line = json!({
+        "jsonrpc":"2.0","id":1,"method":"tools/call",
+        "params":{"name":"memory_store_payload","arguments":{"title":"log","content":text}}
+    })
+    .to_string();
+    assert!(line.len() > 1_048_576);
+    let prefix = &line[..1_048_577];
+    assert!(
+        mcp::stdio_line_qualifies_for_payload_body(prefix),
+        "prefix must qualify for extended stdio read"
+    );
+}
+
+#[test]
+fn withdraw_canonicalizes_blob_sha_case_and_unlinks_cold_store() {
+    let dir = tempdir().unwrap();
+    let store = MemoryStore::open(dir.path()).unwrap();
+    let saved = store.store_payload(&request("indexed line\n".repeat(5000))).unwrap();
+    let file = path(dir.path(), &saved.sha256);
+    assert!(file.exists());
+    let upper = format!("blob:sha256:{}", saved.sha256.to_uppercase());
+    let mixed = format!(
+        "blob:sha256:{}{}",
+        saved.sha256[..32].to_uppercase(),
+        &saved.sha256[32..],
+    );
+    store
+        .withdraw_source(Some(upper.as_str()), None, None, Some("case_regression"))
+        .unwrap();
+    for src in [&saved.source_ref, &mixed, &upper] {
+        let span = store.read_payload_span(&read(src)).unwrap();
+        assert!(span.withdrawn, "read_payload_span must hide {src}");
+        assert!(span.chunks.is_empty());
+    }
+    let expanded = store
+        .expand_span(&ExpandSpanRequest {
+            source_ref: saved.source_ref.clone(),
+            ..Default::default()
+        })
+        .unwrap();
+    assert!(expanded.withdrawn);
+    assert!(expanded.chunks.is_empty());
+    assert!(!file.exists());
+}
+
+#[test]
+fn stdio_rejects_oversized_non_payload_tools_at_default_cap() {
+    const MCP_LIMIT: usize = 1_048_576;
+    let dir = tempdir().unwrap();
+    let cfg = Config {
+        state_root: dir.path().join("state"),
+        vault_root: dir.path().join("vault"),
+        max_payload_bytes: 1_100_000,
+        ..Default::default()
+    };
+    fs::create_dir_all(&cfg.vault_root).unwrap();
+    fs::create_dir_all(&cfg.state_root).unwrap();
+    index::build(&cfg).unwrap();
+    let file = dir.path().join("config.json");
+    fs::write(&file, serde_json::to_vec(&cfg).unwrap()).unwrap();
+    let padding = "z".repeat(MCP_LIMIT);
+    let line = format!(
+        r#"{{"jsonrpc":"2.0","id":9,"method":"tools/call","params":{{"name":"search","arguments":{{"query":"{padding}"}}}}}}"#
+    );
+    assert!(line.len() > MCP_LIMIT);
+    let mut child = Command::new(env!("CARGO_BIN_EXE_thaladex-memory"))
+        .arg(&file)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    writeln!(child.stdin.take().unwrap(), "{line}").unwrap();
+    let output = child.wait_with_output().unwrap();
+    assert!(!output.status.success());
 }

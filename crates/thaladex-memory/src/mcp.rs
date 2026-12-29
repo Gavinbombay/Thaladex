@@ -17,6 +17,23 @@ pub fn tools() -> Value {
     tool_catalog(crate::config::default_max_payload_bytes())
 }
 
+/// True when a buffered MCP stdio line may continue past the default cap.
+pub fn stdio_line_qualifies_for_payload_body(buf: &str) -> bool {
+    let tools_call = buf.contains("\"tools/call\"") || buf.contains("tools/call");
+    if !tools_call {
+        return false;
+    }
+    if buf.contains("\"memory_store_payload\"") || buf.contains("memory_store_payload\"") {
+        return true;
+    }
+    // serde_json sorts object keys, so params.arguments (with the huge content field)
+    // often appears before params.name on store_payload calls.
+    tools_call
+        && buf.contains("\"arguments\"")
+        && buf.contains("\"content\"")
+        && !buf.contains("\"query\"")
+}
+
 fn tool_catalog(max_payload_bytes: usize) -> Value {
     Value::Array(vec![
         json!({
@@ -1352,4 +1369,31 @@ pub fn dispatch(config: &Config, request: &Value) -> Option<Value> {
         }
     };
     Some(json!({"jsonrpc":"2.0","id":id,"result":result}))
+}
+
+#[cfg(test)]
+mod stdio_limit_tests {
+    use super::stdio_line_qualifies_for_payload_body;
+
+    #[test]
+    fn only_store_payload_tool_calls_qualify_for_extended_stdio_reads() {
+        assert!(stdio_line_qualifies_for_payload_body(
+            r#"{"method":"tools/call","params":{"name":"memory_store_payload","arguments":{"title":"t","content":"abc"}}}"#
+        ));
+        assert!(stdio_line_qualifies_for_payload_body(
+            r#"{"params":{"name":"memory_store_payload"},"method":"tools/call"}"#
+        ));
+        assert!(!stdio_line_qualifies_for_payload_body(
+            r#"{"method":"tools/call","params":{"name":"search","arguments":{"query":"x"}}}"#
+        ));
+        assert!(stdio_line_qualifies_for_payload_body(
+            r#"{"method":"tools/call","params":{"arguments":{"content":"aaa","title":"t"},"name":"memory_store_payload"}}"#
+        ));
+        assert!(stdio_line_qualifies_for_payload_body(
+            r#"{"id":1,"jsonrpc":"2.0","method":"tools/call","params":{"arguments":{"content":"aaa"}}}"#
+        ));
+        assert!(!stdio_line_qualifies_for_payload_body(
+            r#"{"method":"tools/call","params":{"name":"memory_store_payload"#,
+        ));
+    }
 }

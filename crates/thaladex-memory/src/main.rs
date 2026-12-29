@@ -9,6 +9,61 @@ use thaladex_memory::{config::Config, demo, index, mcp};
 
 const USAGE: &str = "usage: thaladex-memory <init [DIR] [--force] | demo [--port PORT] [--seed-only] | CONFIG [index|serve|serve-http|serve-proxy|verify-ledger]>";
 
+const MCP_LIMIT: usize = 1_048_576;
+
+fn discard_until_newline(input: &mut impl Read) -> Result<()> {
+    let mut buf = [0u8; 65_536];
+    loop {
+        let read = input.read(&mut buf)?;
+        if read == 0 || buf[..read].contains(&b'\n') {
+            break;
+        }
+    }
+    Ok(())
+}
+
+fn read_stdio_json_line(input: &mut impl BufRead, payload_limit: usize) -> Result<Option<String>> {
+    let mut line = String::new();
+    let initial = input
+        .by_ref()
+        .take((MCP_LIMIT as u64).saturating_add(1))
+        .read_line(&mut line)?;
+    if initial == 0 {
+        return Ok(None);
+    }
+    if line.ends_with('\n') {
+        return Ok(Some(line));
+    }
+    if !mcp::stdio_line_qualifies_for_payload_body(&line) {
+        discard_until_newline(input.by_ref())?;
+        bail!("MCP message exceeds configured limit");
+    }
+    if payload_limit <= MCP_LIMIT {
+        discard_until_newline(input.by_ref())?;
+        bail!("MCP message exceeds configured limit");
+    }
+    while !line.ends_with('\n') {
+        if line.len() > payload_limit {
+            discard_until_newline(input.by_ref())?;
+            bail!("MCP message exceeds tool limit");
+        }
+        let mut extra = String::new();
+        let remaining = (payload_limit as u64)
+            .saturating_add(1)
+            .saturating_sub(line.len() as u64);
+        let read = input.by_ref().take(remaining).read_line(&mut extra)?;
+        if read == 0 {
+            break;
+        }
+        line.push_str(&extra);
+    }
+    if line.len() > payload_limit {
+        discard_until_newline(input.by_ref())?;
+        bail!("MCP message exceeds tool limit");
+    }
+    Ok(Some(line))
+}
+
 fn main() -> Result<()> {
     let mut args = std::env::args().skip(1);
     let first = args.next().context(USAGE)?;
@@ -78,31 +133,17 @@ fn main() -> Result<()> {
             }
         }
     });
-    const MCP_LIMIT: usize = 1_048_576;
-    let line_limit = config.payload_body_limit().max(MCP_LIMIT);
     let stdin = io::stdin();
     let mut input = stdin.lock();
     let mut output = io::stdout().lock();
     loop {
-        let mut line = String::new();
-        let count = input.by_ref().take(line_limit as u64 + 1).read_line(&mut line)?;
-        if count == 0 {
+        let active = Config::load(&config_path)?;
+        let Some(line) = read_stdio_json_line(&mut input, active.payload_body_limit())? else {
             let _ = thaladex_memory::memory::MemoryStore::close_and_checkpoint_pool(&config.state_root);
             break;
-        }
-        if count > line_limit {
-            bail!("MCP message exceeds configured limit");
-        }
+        };
         let response = match serde_json::from_str::<serde_json::Value>(&line) {
-            Ok(request) => {
-                let config = Config::load(&config_path)?;
-                let payload = request["method"] == "tools/call"
-                    && request["params"]["name"] == "memory_store_payload";
-                if count > if payload { config.payload_body_limit() } else { MCP_LIMIT } {
-                    bail!("MCP message exceeds tool limit");
-                }
-                mcp::dispatch(&config, &request)
-            }
+            Ok(request) => mcp::dispatch(&active, &request),
             Err(_) => Some(
                 serde_json::json!({"jsonrpc":"2.0","id":null,"error":{"code":-32700,"message":"Parse error"}}),
             ),
@@ -113,4 +154,33 @@ fn main() -> Result<()> {
         }
     }
     Ok(())
+}
+
+#[cfg(test)]
+mod stdio_read_tests {
+    use super::*;
+    use std::io::Cursor;
+
+    #[test]
+    fn reads_store_payload_lines_past_default_cap() {
+        let text = "a".repeat(1_100_000);
+        let line = format!(
+            "{{\"jsonrpc\":\"2.0\",\"id\":1,\"method\":\"tools/call\",\"params\":{{\"name\":\"memory_store_payload\",\"arguments\":{{\"title\":\"log\",\"content\":\"{text}\"}}}}}}\n"
+        );
+        let limit = 1_100_000usize.saturating_mul(6).saturating_add(16_384);
+        let mut input = Cursor::new(line.as_bytes());
+        let out = read_stdio_json_line(&mut input, limit).unwrap().unwrap();
+        assert_eq!(out.len(), line.len());
+        assert!(mcp::stdio_line_qualifies_for_payload_body(&out));
+    }
+
+    #[test]
+    fn rejects_oversized_search_lines_at_default_cap() {
+        let padding = "z".repeat(MCP_LIMIT);
+        let line = format!(
+            "{{\"jsonrpc\":\"2.0\",\"id\":9,\"method\":\"tools/call\",\"params\":{{\"name\":\"search\",\"arguments\":{{\"query\":\"{padding}\"}}}}}}\n"
+        );
+        let mut input = Cursor::new(line.as_bytes());
+        assert!(read_stdio_json_line(&mut input, 6_000_000).is_err());
+    }
 }

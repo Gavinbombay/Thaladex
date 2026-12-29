@@ -585,7 +585,10 @@ pub(crate) fn span_call(source: &str, start: i64, last: i64, scope: Option<(&str
     let filters = scope.map_or_else(String::new, |(layer, corpus)| {
         format!(", layer=\"{layer}\", corpus=\"{corpus}\"")
     });
-    Some(format!("memory_expand_span(source_ref={source}, chunk_start={start}, chunk_end={end}{filters})"))
+    let call = format!(
+        "memory_expand_span(source_ref={source}, chunk_start={start}, chunk_end={end}{filters})"
+    );
+    Some(call.replace(']', ""))
 }
 
 fn apply_base_recovery_hints(report: &mut CompletenessReport, token_budget: usize, tokens_used: usize) {

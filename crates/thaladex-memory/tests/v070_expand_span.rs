@@ -7,8 +7,13 @@ use thaladex_memory::{
     completeness::{CompletenessReport, PartialSourceSpan, apply_actionable_recovery_hints},
     config::Config,
     http, index, mcp,
-    memory::{BatchEpisodeInput, BatchIngestRequest, ExpandSpanRequest, MemoryStore, NewEpisode},
+    memory::{
+        BatchEpisodeInput, BatchIngestRequest, ExpandSpanRequest, MemoryStore, NewEpisode,
+        StorePayloadRequest,
+    },
 };
+
+const BURIED_MARKER: &str = "LUNA-BURIED-LINE-300-ROTORS";
 
 const SOURCE: &str = "doc://rotor";
 
@@ -507,4 +512,132 @@ fn only_partial_source_refs_receive_expand_hints_even_under_budget_pressure() {
     let before = serde_json::to_vec(&complete).unwrap();
     apply_actionable_recovery_hints(&mut complete, 256, 220);
     assert_eq!(before, serde_json::to_vec(&complete).unwrap());
+}
+
+fn payload_with_buried_line() -> String {
+    (0..2000)
+        .map(|line| {
+            if line == 299 {
+                format!("{BURIED_MARKER}\n")
+            } else {
+                format!("filler line {line:05} padding data\n")
+            }
+        })
+        .collect()
+}
+
+#[test]
+fn oversized_payload_pointer_expand_span_and_uppercase_withdraw() {
+    let (_dir, cfg, store) = fixture();
+    index::build(&cfg).unwrap();
+    let content = payload_with_buried_line();
+    assert!(content.len() > 24 * 1024);
+    let saved = store
+        .store_payload(&StorePayloadRequest {
+            title: "Rotor deployment log".into(),
+            content,
+            layer: "project".into(),
+            corpus: "manual".into(),
+            ..Default::default()
+        })
+        .unwrap();
+    let pack = compile_context(
+        &cfg,
+        &CompileRequest {
+            query: "Rotor deployment log".into(),
+            layer: Some("project".into()),
+            corpus: Some("manual".into()),
+            include_vault: false,
+            token_budget: 2048,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert!(
+        pack.compiled_text.contains(&saved.source_ref)
+            || pack.compiled_text.contains("memory_read_payload_span"),
+        "{}",
+        pack.compiled_text
+    );
+    let expand_args = json!({
+        "source_ref": saved.source_ref,
+        "layer": "project",
+        "corpus": "manual"
+    });
+    let assert_span = |value: &Value| {
+        assert_eq!(value["withdrawn"], false);
+        let joined: String = value["chunks"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|c| c["content"].as_str().unwrap())
+            .collect();
+        assert!(joined.contains(BURIED_MARKER), "{joined}");
+    };
+    assert_span(
+        &serde_json::to_value(
+            store
+                .expand_span(&ExpandSpanRequest {
+                    source_ref: saved.source_ref.clone(),
+                    layer: Some("project".into()),
+                    corpus: Some("manual".into()),
+                    ..Default::default()
+                })
+                .unwrap(),
+        )
+        .unwrap(),
+    );
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let http_value = rt.block_on(async {
+        let app = http::router(cfg.clone()).unwrap();
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!(
+            "http://{}/v1/memory/expand_span",
+            listener.local_addr().unwrap()
+        );
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+        let client = reqwest::Client::builder().no_proxy().build().unwrap();
+        let value: Value = client
+            .post(&url)
+            .json(&expand_args)
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        server.abort();
+        value
+    });
+    assert_span(&http_value);
+    let mcp_value = mcp::dispatch(
+        &cfg,
+        &json!({
+            "id": 4,
+            "jsonrpc": "2.0",
+            "method": "tools/call",
+            "params": {"name": "memory_expand_span", "arguments": expand_args}
+        }),
+    )
+    .unwrap()["result"]["structuredContent"]
+        .clone();
+    assert_span(&mcp_value);
+    let upper = format!("blob:sha256:{}", saved.sha256.to_uppercase());
+    store
+        .withdraw_source(Some(&upper), None, None, Some("integration withdraw"))
+        .unwrap();
+    let blocked = store
+        .expand_span(&ExpandSpanRequest {
+            source_ref: saved.source_ref.clone(),
+            layer: Some("project".into()),
+            corpus: Some("manual".into()),
+            ..Default::default()
+        })
+        .unwrap();
+    assert!(blocked.withdrawn && blocked.chunks.is_empty());
+    let blob_root = cfg.state_root.join("blobs/sha256");
+    let blob = blob_root
+        .join(&saved.sha256[..2])
+        .join(format!("{}.blob", saved.sha256));
+    assert!(!blob.exists());
 }
