@@ -555,7 +555,7 @@ fn oversized_payload_pointer_expand_span_and_uppercase_withdraw() {
     .unwrap();
     assert!(
         pack.compiled_text.contains(&saved.source_ref)
-            || pack.compiled_text.contains("memory_read_payload_span"),
+            || pack.compiled_text.contains("memory_expand_span"),
         "{}",
         pack.compiled_text
     );

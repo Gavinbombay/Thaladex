@@ -48,7 +48,7 @@ pub fn offload_oversized_tool_output(
         ..Default::default()
     })?;
     Ok(format!(
-        "Oversized tool output stored at {} ({} bytes). Expand with memory_read_payload_span.",
+        "Oversized tool output stored at {} ({} bytes). Expand with memory_expand_span.",
         stored.source_ref, stored.total_bytes
     ))
 }

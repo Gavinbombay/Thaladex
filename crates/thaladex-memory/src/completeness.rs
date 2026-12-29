@@ -546,6 +546,12 @@ pub fn apply_actionable_recovery_hints(
     apply_scoped_recovery_hints(report, token_budget, tokens_used, &BTreeMap::new());
 }
 
+fn is_cold_payload_partial(p: &PartialSourceSpan) -> bool {
+    p.container_kind == "source_ref"
+        && p.retrieved_spans == 0
+        && !p.container_id.starts_with("source_episode_group:")
+}
+
 pub(crate) fn apply_scoped_recovery_hints(
     report: &mut CompletenessReport,
     token_budget: usize,
@@ -553,6 +559,24 @@ pub(crate) fn apply_scoped_recovery_hints(
     source_calls: &BTreeMap<String, String>,
 ) {
     apply_base_recovery_hints(report, token_budget, tokens_used);
+    if !report.budget_displaced
+        && let Some(p) = report
+            .partial_containers
+            .iter()
+            .find(|p| is_cold_payload_partial(p))
+    {
+        let max_pos = p.total_spans.saturating_sub(1);
+        if let Some(call) = source_calls
+            .get(&p.container_id)
+            .cloned()
+            .or_else(|| span_call(&p.container_id, 0, max_pos as i64, None))
+        {
+            report.recovery_hint = Some(format!(
+                "Cold payload stub only; valid chunk_start is 0..{max_pos} (chunk indices are NOT line numbers). Use {call}."
+            ));
+            return;
+        }
+    }
     if let Some(hint) = &mut report.recovery_hint
         && let Some(call) = report.partial_containers.iter()
             .filter(|p| p.container_kind == "source_ref")

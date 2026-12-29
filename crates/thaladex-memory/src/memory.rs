@@ -2438,8 +2438,9 @@ impl MemoryStore {
         } else {
             let head: String = req.content.chars().take(512).collect();
             let excerpt = head.lines().take(4).collect::<Vec<_>>().join("\n");
+            let max_chunk_pos = chunk_count.saturating_sub(1);
             let summary = format!(
-                "{label} | {} bytes, {line_count} lines, {chunk_count} chunks\nSHA-256 {sha}\nExpand with memory_read_payload_span using source_ref {source}.\n{excerpt}",
+                "{label} | {} bytes, {line_count} lines, {chunk_count} chunks\nSHA-256 {sha}\nExpand with memory_expand_span using source_ref {source} (chunk_start 0..{max_chunk_pos}; lines are NOT chunk numbers).\n{excerpt}",
                 bytes.len()
             );
             redaction::check_secrets(&summary)?;
@@ -8958,6 +8959,7 @@ impl MemoryStore {
         }
 
         let mut checked_source_groups: HashSet<(String, String, String)> = HashSet::new();
+        let mut checked_cold_payloads: HashSet<(String, String, String)> = HashSet::new();
 
         for &ep_id in &all_ep_ids {
             if !whole_episodes_selected.contains(&ep_id)
@@ -9043,6 +9045,46 @@ impl MemoryStore {
                             total_spans: siblings.len(),
                         });
                     }
+                }
+            }
+
+            let cold_blob: Option<(String, String, String, i64)> = self
+                .conn
+                .query_row(
+                    "SELECT pb.source_ref, pb.layer, pb.corpus, pb.chunk_count
+                     FROM payload_blobs pb
+                     WHERE pb.pointer_episode_id = ?1
+                       AND pb.withdrawn = 0
+                       AND (?2 IS NULL OR pb.layer = ?2)
+                       AND (?3 IS NULL OR pb.corpus = ?3)
+                       AND NOT EXISTS(
+                           SELECT 1 FROM v06_sources s
+                           WHERE s.episode_id = pb.pointer_episode_id AND s.withdrawn = 1)",
+                    params![ep_id, layer, corpus],
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+                )
+                .optional()?;
+            if let Some((sref, elayer, ecorpus, chunk_count)) = cold_blob {
+                let total = chunk_count.max(0) as usize;
+                if total > 0
+                    && !Self::source_withdrawn(&self.conn, &sref, &elayer, &ecorpus)?
+                    && checked_cold_payloads.insert((elayer.clone(), ecorpus.clone(), sref.clone()))
+                {
+                    let last = chunk_count.saturating_sub(1);
+                    if let Some(call) = crate::completeness::span_call(
+                        &sref,
+                        0,
+                        last,
+                        Some((&elayer, &ecorpus)),
+                    ) {
+                        partials.source_calls.insert(sref.clone(), call);
+                    }
+                    partials.spans.push(crate::completeness::PartialSourceSpan {
+                        container_id: sref,
+                        container_kind: "source_ref".to_string(),
+                        retrieved_spans: 0,
+                        total_spans: total,
+                    });
                 }
             }
         }

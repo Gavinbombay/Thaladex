@@ -91,7 +91,7 @@ fn oversized_dedup_reuses_one_private_blob_and_one_searchable_pointer() {
     for expected in [
         "deploy/42",
         "3000 lines",
-        "memory_read_payload_span",
+        "memory_expand_span",
         &first.sha256,
     ] {
         assert!(summary.contains(expected));
