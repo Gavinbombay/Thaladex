@@ -3255,7 +3255,11 @@ pub fn compile_candidates_with_options(
                 .terms
                 .iter()
                 .any(|term| query_tok_terms.contains(term));
-            let non_positive_gain = top_mmr_score > 0.0
+            let supersession_linked = selected.iter().any(|sel| {
+                confirmed_supersession_linked(&cand.id, &sel.id, &opts.provenance)
+            });
+            let non_positive_gain = !supersession_linked
+                && top_mmr_score > 0.0
                 && mmr_selected_count >= 1
                 && mmr_raw <= 0.0
                 && !has_query_term
@@ -3278,9 +3282,6 @@ pub fn compile_candidates_with_options(
                 }
             }
 
-            let supersession_linked = selected.iter().any(|sel| {
-                confirmed_supersession_linked(&cand.id, &sel.id, &opts.provenance)
-            });
             // A distinguishing value prevents a false duplicate classification.
             // It does not turn a negative marginal contribution into a useful hit.
             if !supersession_linked && (dup_exact || jaccard_dup || mmr_redundant) {
@@ -4476,10 +4477,15 @@ pub(crate) fn compile_context_with_build(
                 .filter(|h| h.get("record_type").and_then(Value::as_str) == Some("fact"))
                 .filter_map(|h| h.get("id").and_then(Value::as_i64))
                 .collect();
-            let top_score = mem_hits
+            let max_hit_score = mem_hits
                 .iter()
                 .filter_map(|h| h.get("score").and_then(Value::as_f64))
-                .fold(0.5_f64, f64::max);
+                .fold(0.0_f64, f64::max);
+            let top_score = if max_hit_score > 0.0 {
+                max_hit_score
+            } else {
+                0.5_f64
+            };
 
             // Recover user facts improperly marked superseded by assistant episodes in pre-existing stores.
             for cf in &chain_facts {
@@ -4504,7 +4510,7 @@ pub(crate) fn compile_context_with_build(
                         "corpus": cf.corpus,
                         "citation": cf.citation,
                         "excerpt": cf.statement,
-                        "score": top_score * 1.05,
+                        "score": top_score * 0.99,
                         "status": cf.status,
                         "valid_from": cf.valid_from,
                         "valid_until": cf.valid_until,
@@ -4541,7 +4547,7 @@ pub(crate) fn compile_context_with_build(
                             "corpus": cf.corpus,
                             "citation": cf.citation,
                             "excerpt": cf.statement,
-                            "score": top_score * 1.05,
+                            "score": top_score * 0.99,
                             "status": cf.status,
                             "valid_from": cf.valid_from,
                             "valid_until": cf.valid_until,
@@ -4564,10 +4570,15 @@ pub(crate) fn compile_context_with_build(
                 .filter(|h| h.get("record_type").and_then(Value::as_str) == Some("fact"))
                 .filter_map(|h| h.get("id").and_then(Value::as_i64))
                 .collect();
-            let top_score = mem_hits
+            let max_hit_score = mem_hits
                 .iter()
                 .filter_map(|h| h.get("score").and_then(Value::as_f64))
-                .fold(0.5_f64, f64::max);
+                .fold(0.0_f64, f64::max);
+            let score_floor = if max_hit_score > 0.0 {
+                max_hit_score
+            } else {
+                0.5_f64
+            };
             let hits_snapshot: Vec<Value> = mem_hits.clone();
             for h in hits_snapshot {
                 if h.get("record_type").and_then(Value::as_str) != Some("fact") {
@@ -4587,6 +4598,11 @@ pub(crate) fn compile_context_with_build(
                 else {
                     continue;
                 };
+                let active_hit_score = h
+                    .get("score")
+                    .and_then(Value::as_f64)
+                    .filter(|s| *s > 0.0)
+                    .unwrap_or(score_floor);
                 mem_hits.push(json!({
                     "record_type": "fact",
                     "id": old_f.id,
@@ -4595,7 +4611,7 @@ pub(crate) fn compile_context_with_build(
                     "corpus": old_f.corpus,
                     "citation": old_f.citation,
                     "excerpt": old_f.statement,
-                    "score": top_score * 1.05,
+                    "score": active_hit_score * 0.99,
                     "status": old_f.status,
                     "valid_from": old_f.valid_from,
                     "valid_until": old_f.valid_until,
@@ -7675,10 +7691,26 @@ mod tests {
         assert!(!r_cur.compiled_text.contains("Toyota"));
 
         let r_jan = compile_context(&cfg, &mk_req("What car did I drive in January 2026?")).unwrap();
-        assert_eq!(r_jan.selected[0].id, format!("fact:{}", f1.id), "jan={:?}", r_jan.selected);
+        assert!(
+            r_jan
+                .selected
+                .iter()
+                .any(|s| s.id == format!("fact:{}", f1.id)),
+            "jan historical predecessor must stay selected: {:?}",
+            r_jan.selected
+        );
+        assert!(r_jan.compiled_text.contains("Ford"));
 
         let r_apr = compile_context(&cfg, &mk_req("What car did I drive in April 2026?")).unwrap();
-        assert_eq!(r_apr.selected[0].id, format!("fact:{}", f2.id), "apr={:?}", r_apr.selected);
+        assert!(
+            r_apr
+                .selected
+                .iter()
+                .any(|s| s.id == format!("fact:{}", f2.id)),
+            "apr historical predecessor must stay selected: {:?}",
+            r_apr.selected
+        );
+        assert!(r_apr.compiled_text.contains("Toyota"));
 
         // Withdrawing Toyota removes it from BOTH current and April historical queries.
         store.withdraw_source_scoped(Some("car-mar"), None, None, Some("retract"), Some("agent_memory"), Some("task")).unwrap();

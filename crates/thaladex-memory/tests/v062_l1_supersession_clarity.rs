@@ -1,5 +1,6 @@
 //! Lever L1: clean supersession vs contradiction and history predecessor surfacing.
 
+use std::collections::HashSet;
 use std::fs;
 use std::path::Path;
 use tempfile::tempdir;
@@ -65,6 +66,100 @@ fn seed_supersession_pair(
         })
         .unwrap();
     (old, new)
+}
+
+#[test]
+fn history_handover_query_keeps_all_six_facts_and_prefix_order() {
+    let dir = tempdir().unwrap();
+    let cfg = test_config(dir.path());
+    let store = MemoryStore::open(&cfg.state_root).unwrap();
+    let corpus = "handover_six";
+
+    let (old_a, new_a) = seed_supersession_pair(&store, corpus, "RelayAlpha");
+    let (old_b, new_b) = seed_supersession_pair(&store, corpus, "RelayBravo");
+
+    let check_ep = store
+        .add_episode(&NewEpisode {
+            layer: "project".to_string(),
+            corpus: corpus.to_string(),
+            title: "Handover assurance".to_string(),
+            content: "handover checks".to_string(),
+            source: "handover-bank".to_string(),
+        })
+        .unwrap();
+    let passive_a = store
+        .add_fact(&NewFact {
+            episode_id: check_ep.id,
+            statement: "Morgan checked the RelayAlpha handover packet against the shipping manifest."
+                .to_string(),
+            valid_from: Some("2026-02-10T00:00:00Z".to_string()),
+            ..Default::default()
+        })
+        .unwrap();
+    let passive_b = store
+        .add_fact(&NewFact {
+            episode_id: check_ep.id,
+            statement: "Jordan checked the RelayBravo handover packet against the billing ledger."
+                .to_string(),
+            valid_from: Some("2026-02-11T00:00:00Z".to_string()),
+            ..Default::default()
+        })
+        .unwrap();
+    index::build(&cfg).unwrap();
+
+    let resp = compiler::compile_context(
+        &cfg,
+        &CompileRequest {
+            query: "handover details for RelayAlpha and RelayBravo: what each replaced, and who checked each item"
+                .to_string(),
+            layer: Some("project".to_string()),
+            corpus: Some(corpus.to_string()),
+            token_budget: 4096,
+            include_vault: false,
+            ..Default::default()
+        },
+    )
+    .unwrap();
+
+    let expected_ids: HashSet<String> = [
+        old_a.id,
+        new_a.id,
+        old_b.id,
+        new_b.id,
+        passive_a.id,
+        passive_b.id,
+    ]
+    .into_iter()
+    .map(|id| format!("fact:{id}"))
+    .collect();
+    let sel_ids: HashSet<String> = resp.selected.iter().map(|s| s.id.clone()).collect();
+    assert_eq!(
+        sel_ids, expected_ids,
+        "all six facts must survive MMR selection; missing: {:?}, extra: {:?}",
+        expected_ids.difference(&sel_ids).collect::<Vec<_>>(),
+        sel_ids.difference(&expected_ids).collect::<Vec<_>>()
+    );
+
+    assert!(!resp.completeness.contradictory);
+    assert!(resp.completeness.has_superseded_history);
+    assert!(resp.compiled_text.contains("[CURRENT, supersedes"));
+    assert!(resp.compiled_text.contains("[SUPERSEDED by"));
+    let cur_pos = resp.compiled_text.find("[CURRENT").unwrap_or(usize::MAX);
+    let sup_pos = resp
+        .compiled_text
+        .find("[SUPERSEDED")
+        .unwrap_or(usize::MAX);
+    assert!(cur_pos < sup_pos, "CURRENT must precede SUPERSEDED");
+
+    for line in resp.compiled_text.lines() {
+        if line.contains("Morgan checked") || line.contains("Jordan checked") {
+            assert!(
+                !line.contains("[CURRENT")
+                    && !line.contains("[SUPERSEDED"),
+                "passive assurance line must have no supersession prefix: {line}"
+            );
+        }
+    }
 }
 
 #[test]
