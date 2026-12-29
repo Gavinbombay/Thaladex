@@ -176,6 +176,7 @@ fn setup() -> (tempfile::TempDir, Config) {
         default_episode_decay: None,
         compile_cache_entries: None,
         proxy: None,
+        proxy_reader: None,
     };
     (temp, config)
 }

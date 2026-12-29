@@ -50,7 +50,7 @@ impl Directory {
         let root = File::from(open(state_root, flags, Mode::empty())?);
         match mkdirat(&root, "proxy", Mode::RWXU) {
             Ok(()) => {
-                let _ = root.sync_all();
+                root.sync_all()?;
             }
             Err(Errno::EXIST) => {}
             Err(err) => return Err(err.into()),
@@ -125,7 +125,7 @@ impl Directory {
             file.sync_all()?;
             self.existing()?;
             renameat(&self.0, &tmp, &self.0, NAME)?;
-            let _ = self.0.sync_all();
+            self.0.sync_all()?;
             Ok(())
         })();
         if result.is_err() {

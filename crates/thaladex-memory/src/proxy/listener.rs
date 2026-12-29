@@ -1,15 +1,15 @@
 use super::{
-    session::{ProxySessionState, offload_oversized_tool_output},
+    session::{ProxySessionState, Scope, offload_oversized_tool_output},
     upstream::UpstreamClient,
 };
 use crate::{
     compiler::{self, CompileRequest},
     config::{Config, ProxyConfig},
     index,
-    memory::{self, is_redaction_blocked, MemoryStore},
-    reader_state::resolve_reader_state,
+    memory::{self, MemoryStore, is_redaction_blocked},
     redaction,
 };
+use anyhow::Context;
 use axum::{
     Json, Router,
     body::to_bytes,
@@ -25,6 +25,8 @@ use hyper_util::{
 };
 use serde::Deserialize;
 use serde_json::{Value, json};
+use sha2::{Digest, Sha256};
+use std::sync::atomic::Ordering;
 use std::{sync::Arc, time::Duration};
 use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
@@ -34,6 +36,7 @@ const PROXY_VERSION: &str = env!("CARGO_PKG_VERSION");
 type SharedConfig = Arc<Config>;
 #[derive(Clone)]
 struct AppState {
+    started: std::time::Instant,
     config: SharedConfig,
     proxy: ProxyConfig,
     session: Arc<ProxySessionState>,
@@ -95,9 +98,7 @@ fn is_loopback_host_str(raw: &str) -> bool {
     } else {
         trimmed
     };
-    host_only.eq_ignore_ascii_case("localhost")
-        || host_only == "127.0.0.1"
-        || host_only == "::1"
+    host_only.eq_ignore_ascii_case("localhost") || host_only == "127.0.0.1" || host_only == "::1"
 }
 
 fn is_loopback_origin_str(raw: &str) -> bool {
@@ -180,6 +181,7 @@ struct WithdrawSourceRequest {
 async fn health(State(state): State<AppState>) -> Json<Value> {
     Json(json!({
         "ok": true,
+        "uptime": state.started.elapsed().as_secs(),
         "version": PROXY_VERSION,
         "mode": "native-rust-proxy",
         "tombstone_epoch": state.session.tombstone_epoch(),
@@ -187,11 +189,21 @@ async fn health(State(state): State<AppState>) -> Json<Value> {
     }))
 }
 
+async fn models(State(state): State<AppState>, headers: HeaderMap) -> Response {
+    if let Err(code) = validate_loopback_headers(&headers)
+        .and_then(|_| check_bearer_auth(&headers, state.proxy.auth_token.as_deref()))
+    {
+        return generic_error(code);
+    }
+    state
+        .upstream
+        .models(&headers)
+        .await
+        .unwrap_or_else(|(code, _)| generic_error(code))
+}
+
 async fn memory_withdraw(State(state): State<AppState>, request: Request) -> Response {
-    let auth_err = check_bearer_auth(
-        request.headers(),
-        state.proxy.auth_token.as_deref(),
-    );
+    let auth_err = check_bearer_auth(request.headers(), state.proxy.auth_token.as_deref());
     if auth_err.is_err() {
         return proxy_json_error(
             StatusCode::UNAUTHORIZED,
@@ -199,14 +211,28 @@ async fn memory_withdraw(State(state): State<AppState>, request: Request) -> Res
         );
     }
     let body_result = read_bounded_json_body(request).await;
-    let (_headers, bytes) = match body_result {
+    let (headers, bytes) = match body_result {
         Ok(v) => v,
         Err(code) => return generic_error(code),
     };
-    let req: WithdrawSourceRequest = match serde_json::from_slice(&bytes) {
+    let mut req: WithdrawSourceRequest = match serde_json::from_slice(&bytes) {
         Ok(v) => v,
         Err(_) => return generic_error(StatusCode::BAD_REQUEST),
     };
+    if [
+        "x-thaladex-layer",
+        "x-thaladex-corpus",
+        "x-thaladex-session",
+    ]
+    .iter()
+    .any(|k| headers.contains_key(*k))
+    {
+        let Ok(scope) = request_scope(&headers, req.layer.as_deref(), req.corpus.as_deref()) else {
+            return generic_error(StatusCode::BAD_REQUEST);
+        };
+        req.layer = Some(scope.layer);
+        req.corpus = Some(scope.corpus);
+    }
     let session = state.session.clone();
     let report = match tokio::task::spawn_blocking(move || {
         session.with_withdrawal(|store| {
@@ -300,6 +326,8 @@ fn check_messages_joined_content_secrets(
 fn offload_oversized_chat_tool_messages(
     session: &ProxySessionState,
     config: &Config,
+    scope: &Scope,
+    epoch: u64,
     payload: &mut Value,
 ) -> Result<(), anyhow::Error> {
     let Some(messages) = payload.get_mut("messages").and_then(Value::as_array_mut) else {
@@ -317,15 +345,20 @@ fn offload_oversized_chat_tool_messages(
             continue;
         }
         let replacement = session.with_store(|store| {
+            anyhow::ensure!(
+                session.tombstone_epoch() == epoch,
+                "withdrawn before offload"
+            );
             offload_oversized_tool_output(
                 store,
                 content,
                 config.oversized_payload_bytes,
-                "agent_memory",
-                "task",
+                &scope.layer,
+                &scope.corpus,
                 "Chat tool output",
             )
         })?;
+        session.refresh_store_gen();
         msg["content"] = Value::String(replacement);
     }
     Ok(())
@@ -343,45 +376,229 @@ fn last_user_query(messages: &[Value]) -> Option<String> {
     None
 }
 
-fn select_tail(messages: &[Value], tail_msgs: usize) -> Vec<Value> {
-    if messages.len() <= tail_msgs {
-        return messages.to_vec();
+fn request_scope(
+    headers: &HeaderMap,
+    layer: Option<&str>,
+    corpus: Option<&str>,
+) -> anyhow::Result<Scope> {
+    let label = |key: &str, body: Option<&str>, default: &str| -> anyhow::Result<String> {
+        let mut values = headers.get_all(key).iter();
+        let header = values.next().map(|v| v.to_str()).transpose()?;
+        anyhow::ensure!(
+            values.next().is_none() && (header.is_none() || body.is_none() || header == body),
+            "ambiguous scope"
+        );
+        let value = header.or(body).unwrap_or(default);
+        memory::validate_label(value, key)?;
+        redaction::check_secrets(value)?;
+        Ok(value.to_owned())
+    };
+    let layer = label("x-thaladex-layer", layer, "agent_memory")?;
+    let mut corpus = label("x-thaladex-corpus", corpus, "task")?;
+    anyhow::ensure!(!corpus.starts_with("session."), "reserved corpus");
+    if headers.contains_key("x-thaladex-session") {
+        let id = label("x-thaladex-session", None, "")?;
+        corpus = format!("session.{:x}", Sha256::digest(format!("{corpus}\0{id}")));
     }
-    messages[messages.len() - tail_msgs..].to_vec()
+    Ok(Scope { layer, corpus })
 }
 
-fn should_compile_messages(
-    messages: &[Value],
-    est_tokens: usize,
-    resolved: &crate::reader_state::ResolvedReaderState,
+fn reader_request(
+    payload: &mut Value,
+    cfg: &Config,
     proxy: &ProxyConfig,
-) -> bool {
-    if messages.len() <= 1 + proxy.tail_msgs {
-        return false;
+) -> anyhow::Result<CompileRequest> {
+    use crate::reader_state::EffectiveThinking::{Off, On, Unknown};
+    let defaults = cfg.proxy_reader.clone().unwrap_or_default();
+    let fields = payload.as_object_mut().context("expected object")?;
+    let mut take_string = |key: &str| {
+        fields
+            .remove(key)
+            .map(serde_json::from_value::<String>)
+            .transpose()
+    };
+    let reader_profile = take_string("reader_profile")?.or(defaults.reader_profile);
+    let reader_model = take_string("reader_model")?
+        .or(defaults.reader_model)
+        .or_else(|| fields.get("model")?.as_str().map(str::to_owned));
+    let mut thinking = defaults.thinking;
+    let top = fields.remove("thinking");
+    let template = fields.get("chat_template_kwargs");
+    let flag = template.and_then(|v| v.get("enable_thinking"));
+    for value in [top.as_ref(), flag].into_iter().flatten() {
+        let next = match value {
+            Value::Null => continue,
+            Value::Bool(true) => On,
+            Value::Bool(false) => Off,
+            v => serde_json::from_value(v.clone())?,
+        };
+        anyhow::ensure!(
+            thinking.is_none_or(|t| t == Unknown || next == Unknown || t == next),
+            "conflicting thinking"
+        );
+        if thinking.is_none() || next != Unknown {
+            thinking = Some(next);
+        }
     }
-    if est_tokens > resolved.available_memory_budget {
-        return true;
+    if let Some(t @ (On | Off)) = thinking {
+        fields
+            .entry("chat_template_kwargs")
+            .or_insert_with(|| json!({}))
+            .as_object_mut()
+            .context("expected template object")?
+            .insert("enable_thinking".into(), json!(t == On));
     }
-    est_tokens > proxy.compile_budget
+    let mut reserve = 0;
+    for key in ["max_tokens", "max_completion_tokens"] {
+        if let Some(v) = fields.get(key).filter(|v| !v.is_null()) {
+            reserve = reserve.max(serde_json::from_value::<usize>(v.clone())?);
+        }
+    }
+    Ok(CompileRequest {
+        reader_profile,
+        reader_model,
+        thinking,
+        context_window_tokens: Some(proxy.ctx_size),
+        generation_reserve: Some(reserve),
+        reserved_output_tokens: Some(reserve),
+        adaptive_budget: true,
+        evidence_budget_ceiling: Some(proxy.compile_budget),
+        ..Default::default()
+    })
 }
 
-fn inject_compiled_messages(
-    compiled_text: &str,
-    query: &str,
-    tail: Vec<Value>,
-) -> Vec<Value> {
-    let system = json!({
-        "role": "system",
-        "content": format!(
-            "## Relevant Earlier Workspace Memory (Thaladex Compiled)\n{compiled_text}\n\nProceed using this memory and the recent turns below."
-        ),
-    });
-    let mut out = vec![system];
-    if !query.is_empty() {
-        out.push(json!({"role": "user", "content": query}));
+fn archive_history(
+    session: &ProxySessionState,
+    scope: &Scope,
+    history: &[Value],
+    epoch: u64,
+) -> anyhow::Result<()> {
+    let mut episodes = Vec::new();
+    for (i, msg) in history.iter().enumerate() {
+        let Some(role @ ("assistant" | "tool" | "user")) = msg["role"].as_str() else {
+            continue;
+        };
+        let text = message_text(msg);
+        if text.trim().is_empty() {
+            continue;
+        }
+        let event = Sha256::digest(format!(
+            "{}\0{}\0{i}\0{role}\0{text}",
+            scope.layer, scope.corpus
+        ));
+        scope.append_chunks(
+            &mut episodes,
+            role,
+            "Conversation history",
+            &format!("history-{event:x}"),
+            &text,
+        );
     }
-    out.extend(tail);
-    out
+    if !episodes.is_empty() {
+        session.with_store(|store| {
+            anyhow::ensure!(
+                session.tombstone_epoch() == epoch,
+                "withdrawn during preparation"
+            );
+            store.ingest_batch(
+                &memory::BatchIngestRequest {
+                    episodes,
+                    facts: vec![],
+                },
+                None,
+                "",
+            )?;
+            Ok(())
+        })?;
+        session.refresh_store_gen();
+    }
+    Ok(())
+}
+
+fn prepare_chat(
+    session: &ProxySessionState,
+    cfg: &Config,
+    proxy: &ProxyConfig,
+    scope: Scope,
+    mut payload: Value,
+    mut compile_req: CompileRequest,
+    epoch: u64,
+) -> anyhow::Result<Value> {
+    let reader = compile_req.resolve_reader_state()?;
+    offload_oversized_chat_tool_messages(session, cfg, &scope, epoch, &mut payload)?;
+    let messages = payload["messages"].as_array().context("missing messages")?;
+    let available = reader
+        .available_memory_budget
+        .saturating_sub(proxy.tool_and_template_overhead);
+    let estimate = estimate_messages_tokens(messages);
+    if estimate <= available.min(proxy.compile_budget) || messages.len() <= proxy.tail_msgs {
+        anyhow::ensure!(estimate <= available, "prompt exceeds context");
+        session.chat_passthrough.fetch_add(1, Ordering::Relaxed);
+        return Ok(payload);
+    }
+    let query = last_user_query(messages).context("missing query")?;
+    let mut split = messages.len() - proxy.tail_msgs;
+    // Keep tool results paired with the assistant call.
+    while split > 0 && messages[split]["role"] == "tool" {
+        split -= 1;
+    }
+    let (history, tail) = messages.split_at(split);
+    let mut retained: Vec<_> = history
+        .iter()
+        .filter(|m| matches!(m["role"].as_str(), Some("system" | "developer")))
+        .cloned()
+        .collect();
+    let insertion = retained.len();
+    if last_user_query(tail).is_none() {
+        retained.push(json!({"role":"user","content":query}));
+    }
+    retained.extend_from_slice(tail);
+    let wrapper = |text: &str| {
+        let content = format!(
+            "## Relevant Earlier Workspace Memory (Thaladex Compiled)\n{text}\n\nProceed using this memory and the recent turns below."
+        );
+        json!({"role":"system","content":content})
+    };
+    let used = estimate_messages_tokens(&retained).saturating_add(compiler::estimate_tokens(
+        wrapper("")["content"].as_str().unwrap(),
+    ));
+    let budget = available.saturating_sub(used).min(proxy.compile_budget);
+    anyhow::ensure!(budget > 0, "no evidence budget");
+    compile_req.query = query;
+    compile_req.layer = Some(scope.layer.clone());
+    compile_req.corpus = Some(scope.corpus.clone());
+    compile_req.include_core_blocks = false;
+    compile_req.token_budget = budget;
+    compile_req.used_prompt_tokens = Some(used + proxy.tool_and_template_overhead);
+    compile_req.max_reader_tokens = Some(budget + reader.total_generation_allowance);
+    archive_history(session, &scope, history, epoch)?;
+    // The compiler checks a store-wide generation even for scoped reads.
+    // Retry only the read, never replay ingestion or hold a lock across compilation.
+    let mut retries = 0;
+    let resp = loop {
+        anyhow::ensure!(
+            session.tombstone_epoch() == epoch,
+            "withdrawn during compilation"
+        );
+        match compiler::compile_context_with_build(cfg, &compile_req, index::try_build) {
+            Err(err) if err.to_string() == "memory changed during compilation; retry" => {
+                if retries == 8 {
+                    return Err(index::BuildBusy.into());
+                }
+                retries += 1;
+                std::thread::sleep(Duration::from_millis(retries * 2));
+            }
+            result => break result?,
+        }
+    };
+    retained.insert(insertion, wrapper(&resp.compiled_text));
+    anyhow::ensure!(
+        estimate_messages_tokens(&retained) <= available,
+        "compiled prompt exceeds context"
+    );
+    payload["messages"] = Value::Array(retained);
+    session.chat_compiled.fetch_add(1, Ordering::Relaxed);
+    Ok(payload)
 }
 
 async fn chat_completions(State(state): State<AppState>, request: Request) -> Response {
@@ -421,113 +638,36 @@ async fn chat_completions(State(state): State<AppState>, request: Request) -> Re
             json!({"error":"REDACTION_BLOCKED","code":"REDACTION_BLOCKED","rule":blocked.rule}),
         );
     }
-    if let Err(err) =
-        offload_oversized_chat_tool_messages(&state.session, &state.config, &mut payload)
-    {
-        crate::log::warn("proxy", format_args!("oversized message offload failed: {err:#}"));
+    let Ok(scope) = request_scope(&headers, None, None) else {
         return generic_error(StatusCode::BAD_REQUEST);
-    }
-    let messages = payload
-        .get("messages")
-        .and_then(Value::as_array)
-        .expect("messages validated");
-
-    let request_id = state
-        .session
-        .chat_requests
-        .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-
-    // Snapshot before compilation so a withdrawal during retrieval also invalidates capture.
-    let preflight = (payload.get("stream").and_then(Value::as_bool) == Some(true))
-        .then(|| state.session.preflight(request_id));
-
-    let model = payload
-        .get("model")
-        .and_then(Value::as_str)
-        .unwrap_or("")
-        .to_string();
-    let max_tokens = payload.get("max_tokens").and_then(Value::as_u64).map(|v| v as usize);
-    let reader_profile = payload
-        .get("reader_profile")
-        .and_then(Value::as_str)
-        .map(str::to_string);
-    let reader_model = payload
-        .get("reader_model")
-        .and_then(Value::as_str)
-        .or(Some(model.as_str()))
-        .map(str::to_string);
-
-    let resolved_reader = match resolve_reader_state(
-        reader_profile.as_deref(),
-        reader_model.as_deref(),
-        None,
-        None,
-        None,
-        None,
-        max_tokens,
-        state.proxy.ctx_size,
-        state.proxy.tool_and_template_overhead,
-        false,
-    ) {
-        Ok(r) => r,
-        Err(_) => return generic_error(StatusCode::BAD_REQUEST),
+    };
+    let Ok(compile_req) = reader_request(&mut payload, &state.config, &state.proxy) else {
+        return generic_error(StatusCode::BAD_REQUEST);
     };
 
-    let est_tokens = estimate_messages_tokens(messages);
-    let do_compile = should_compile_messages(messages, est_tokens, &resolved_reader, &state.proxy);
-
-    if do_compile {
-        let Some(query) = last_user_query(messages) else {
-            return generic_error(StatusCode::BAD_REQUEST);
-        };
-        let query_for_compile = query.clone();
-        let tail = select_tail(messages, state.proxy.tail_msgs);
-        let cfg = state.config.clone();
-        let proxy_cfg = state.proxy.clone();
-        let compile_budget = proxy_cfg
-            .compile_budget
-            .min(resolved_reader.available_memory_budget.max(256));
-        let permit: OwnedSemaphorePermit =
-            match state.compile_slots.clone().acquire_owned().await {
-                Ok(p) => p,
-                Err(_) => return generic_error(StatusCode::SERVICE_UNAVAILABLE),
-            };
-        let compile_out = tokio::task::spawn_blocking(move || {
-            let _permit = permit;
-            let compile_req = CompileRequest {
-                query: query_for_compile,
-                token_budget: compile_budget,
-                reader_profile: reader_profile.clone(),
-                reader_model: reader_model.clone(),
-                ..CompileRequest::default()
-            };
-            let resp =
-                compiler::compile_context_with_build(&cfg, &compile_req, index::try_build)?;
-            Ok::<_, anyhow::Error>((resp.compiled_text, tail))
-        })
-        .await;
-        match compile_out {
-            Ok(Ok((compiled_text, tail))) => {
-                state
-                    .session
-                    .chat_compiled
-                    .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-                let new_messages = inject_compiled_messages(&compiled_text, &query, tail);
-                payload["messages"] = Value::Array(new_messages);
-            }
-            Ok(Err(err)) if err.is::<index::BuildBusy>() => {
-                return generic_error(StatusCode::SERVICE_UNAVAILABLE);
-            }
-            Ok(Err(_)) => return generic_error(StatusCode::BAD_REQUEST),
-            _ => return generic_error(StatusCode::INTERNAL_SERVER_ERROR),
+    let request_id = state.session.chat_requests.fetch_add(1, Ordering::Relaxed);
+    let preflight = state.session.preflight(request_id, scope.clone());
+    let epoch = preflight.epoch;
+    let Ok(permit) = state.compile_slots.clone().acquire_owned().await else {
+        return generic_error(StatusCode::SERVICE_UNAVAILABLE);
+    };
+    let session = state.session.clone();
+    let proxy = state.proxy.clone();
+    let cfg = state.config.clone();
+    let prepared = tokio::task::spawn_blocking(move || -> anyhow::Result<Value> {
+        let _permit = permit;
+        prepare_chat(&session, &cfg, &proxy, scope, payload, compile_req, epoch)
+    })
+    .await;
+    let payload = match prepared {
+        Ok(Ok(payload)) if epoch == state.session.tombstone_epoch() => payload,
+        Ok(Ok(_)) => return generic_error(StatusCode::CONFLICT),
+        Ok(Err(err)) if err.is::<index::BuildBusy>() => {
+            return generic_error(StatusCode::SERVICE_UNAVAILABLE);
         }
-    } else {
-        state
-            .session
-            .chat_passthrough
-            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
-    }
-
+        Ok(Err(_)) => return generic_error(StatusCode::BAD_REQUEST),
+        Err(_) => return generic_error(StatusCode::INTERNAL_SERVER_ERROR),
+    };
     // Raw input may contain duplicate fields discarded before secret checks.
     let forward_body = match serde_json::to_vec(&payload) {
         Ok(body) => body,
@@ -536,7 +676,7 @@ async fn chat_completions(State(state): State<AppState>, request: Request) -> Re
 
     match state
         .upstream
-        .forward_with_capture(&headers, &forward_body, preflight)
+        .forward_with_capture(&headers, &forward_body, Some(preflight))
         .await
     {
         Ok(resp) => resp,
@@ -554,6 +694,7 @@ pub fn router(
     proxy.validate(&config)?;
     let compile_slots = Arc::new(Semaphore::new(config.max_concurrent_http_requests));
     let state = AppState {
+        started: std::time::Instant::now(),
         config: Arc::new(config),
         proxy,
         session,
@@ -562,6 +703,7 @@ pub fn router(
     };
     Ok(Router::new()
         .route("/health", get(health))
+        .route("/v1/models", get(models))
         .route("/v1/chat/completions", post(chat_completions))
         .route("/v1/memory/withdraw", post(memory_withdraw))
         .route("/v1/memory/withdraw_source", post(memory_withdraw))
@@ -641,7 +783,10 @@ pub fn run_listener(
         Ok::<(), anyhow::Error>(())
     })?;
     if let Err(err) = MemoryStore::close_and_checkpoint_pool(&state_root) {
-        crate::log::warn("proxy", format_args!("shutdown WAL checkpoint warning: {err}"));
+        crate::log::warn(
+            "proxy",
+            format_args!("shutdown WAL checkpoint warning: {err}"),
+        );
     }
     Ok(())
 }

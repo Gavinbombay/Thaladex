@@ -148,7 +148,9 @@ impl UpstreamClient {
         let mut builder = out;
         for (name, value) in in_headers.iter() {
             let key = name.as_str();
-            if HOP_BY_HOP.iter().any(|h| key.eq_ignore_ascii_case(h)) {
+            if key.starts_with("x-thaladex-")
+                || HOP_BY_HOP.iter().any(|h| key.eq_ignore_ascii_case(h))
+            {
                 continue;
             }
             if let Ok(v) = value.to_str() {
@@ -172,16 +174,35 @@ impl UpstreamClient {
         body: &[u8],
         preflight: Option<Preflight>,
     ) -> Result<Response, (StatusCode, String)> {
-        let mut req = self
+        let req = self
             .client
             .post(self.endpoint.clone())
-            .header(header::CONTENT_TYPE, "application/json");
+            .header(header::CONTENT_TYPE, "application/json")
+            .body(body.to_vec());
+        self.send(in_headers, req, preflight).await
+    }
+
+    pub(super) async fn models(
+        &self,
+        headers: &HeaderMap,
+    ) -> Result<Response, (StatusCode, String)> {
+        let mut url = self.endpoint.clone();
+        url.set_path("/v1/models");
+        url.set_query(None);
+        self.send(headers, self.client.get(url), None).await
+    }
+
+    async fn send(
+        &self,
+        in_headers: &HeaderMap,
+        mut req: reqwest::RequestBuilder,
+        preflight: Option<Preflight>,
+    ) -> Result<Response, (StatusCode, String)> {
         if let Some(ref key) = self.api_key {
             req = req.bearer_auth(key);
         }
         req = Self::copy_forward_headers(in_headers, req);
         let mut upstream = req
-            .body(body.to_vec())
             .send()
             .await
             .map_err(|_| bad_gateway("upstream request failed"))?;
@@ -191,7 +212,9 @@ impl UpstreamClient {
         let mut resp_headers = HeaderMap::new();
         for (name, value) in upstream.headers().iter() {
             let key = name.as_str();
-            if HOP_BY_HOP.iter().any(|h| key.eq_ignore_ascii_case(h)) {
+            if key.starts_with("x-thaladex-")
+                || HOP_BY_HOP.iter().any(|h| key.eq_ignore_ascii_case(h))
+            {
                 continue;
             }
             if let (Ok(n), Ok(v)) = (
@@ -253,6 +276,16 @@ impl UpstreamClient {
             {
                 ensure_response_size(bytes.len(), chunk.len())?;
                 bytes.extend_from_slice(&chunk);
+            }
+            if status.is_success()
+                && let Some(ticket) = preflight
+                && let Ok(json) = serde_json::from_slice::<serde_json::Value>(&bytes)
+                && let Some(message) = json.pointer("/choices/0/message")
+                && message["role"] == "assistant"
+                && let Some(text) = message["content"].as_str()
+                && text.len() <= MAX_CAPTURE_BYTES
+            {
+                ticket.finish(text.to_owned()).await;
             }
             Body::from(bytes)
         };

@@ -1,0 +1,24 @@
+# Create an empty vault directory before first start, or use an existing Markdown vault.
+vault_root = "./vault"
+# Private writable directory for SQLite, cold payloads and withdrawal checkpoints.
+state_root = "./proxy-state"
+bind = "127.0.0.1:18641"
+endpoints = [] # Local lexical retrieval without an embedding service.
+model = "bge-small-en-v1.5" # Used only with optional embeddings.
+timeout_ms = 30000 # Service request timeout in milliseconds.
+hourly_seconds = 3600 # Index maintenance interval.
+rerank_mode = "rust_heuristic"
+
+[proxy]
+# Exact OpenAI-compatible chat endpoint. Required at startup. Chat and models use this origin.
+upstream_url = "http://127.0.0.1:18080/v1/chat/completions"
+ctx_size = 8192 # Physical context in tokens.
+compile_budget = 1200 # Maximum evidence tokens after reserves.
+tail_msgs = 4 # Recent messages kept verbatim after payload offload.
+tool_and_template_overhead = 256 # Reserve for tool definitions and prompt framing.
+# auth_token = "replace-me" # Protect this file if setting a bearer token.
+
+[proxy_reader]
+reader_profile = "auto" # auto, standard, small or thinking
+# reader_model = "local-model" # Defaults to request model.
+# thinking = "off" # on, off or unknown. Omit for model inference.
