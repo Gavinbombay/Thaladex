@@ -787,13 +787,16 @@ pub fn explicit_valid_from<'a>(valid_from: &'a str, ingested_at: &str) -> Option
     }
 }
 
-/// Episode `event_time` may anchor relative dates only when it is not tagged as pure ingestion time.
+/// Episode `event_time` may anchor relative dates only when explicitly tagged as world-event time.
 pub fn episode_event_time_anchor(
     event_time: Option<&str>,
     source_time_basis: Option<&str>,
 ) -> Option<String> {
     let basis = source_time_basis.map(|s| s.trim().to_ascii_lowercase());
-    if matches!(basis.as_deref(), Some("ingestion")) {
+    if !matches!(
+        basis.as_deref(),
+        Some("event") | Some("explicit") | Some("message") | Some("world")
+    ) {
         return None;
     }
     event_time
