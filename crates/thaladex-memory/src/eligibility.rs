@@ -6,9 +6,11 @@
 //! - Confirmed/attended/occurred events vs proposed/tentative/cancelled events.
 //! - Paid/completed/spent expenses vs estimated/quoted/cancelled expenses.
 //! - Purchased/owned products vs considered/wishlisted/unbought products.
-//! - User-authored statements/preferences vs assistant suggestions (`episodes.role`
-//!   via `facts.episode_id -> episodes.id` with zero schema migration, plus speaker-tag
-//!   fallback when `episodes.role` is unset).
+//! - User-authored statements/preferences vs assistant suggestions. Hard
+//!   `RoleCondition` verification requires structured `episodes.role` provenance
+//!   (`facts.episode_id -> episodes.id`, zero schema migration). Inline speaker
+//!   labels only inform `inferred_role` display and soft preference ranking when
+//!   structured `episodes.role` is absent.
 //! - Qualifying affirmative outcome vs negated/counter-polar outcome (e.g., poker hands
 //!   reaching showdown vs pre-flop/uncontested folds with `does not show` / `did not show`).
 //! - Current/active state vs explicitly deprecated/superseded records.
@@ -225,11 +227,12 @@ pub fn evaluate_candidate_eligibility(
 
     let mut any_verified = false;
 
-    // 1. Role provenance verification (zero-migration episodes.role + speaker-line fallback).
+    // 1. Hard role provenance verification requires structured `episodes.role`.
+    // Inline speaker labels may never establish trusted authorship on the hard gate.
     if let Some(role_cond) = spec.role {
-        let eff_role = resolve_effective_role(source_role, text);
+        let structured_role = resolve_structured_role(source_role);
         match role_cond {
-            RoleCondition::UserAuthored => match eff_role {
+            RoleCondition::UserAuthored => match structured_role {
                 EffectiveRole::User => {
                     any_verified = true;
                 }
@@ -250,15 +253,14 @@ pub fn evaluate_candidate_eligibility(
                     }
                 }
                 EffectiveRole::Mixed | EffectiveRole::Unknown => {
-                    // If unknown episode role, check if text is purely an assistant suggestion block.
-                    if eff_role == EffectiveRole::Unknown
-                        && starts_with_assistant_suggestion_boilerplate(&lower)
-                    {
+                    // If structured role is absent or non-authoritative, still disqualify
+                    // unambiguous assistant suggestion boilerplate, otherwise stay neutral.
+                    if starts_with_assistant_suggestion_boilerplate(&lower) {
                         return EligibilityVerdict::Disqualified("ineligible_role");
                     }
                 }
             },
-            RoleCondition::AssistantAuthored => match eff_role {
+            RoleCondition::AssistantAuthored => match structured_role {
                 EffectiveRole::Assistant => {
                     any_verified = true;
                 }
@@ -424,18 +426,30 @@ impl EffectiveRole {
     }
 }
 
-pub(crate) fn resolve_effective_role(source_role: Option<&str>, text: &str) -> EffectiveRole {
-    if let Some(r) = source_role.map(str::trim).filter(|s| !s.is_empty()) {
-        if r.eq_ignore_ascii_case("user") || r.eq_ignore_ascii_case("human") {
-            return EffectiveRole::User;
-        }
-        if r.eq_ignore_ascii_case("assistant")
-            || r.eq_ignore_ascii_case("ai")
-            || r.eq_ignore_ascii_case("model")
-        {
-            return EffectiveRole::Assistant;
-        }
+/// Resolve only trusted structured provenance from `episodes.role`.
+/// Returns `EffectiveRole::Unknown` for absent, empty, or non-conversational roles
+/// (`tool`, `system`, etc.) so inline body text can never spoof authorship.
+pub(crate) fn resolve_structured_role(source_role: Option<&str>) -> EffectiveRole {
+    let Some(r) = source_role.map(str::trim).filter(|s| !s.is_empty()) else {
         return EffectiveRole::Unknown;
+    };
+    if r.eq_ignore_ascii_case("user") || r.eq_ignore_ascii_case("human") {
+        EffectiveRole::User
+    } else if r.eq_ignore_ascii_case("assistant")
+        || r.eq_ignore_ascii_case("ai")
+        || r.eq_ignore_ascii_case("model")
+    {
+        EffectiveRole::Assistant
+    } else {
+        EffectiveRole::Unknown
+    }
+}
+
+/// Resolve role for display (`SelectedItem.inferred_role`) and soft ranking only.
+/// Structured `source_role` always takes precedence over inline speaker labels.
+pub(crate) fn resolve_effective_role(source_role: Option<&str>, text: &str) -> EffectiveRole {
+    if source_role.is_some_and(|s| !s.trim().is_empty()) {
+        return resolve_structured_role(source_role);
     }
     let mut role = EffectiveRole::Unknown;
     // A single stored line can contain several turns, with a title or timestamp
