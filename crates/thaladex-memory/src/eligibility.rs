@@ -406,14 +406,25 @@ pub fn evaluate_candidate_eligibility(
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum EffectiveRole {
+pub(crate) enum EffectiveRole {
     User,
     Assistant,
     Mixed,
     Unknown,
 }
 
-fn resolve_effective_role(source_role: Option<&str>, text: &str) -> EffectiveRole {
+impl EffectiveRole {
+    pub(crate) fn label(self) -> Option<&'static str> {
+        match self {
+            Self::User => Some("user"),
+            Self::Assistant => Some("assistant"),
+            Self::Mixed => Some("mixed"),
+            Self::Unknown => None,
+        }
+    }
+}
+
+pub(crate) fn resolve_effective_role(source_role: Option<&str>, text: &str) -> EffectiveRole {
     if let Some(r) = source_role.map(str::trim).filter(|s| !s.is_empty()) {
         if r.eq_ignore_ascii_case("user") || r.eq_ignore_ascii_case("human") {
             return EffectiveRole::User;
@@ -424,33 +435,70 @@ fn resolve_effective_role(source_role: Option<&str>, text: &str) -> EffectiveRol
         {
             return EffectiveRole::Assistant;
         }
+        return EffectiveRole::Unknown;
     }
-    let mut saw_user = false;
-    let mut saw_assistant = false;
-    for raw_line in text.lines() {
-        let line = raw_line.trim_start();
-        let stripped = if let Some(after_bracket) = line.strip_prefix('[') {
-            if let Some((_, rest)) = after_bracket.split_once(']') {
-                rest.trim_start()
-            } else {
-                line
-            }
-        } else {
-            line
+    let mut role = EffectiveRole::Unknown;
+    // A single stored line can contain several turns, with a title or timestamp
+    // before the first label. Require a boundary to avoid matching "superuser:".
+    for token in text.split(|c: char| c.is_whitespace() || matches!(c, ']' | '[' | '|' | ';')) {
+        let Some((label, _)) = token.split_once(':') else {
+            continue;
         };
-        let low = stripped.to_ascii_lowercase();
-        if low.starts_with("user:") || low.starts_with("human:") {
-            saw_user = true;
-        } else if low.starts_with("assistant:") || low.starts_with("ai:") {
-            saw_assistant = true;
+        let speaker = if label.eq_ignore_ascii_case("user") || label.eq_ignore_ascii_case("human") {
+            EffectiveRole::User
+        } else if label.eq_ignore_ascii_case("assistant") || label.eq_ignore_ascii_case("ai") {
+            EffectiveRole::Assistant
+        } else {
+            continue;
+        };
+        if role != EffectiveRole::Unknown && role != speaker {
+            return EffectiveRole::Mixed;
         }
+        role = speaker;
     }
-    match (saw_user, saw_assistant) {
-        (true, false) => EffectiveRole::User,
-        (false, true) => EffectiveRole::Assistant,
-        (true, true) => EffectiveRole::Mixed,
-        (false, false) => EffectiveRole::Unknown,
+    role
+}
+
+const PERSONAL_PREFERENCE_CUES: &[&str] = &[
+    "my preference", "my preferences", "my personal preferences", "my preferred",
+    "my constraints", "my personal constraints", "my restrictions", "my requirements",
+    "my dietary restrictions", "my dietary constraints", "my allergies", "my needs",
+    "my budget", "my taste", "my tastes", "my favorite", "my favourite",
+    "i prefer", "i like", "i dislike", "i avoid", "i can't", "i cannot",
+    "i'm allergic", "i am allergic", "i don't like", "i do not like",
+];
+
+const ASSISTANT_RECALL_CUES: &[&str] = &[
+    "did you recommend", "did you suggest", "did you advise",
+    "did you previously recommend", "did you previously suggest", "did you previously advise",
+    "you recommended", "you suggested", "you advised",
+    "your previous recommendation", "your previous recommendations",
+    "your previous suggestion", "your previous suggestions", "your previous advice",
+];
+
+// Soft authority is independent of the hard UserAuthored eligibility gate.
+// Asking for a new suggestion can still require honoring the user's constraints.
+pub(crate) fn prefers_user_evidence(query: &str) -> bool {
+    let lower = collapse_lower(query);
+    if contains_word_or_phrase(&lower, ASSISTANT_ONLY_QUERY_CUES)
+        || contains_word_or_phrase(&lower, ASSISTANT_RECALL_CUES)
+    {
+        return false;
     }
+    contains_word_or_phrase(&lower, PERSONAL_PREFERENCE_CUES)
+        || contains_word_or_phrase(&lower, &["i should avoid", "should i avoid", "i need to avoid"])
+        || (contains_word_or_phrase(&lower, &["recommend", "suggest", "recommendations", "suggestions"])
+            && contains_word_or_phrase(&lower, &["me", "for my", "should i"]))
+}
+
+pub(crate) fn states_preference_or_constraint(text: &str) -> bool {
+    let lower = collapse_lower(text);
+    contains_word_or_phrase(&lower, PERSONAL_PREFERENCE_CUES)
+        || contains_word_or_phrase(&lower, &[
+            "i love", "i hate", "i want", "i don't want", "i enjoy", "i'd rather",
+            "i don't eat", "i don't drink", "i need", "i must", "i only", "i have to avoid",
+            "i'm vegan", "i'm vegetarian", "i am vegan", "i am vegetarian",
+        ])
 }
 
 fn collapse_lower(s: &str) -> String {

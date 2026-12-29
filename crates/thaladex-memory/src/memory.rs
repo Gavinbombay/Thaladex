@@ -7816,6 +7816,59 @@ impl MemoryStore {
         }
     }
 
+    /// Keep one scope per pooled connection. FTS5's Okapi BM25 (k1=1.2, b=0.75)
+    /// uses index-wide phrase counts and lengths, even with a filtered JOIN.
+    /// Copy only in-scope postings, using the original indexed text (including
+    /// date enrichment). Contentless indexes need no second copy of the bodies.
+    /// The caller holds a snapshot through both ranked queries.
+    fn prepare_scoped_fts(&self, corpus: &str, layer: Option<&str>) -> Result<()> {
+        self.conn.execute_batch(
+            "CREATE TEMP TABLE IF NOT EXISTS lexical_scope(
+                 corpus TEXT NOT NULL, layer TEXT, store_gen INTEGER NOT NULL
+             );",
+        )?;
+        let generation = self.store_gen()?;
+        let current: bool = self.conn.query_row(
+            "SELECT EXISTS(SELECT 1 FROM temp.lexical_scope
+                           WHERE corpus = ?1 AND layer IS ?2 AND store_gen = ?3)",
+            params![corpus, layer, generation],
+            |r| r.get(0),
+        )?;
+        if current {
+            return Ok(());
+        }
+        self.conn.execute_batch(
+            "CREATE VIRTUAL TABLE IF NOT EXISTS temp.local_facts USING fts5(statement, content='');
+             CREATE VIRTUAL TABLE IF NOT EXISTS temp.local_episodes USING fts5(title, content, content='');
+             INSERT INTO temp.local_facts(local_facts) VALUES('delete-all');
+             INSERT INTO temp.local_episodes(local_episodes) VALUES('delete-all');
+             DELETE FROM temp.lexical_scope;",
+        )?;
+        // Drive rowid lookups from metadata so foreign bodies are never tokenized.
+        let layer_filter = if layer.is_some() { "AND m.layer = ?1" } else { "" };
+        self.conn.execute(
+            &format!(
+                "INSERT INTO temp.local_facts(rowid, statement)
+                 SELECT m.id, ft.statement FROM facts m CROSS JOIN facts_fts ft
+                 WHERE m.corpus = ?2 {layer_filter} AND ft.rowid = m.id"
+            ),
+            params![layer, corpus],
+        )?;
+        self.conn.execute(
+            &format!(
+                "INSERT INTO temp.local_episodes(rowid, title, content)
+                 SELECT m.id, ft.title, ft.content FROM episodes m CROSS JOIN episodes_fts ft
+                 WHERE m.corpus = ?2 {layer_filter} AND ft.rowid = m.id"
+            ),
+            params![layer, corpus],
+        )?;
+        self.conn.execute(
+            "INSERT INTO temp.lexical_scope VALUES (?1, ?2, ?3)",
+            params![corpus, layer, generation],
+        )?;
+        Ok(())
+    }
+
     /// Unified Hybrid Memory Search:
     /// 1. Full-corpus FTS5 BM25 lexical recall (zero 200-record cap)
     /// 2. Matching-dimension f32 vector cosine scan (zero hard cosine cutoff)
@@ -7936,7 +7989,19 @@ impl MemoryStore {
         // 1. Lexical BM25 branch across the ENTIRE filtered corpus via FTS5.
         let mut lexical_scored: Vec<(RecordKey, f64)> = Vec::new();
         if let Some(ref fts_q) = fts_query {
-            let fast_all_eligible = historical == 0
+            let snapshot = if corpus.is_some() && self.conn.is_autocommit() {
+                Some(self.conn.unchecked_transaction()?)
+            } else {
+                None
+            };
+            let (fact_index, episode_index) = if let Some(scope) = corpus {
+                self.prepare_scoped_fts(scope, layer)?;
+                ("local_facts", "local_episodes")
+            } else {
+                ("facts_fts", "episodes_fts")
+            };
+            let fast_all_eligible = corpus.is_none()
+                && historical == 0
                 && !strict_valid_time
                 && self.all_facts_currently_eligible(layer, corpus, ref_time);
             let fact_rows: Vec<(RecordKey, f64)> = if fast_all_eligible {
@@ -7988,11 +8053,11 @@ impl MemoryStore {
                         .collect::<std::result::Result<Vec<_>, _>>()?
                 }
             } else {
-                let mut fact_stmt = self.conn.prepare_cached(
-                    "SELECT f.id, -bm25(facts_fts) AS bm25_score
-                     FROM facts_fts
-                     JOIN facts f ON f.id = facts_fts.rowid
-                     WHERE facts_fts MATCH ?1
+                let mut fact_stmt = self.conn.prepare_cached(&format!(
+                    "SELECT f.id, -bm25({fact_index}) AS bm25_score
+                     FROM {fact_index}
+                     JOIN facts f ON f.id = {fact_index}.rowid
+                     WHERE {fact_index} MATCH ?1
                        AND (?2 IS NULL OR f.layer = ?2)
                        AND (?3 IS NULL OR f.corpus = ?3)
                        AND ((?5 = 0 AND f.status = 'active') OR (?5 = 1 AND f.status IN ('active', 'superseded')))
@@ -8000,9 +8065,9 @@ impl MemoryStore {
                        AND (f.valid_until IS NULL OR f.valid_until > ?4)
                        AND (?6 = 0 OR f.valid_from != f.ingested_at)
                    AND NOT EXISTS(SELECT 1 FROM episodes src WHERE src.id=f.episode_id AND src.event_time > ?4)
-                     ORDER BY bm25(facts_fts), f.id
+                     ORDER BY bm25({fact_index}), f.id
                      LIMIT ?7",
-                )?;
+                ))?;
                 fact_stmt
                     .query_map(params![fts_q, layer, corpus, ref_time, historical, strict_flag, pool_limit], |r| {
                         Ok((RecordKey::Fact(r.get(0)?), r.get::<_, f64>(1)?))
@@ -8031,11 +8096,11 @@ impl MemoryStore {
                     })?
                     .collect::<std::result::Result<Vec<_>, _>>()?
             } else {
-                let mut ep_stmt = self.conn.prepare_cached(concat!(
-                    "SELECT e.id, -bm25(episodes_fts) AS bm25_score
-                     FROM episodes_fts
-                     JOIN v06_parents e ON e.id = episodes_fts.rowid
-                     WHERE episodes_fts MATCH ?1
+                let mut ep_stmt = self.conn.prepare_cached(&format!(concat!(
+                    "SELECT e.id, -bm25({idx}) AS bm25_score
+                     FROM {idx}
+                     JOIN v06_parents e ON e.id = {idx}.rowid
+                     WHERE {idx} MATCH ?1
                        AND (?2 IS NULL OR e.layer = ?2)
                        AND (?3 IS NULL OR e.corpus = ?3)
                        AND (?4 = 0 OR (e.event_time IS NOT NULL AND TRIM(e.event_time) != '' AND e.event_time <= ?5))
@@ -8044,9 +8109,9 @@ impl MemoryStore {
                            AND (c.valid_from > ?5 OR c.valid_until <= ?5 OR (?4=1 AND c.valid_from=c.ingested_at)))",
                     episode_retrieval_filters!(),
                     "
-                     ORDER BY bm25(episodes_fts), e.id
+                     ORDER BY bm25({idx}), e.id
                      LIMIT ?6"
-                ))?;
+                ), idx = episode_index))?;
                 ep_stmt
                     .query_map(params![fts_q, layer, corpus, strict_flag, ref_time, pool_limit], |r| {
                         Ok((RecordKey::Episode(r.get(0)?), r.get::<_, f64>(1)?))
@@ -8054,6 +8119,9 @@ impl MemoryStore {
                     .collect::<std::result::Result<Vec<_>, _>>()?
             };
             lexical_scored.extend(ep_rows);
+            if let Some(tx) = snapshot {
+                tx.commit()?;
+            }
         }
         lexical_scored.sort_by(|a, b| b.1.total_cmp(&a.1).then(a.0.cmp(&b.0)));
 
@@ -11581,10 +11649,13 @@ pub fn min_max_normalize(scores: &[f64]) -> Vec<f64> {
 ///
 /// Both the Stage-1 `score` (hybrid RRF) of every hit and the raw rerank scores are
 /// min-max normalized into `[0.0, 1.0]` independently, then combined as
-/// `blended = weight * rerank_norm + (1 - weight) * rrf_norm`. Hits the reranker did
-/// not score receive `rerank_norm = 0.0`. Hits are returned sorted by blended score
-/// (ties broken by original Stage-1 rank), annotated with `rerank_score` (raw, only
-/// when scored), `rrf_norm`, `rerank_norm`, and `blended_score`.
+/// `blended = weight * rerank_norm + (1 - weight) * rrf_norm`. Hits inside the
+/// Stage-2 window that the reranker did not return keep `rerank_norm = 0.0`. Hits
+/// past `rerank_window` receive a Stage-1-shaped neutral floor scaled below the
+/// scored window instead of a hard zero, avoiding a `0.35` blended ceiling cliff.
+/// Hits are returned sorted by blended score (ties broken by original Stage-1 rank),
+/// annotated with `rerank_score` (raw, only when scored), `rrf_norm`, `rerank_norm`,
+/// and `blended_score`.
 ///
 /// This keeps strong Stage-1 evidence (for example the second event of a temporal
 /// question) from being buried when the cross-encoder scores it slightly lower, while
@@ -11593,6 +11664,7 @@ pub fn blend_rerank_scores(
     hits: Vec<Value>,
     ranked: &[crate::rerank::RerankCandidate],
     weight: f64,
+    rerank_window: usize,
 ) -> Vec<Value> {
     if hits.is_empty() {
         return hits;
@@ -11622,6 +11694,25 @@ pub fn blend_rerank_scores(
         if raw.is_some() {
             rerank_norm[i] = it.next().unwrap_or(0.0);
         }
+    }
+
+    let scored_min_rerank_norm = rerank_norm
+        .iter()
+        .enumerate()
+        .filter(|(i, _)| *i < rerank_window && raw_rerank[*i].is_some())
+        .map(|(_, rn)| *rn)
+        .fold(f64::INFINITY, f64::min);
+    let below_window_scale = if scored_min_rerank_norm.is_finite() {
+        if scored_min_rerank_norm > f64::EPSILON {
+            scored_min_rerank_norm * 0.99
+        } else {
+            ((1.0 - w) / w.max(f64::EPSILON)) * 0.99
+        }
+    } else {
+        (1.0 - w) / w.max(f64::EPSILON)
+    };
+    for i in rerank_window..hits.len() {
+        rerank_norm[i] = (rrf_norm[i] * below_window_scale).clamp(0.0, 1.0);
     }
 
     let mut blended: Vec<(usize, f64, Value)> = hits
@@ -11765,6 +11856,61 @@ mod tests {
         assert_eq!(hits[0]["record_type"], "fact");
         assert_eq!(hits[0]["id"].as_i64().unwrap(), needle.id);
         assert_eq!(hits[0]["retrieval_mode"], "lexical");
+    }
+
+    #[test]
+    fn corpus_local_bm25_is_invariant_to_foreign_ingestion() {
+        let tmp = tempfile::tempdir().unwrap();
+        let store = MemoryStore::open(tmp.path()).unwrap();
+        let add = |corpus: &str, layer: &str, body: &str| {
+            let ep = store.add_episode(&NewEpisode {
+                layer: layer.into(),
+                corpus: corpus.into(),
+                title: "log".into(),
+                content: body.into(),
+                source: "test".into(),
+            }).unwrap();
+            store.add_fact(&NewFact {
+                episode_id: ep.id,
+                statement: body.into(),
+                ..Default::default()
+            }).unwrap();
+        };
+        // Use procedural records and disable touches so even the final RRF
+        // scores can be compared exactly, without time or access decay.
+        let search = |layer: Option<&str>, corpus: Option<&str>| {
+            store.search_records_hybrid_with_options(
+                "amber cobalt", None, layer, corpus, None, 100,
+                HybridSearchOptions { touch_on_search: false, ..Default::default() },
+            ).unwrap().hits
+        };
+        let layer = Some("procedural");
+        for body in ["cobalt one", "cobalt two", "amber three", "plain four", "plain five", "plain six"] {
+            add("A", "procedural", body);
+        }
+        let before = search(layer, Some("A"));
+        assert_eq!(before.len(), 6);
+        assert_eq!(before, search(None, Some("A")));
+        assert_eq!(before, search(layer, None));
+        for kind in ["fact", "episode"] {
+            let first = before.iter().find(|hit| hit["record_type"] == kind).unwrap();
+            assert_eq!(first["excerpt"], "amber three");
+        }
+
+        for i in 0..300 {
+            add("B", "procedural", &format!("amber {} {i}", "padding ".repeat(i % 30)));
+        }
+        // The unscoped control reverses the relative rarity of the two terms.
+        assert_eq!(search(layer, None)[0]["excerpt"], "cobalt one");
+        assert_eq!(before, search(layer, Some("A")));
+        assert_eq!(before, search(None, Some("A")));
+        for i in 0..8 {
+            add("A", "semantic", &format!("amber other {i}"));
+        }
+        assert_eq!(search(None, Some("A"))[0]["excerpt"], "cobalt one");
+        assert_eq!(before, search(layer, Some("A")));
+        add("A", "procedural", "cobalt new");
+        assert_eq!(search(layer, Some("A")).len(), 8);
     }
 
     #[test]
@@ -12882,10 +13028,10 @@ mod tests {
         let hits = vec![blend_hit(1, 0.0320), blend_hit(2, 0.0310), blend_hit(3, 0.0150)];
         let ranked = vec![rc(0, 5.0), rc(2, 1.10), rc(1, 1.00)];
 
-        let pure = blend_rerank_scores(hits.clone(), &ranked, 1.0);
+        let pure = blend_rerank_scores(hits.clone(), &ranked, 1.0, usize::MAX);
         assert_eq!(ids(&pure), vec![1, 3, 2]);
 
-        let blended = blend_rerank_scores(hits.clone(), &ranked, DEFAULT_RERANK_BLEND_WEIGHT);
+        let blended = blend_rerank_scores(hits.clone(), &ranked, DEFAULT_RERANK_BLEND_WEIGHT, usize::MAX);
         assert_eq!(ids(&blended), vec![1, 2, 3]);
         for h in &blended {
             let b = h["blended_score"].as_f64().unwrap();
@@ -12898,7 +13044,7 @@ mod tests {
         // Top hit has both normalized scores at 1.0.
         assert!((blended[0]["blended_score"].as_f64().unwrap() - 1.0).abs() < 1e-12);
 
-        let stage1_only = blend_rerank_scores(hits, &ranked, 0.0);
+        let stage1_only = blend_rerank_scores(hits, &ranked, 0.0, usize::MAX);
         assert_eq!(ids(&stage1_only), vec![1, 2, 3]);
     }
 
@@ -12907,14 +13053,14 @@ mod tests {
         // Decisive rerank win: C is the clear cross-encoder winner and is promoted.
         let hits = vec![blend_hit(1, 0.0320), blend_hit(2, 0.0300), blend_hit(3, 0.0290)];
         let ranked = vec![rc(2, 9.0), rc(0, 1.0), rc(1, 0.5)];
-        let blended = blend_rerank_scores(hits, &ranked, DEFAULT_RERANK_BLEND_WEIGHT);
+        let blended = blend_rerank_scores(hits, &ranked, DEFAULT_RERANK_BLEND_WEIGHT, usize::MAX);
         assert_eq!(ids(&blended)[0], 3);
 
         // Unscored hit gets rerank_norm 0 and no raw rerank_score; out-of-range,
         // duplicate, and non-finite rerank entries are ignored.
         let hits = vec![blend_hit(1, 0.03), blend_hit(2, 0.02), blend_hit(3, 0.01)];
         let ranked = vec![rc(1, 2.0), rc(1, 9.0), rc(0, 1.0), rc(7, 4.0), rc(2, f64::NAN)];
-        let blended = blend_rerank_scores(hits, &ranked, DEFAULT_RERANK_BLEND_WEIGHT);
+        let blended = blend_rerank_scores(hits, &ranked, DEFAULT_RERANK_BLEND_WEIGHT, usize::MAX);
         let third = blended.iter().find(|h| h["id"] == 3).unwrap();
         assert_eq!(third["rerank_norm"].as_f64().unwrap(), 0.0);
         assert!(third.get("rerank_score").is_none());
@@ -12922,10 +13068,40 @@ mod tests {
         assert_eq!(second["rerank_score"].as_f64().unwrap(), 2.0);
 
         // Empty and NaN weight inputs are safe.
-        assert!(blend_rerank_scores(Vec::new(), &ranked, 0.65).is_empty());
-        let one = blend_rerank_scores(vec![blend_hit(9, 0.5)], &[], f64::NAN);
+        assert!(blend_rerank_scores(Vec::new(), &ranked, 0.65, 0).is_empty());
+        let one = blend_rerank_scores(vec![blend_hit(9, 0.5)], &[], f64::NAN, 1);
         assert_eq!(one[0]["rrf_norm"].as_f64().unwrap(), 1.0);
         assert!((one[0]["blended_score"].as_f64().unwrap() - 0.35).abs() < 1e-12);
+    }
+
+    #[test]
+    fn rerank_blend_tail_beyond_window_uses_stage1_neutral_floor_not_zero_crush() {
+        let w = DEFAULT_RERANK_BLEND_WEIGHT;
+        let cliff_blend = (1.0 - w) * 1.0;
+        assert!((cliff_blend - 0.35).abs() < 1e-12);
+
+        let hits = vec![
+            blend_hit(1, 0.40),
+            blend_hit(2, 0.39),
+            blend_hit(3, 0.38),
+            blend_hit(4, 0.10),
+        ];
+        let ranked = vec![rc(0, 5.0), rc(1, 1.0)];
+        let blended = blend_rerank_scores(hits, &ranked, w, 2);
+        let tail = blended.iter().find(|h| h["id"] == 3).unwrap();
+        let tail_blend = tail["blended_score"].as_f64().unwrap();
+        assert!(
+            tail_blend > cliff_blend + 0.05,
+            "tail blended {tail_blend} should clear 0.35 cliff"
+        );
+        assert!(tail["rerank_norm"].as_f64().unwrap() > 0.0);
+        let ahead = blended
+            .iter()
+            .find(|h| h["id"] == 1)
+            .unwrap()["blended_score"]
+            .as_f64()
+            .unwrap();
+        assert!(ahead >= tail_blend, "scored window should lead tail item");
     }
 
     #[test]

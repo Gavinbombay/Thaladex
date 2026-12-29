@@ -1383,11 +1383,11 @@ fn resolve_relative_dates_from_naive(statement: &str, anchor: NaiveDate) -> Vec<
     out
 }
 
-fn format_resolved_date_part(r: &ResolvedRelativeDate) -> String {
+fn format_compact_date_part(r: &ResolvedRelativeDate) -> String {
     if r.readable == r.iso_date {
-        format!("{} = {}", r.phrase, r.readable)
+        format!("{}={}", r.phrase, r.iso_date)
     } else {
-        format!("{} = {} ({})", r.phrase, r.readable, r.iso_date)
+        format!("{}={} ({})", r.phrase, r.readable, r.iso_date)
     }
 }
 
@@ -1401,33 +1401,52 @@ fn distinct_resolved_anchors(resolved: &[ResolvedRelativeDate]) -> Vec<String> {
     anchors
 }
 
-/// Format already-resolved relative dates into the compact annotation string.
-/// When items carry `anchor_date`, the annotation records that provenance.
-/// Callers that only have phrase/iso/readable fields keep the legacy shape.
+/// Format already-resolved relative dates as a compact annotation while
+/// preserving human-readable date and range prose alongside ISO values.
+///
+/// One shared anchor: `[dates @YYYY-MM-DD: phrase=readable (ISO), ...]`.
+/// No anchor: `[dates: phrase=readable (ISO), ...]`.
+/// Distinct anchors stay on their own phrases so the anchor date, phrase,
+/// readable span, and resolved ISO value all remain recoverable.
 pub fn format_resolved_dates(resolved: &[ResolvedRelativeDate]) -> Option<String> {
     if resolved.is_empty() {
         return None;
     }
     let anchors = distinct_resolved_anchors(resolved);
-    let multi_anchor = anchors.len() > 1;
-    let parts: Vec<String> = resolved
+    let uniform = match anchors.as_slice() {
+        [only] => resolved
+            .iter()
+            .all(|r| r.anchor_date.as_deref() == Some(only.as_str())),
+        _ => false,
+    };
+    if anchors.is_empty() {
+        let body = resolved
+            .iter()
+            .map(format_compact_date_part)
+            .collect::<Vec<_>>()
+            .join(", ");
+        return Some(format!("[dates: {body}]"));
+    }
+    if uniform {
+        let body = resolved
+            .iter()
+            .map(format_compact_date_part)
+            .collect::<Vec<_>>()
+            .join(", ");
+        return Some(format!("[dates @{}: {body}]", anchors[0]));
+    }
+    let detailed = resolved
         .iter()
-        .map(|r| {
-            let mut part = format_resolved_date_part(r);
-            if multi_anchor && let Some(anchor) = r.anchor_date.as_deref() {
-                part.push_str(&format!(" (anchor {anchor})"));
-            }
-            part
+        .map(|r| match r.anchor_date.as_deref() {
+            Some(anchor) => format!("@{anchor}: {}", format_compact_date_part(r)),
+            None => format_compact_date_part(r),
         })
-        .collect();
-    let body = parts.join("; ");
-    match anchors.as_slice() {
-        [] => Some(format!("[resolved dates: {body}]")),
-        [anchor] => Some(format!("[resolved dates (anchor {anchor}): {body}]")),
-        many => Some(format!(
-            "[resolved dates (anchors {}): {body}]",
-            many.join(", ")
-        )),
+        .collect::<Vec<_>>()
+        .join(", ");
+    if detailed.starts_with('@') {
+        Some(format!("[dates {detailed}]"))
+    } else {
+        Some(format!("[dates: {detailed}]"))
     }
 }
 
@@ -1689,7 +1708,11 @@ mod tests {
         assert!(enriched.contains("2023-05-07"));
         assert!(enriched.contains("May 7, 2023"));
         let note = format_resolved_date_note("I ran a 5K yesterday.", anchor).unwrap();
-        assert!(note.contains("yesterday = May 7, 2023 (2023-05-07)"));
+        assert!(note.contains("@2023-05-08"), "anchor missing: {note}");
+        assert!(
+            note.contains("yesterday=May 7, 2023 (2023-05-07)"),
+            "readable/iso missing: {note}"
+        );
     }
 
     #[test]
@@ -1722,7 +1745,8 @@ mod tests {
         )
         .expect("inline date should anchor yesterday");
         assert!(
-            with_inline.contains("yesterday = May 7, 2023 (2023-05-07)"),
+            with_inline.contains("@2023-05-08")
+                && with_inline.contains("yesterday=May 7, 2023 (2023-05-07)"),
             "unexpected note: {with_inline}"
         );
 

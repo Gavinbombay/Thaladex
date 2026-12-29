@@ -1,5 +1,6 @@
 use crate::{
     config::Config,
+    eligibility::{self, EffectiveRole},
     embedding::Embedder,
     index,
     memory::{self, MemoryStore},
@@ -614,6 +615,21 @@ pub struct SelectedItem {
     pub marginal_gain: f64,
     pub tokens: usize,
     pub text: String,
+    /// Inline speaker attribution when the episode has no structured role.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub inferred_role: Option<String>,
+}
+
+impl SelectedItem {
+    fn refresh_inferred_role(&mut self, provenance: &HashMap<String, ItemProvenance>) {
+        if matches!(self.kind.as_str(), "fact" | "episode")
+            && provenance.get(&self.id).and_then(|p| p.source_role.as_ref()).is_none()
+        {
+            self.inferred_role = eligibility::resolve_effective_role(None, &self.text)
+                .label()
+                .map(str::to_owned);
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -1173,20 +1189,117 @@ fn sha256_hex_bytes(bytes: &[u8]) -> String {
     out
 }
 
+fn effective_hit_score(hit: &Value) -> Option<f64> {
+    hit.get("blended_score")
+        .and_then(Value::as_f64)
+        .filter(|score| score.is_finite())
+        .or_else(|| {
+            hit.get("score")
+                .and_then(Value::as_f64)
+                .filter(|score| score.is_finite())
+        })
+}
+
+fn hit_carries_blended_score(hit: &Value) -> bool {
+    hit.get("blended_score")
+        .and_then(Value::as_f64)
+        .is_some_and(|score| score.is_finite())
+}
+
+fn stamp_blended_restore(hits: &mut [Value], restored: f64) {
+    if let Some(obj) = hits.last_mut().and_then(Value::as_object_mut) {
+        obj.insert("blended_score".to_string(), json!(restored));
+    }
+}
+
+/// Fact ids reachable from `seeds` by walking explicit supersession links.
+fn supersession_closure(chain: &[memory::Fact], seeds: &HashSet<i64>) -> HashSet<i64> {
+    let mut related = seeds.clone();
+    if related.is_empty() {
+        return related;
+    }
+    let mut grew = true;
+    while grew {
+        grew = false;
+        for fact in chain {
+            let pred_linked = fact
+                .supersedes_fact_id
+                .is_some_and(|pred| related.contains(&pred));
+            if !related.contains(&fact.id) && !pred_linked {
+                continue;
+            }
+            if let Some(pred) = fact.supersedes_fact_id {
+                grew |= related.insert(pred);
+            }
+            grew |= related.insert(fact.id);
+        }
+    }
+    related
+}
+
+fn hit_eligibility_text(hit: &Value) -> String {
+    let excerpt = hit.get("excerpt").and_then(Value::as_str).unwrap_or("");
+    match hit
+        .get("resolved_date_note")
+        .and_then(Value::as_str)
+        .filter(|note| !note.is_empty())
+    {
+        Some(note) => format!("{excerpt} {note}"),
+        None => excerpt.to_string(),
+    }
+}
+
+/// Same admission gate as Stage 1.6, applied before neighbor anchor selection.
+fn hit_disqualified_for_neighbors(
+    store: &memory::MemoryStore,
+    spec: &crate::eligibility::QueryEligibilitySpec,
+    hit: &Value,
+) -> bool {
+    if spec.is_empty() {
+        return false;
+    }
+    let text = hit_eligibility_text(hit);
+    let role = hit
+        .get("episode_id")
+        .and_then(Value::as_i64)
+        .and_then(|episode_id| {
+            store
+                .episode_provenance(episode_id)
+                .ok()
+                .flatten()
+                .and_then(|(role, _, _, _)| role)
+        });
+    matches!(
+        crate::eligibility::evaluate_candidate_eligibility(spec, &text, role.as_deref()),
+        crate::eligibility::EligibilityVerdict::Disqualified(_)
+    )
+}
+
+fn is_resolved_date_annotation(suffix: &str) -> bool {
+    suffix.starts_with("[dates:")
+        || suffix.starts_with("[dates @")
+        || suffix.starts_with("[resolved dates:")
+        || suffix.starts_with("[resolved dates (anchor ")
+        || suffix.starts_with("[resolved dates (anchors ")
+}
+
 fn strip_resolved_date_suffix(text: &str) -> &str {
     if !text.ends_with(']') {
         return text;
     }
-    if let Some(idx) = text.rfind(" [resolved dates") {
-        let suffix = &text[idx + 1..];
-        if suffix.starts_with("[resolved dates:")
-            || suffix.starts_with("[resolved dates (anchor ")
-            || suffix.starts_with("[resolved dates (anchors ")
-        {
-            return text[..idx].trim_end();
+    let mut cut: Option<usize> = None;
+    for marker in [" [dates", " [resolved dates"] {
+        if let Some(idx) = text.rfind(marker) {
+            let suffix = &text[idx + 1..];
+            if is_resolved_date_annotation(suffix) && cut.is_none_or(|prev| idx > prev) {
+                cut = Some(idx);
+            }
         }
     }
-    text
+    match cut {
+        Some(idx) => text[..idx].trim_end(),
+        None => text,
+    }
 }
 
 fn validate_exclude_inputs(exclude_hashes: &[String], exclude_texts: &[String]) -> Result<()> {
@@ -3001,8 +3114,8 @@ pub fn compile_candidates_with_options(
         query,
         opts.as_of.as_deref().is_some_and(|s| !s.is_empty()),
     );
-    let mut verified_eligible_ids: HashSet<String> = HashSet::new();
-    if !elig_spec.is_empty() {
+    let prefer_user = eligibility::prefers_user_evidence(query);
+    if !elig_spec.is_empty() || prefer_user {
         let mut kept: Vec<(CandidateItem, usize)> = Vec::with_capacity(active.len());
         for (mut cand, est) in active {
             if cand.pinned {
@@ -3027,22 +3140,26 @@ pub fn compile_candidates_with_options(
                         tokens: est,
                         why_dropped: reason.to_string(),
                     });
+                    continue;
                 }
                 crate::eligibility::EligibilityVerdict::Verified => {
                     if cand.raw_score.is_finite() && cand.raw_score > 0.0 {
                         cand.raw_score *= 1.15;
                     }
-                    verified_eligible_ids.insert(cand.id.clone());
-                    kept.push((cand, est));
                 }
-                crate::eligibility::EligibilityVerdict::Neutral => {
-                    kept.push((cand, est));
-                }
+                crate::eligibility::EligibilityVerdict::Neutral => {}
             }
+            if prefer_user
+                && matches!(cand.kind.as_str(), "fact" | "episode")
+                && eligibility::resolve_effective_role(src_role, &cand.text) == EffectiveRole::User
+                && eligibility::states_preference_or_constraint(&cand.text)
+            {
+                cand.raw_score *= 1.12;
+            }
+            kept.push((cand, est));
         }
         active = kept;
     }
-    let _ = &verified_eligible_ids;
 
     // Stage 2: Normalize scores per source group into [0.0, 1.0] so heterogeneous sources
     // (hybrid memory RRF, reranker logits, vault RRF, core blocks) share the same scale
@@ -3215,6 +3332,7 @@ pub fn compile_candidates_with_options(
             marginal_gain,
             tokens: blk.tokens,
             text: blk.text,
+            inferred_role: None,
         });
     }
 
@@ -3549,11 +3667,15 @@ pub fn compile_candidates_with_options(
             marginal_gain: best_gain,
             tokens: pick.tokens,
             text: pick.text,
+            inferred_role: None,
         });
 
         std::mem::swap(&mut remaining_pool, &mut next_pool);
     }
 
+    for item in &mut selected {
+        item.refresh_inferred_role(&opts.provenance);
+    }
     let why_empty = if !selected.is_empty() {
         None
     } else if dropped.is_empty() {
@@ -4434,6 +4556,9 @@ pub(crate) fn compile_context_with_build(
     };
 
     let query_model = query_vector.as_ref().map(|_| embedder.model());
+    let effective_rerank_mode = config.effective_rerank_mode(req.rerank_mode);
+    let stage1_pool_limit =
+        rerank::effective_stage1_pool_limit(config, max_candidates, effective_rerank_mode);
     let result = store
         .search_records_hybrid_with_options(
             &req.query,
@@ -4441,7 +4566,7 @@ pub(crate) fn compile_context_with_build(
             layer,
             corpus,
             as_of,
-            if ordinal { 0 } else { max_candidates },
+            if ordinal { 0 } else { stage1_pool_limit },
             memory::HybridSearchOptions {
                 query_model: query_model.map(str::to_string),
                 touch_on_search: false,
@@ -4507,7 +4632,6 @@ pub(crate) fn compile_context_with_build(
     mem_hits.retain(|h| h["record_type"]!="episode" || !h["id"].as_i64().is_some_and(|id| bound.contains(&id)));
     rerank::prune_episode_stubs_with_facts(&mut mem_hits, as_of);
     let mem_hits_for_rerank = mem_hits.len();
-    let effective_rerank_mode = config.effective_rerank_mode(req.rerank_mode);
     let mut external = "not_requested";
     let (mut mem_hits, reranked) = rerank::blend_traced(
         config,
@@ -4515,6 +4639,9 @@ pub(crate) fn compile_context_with_build(
         mem_hits,
         req.rerank_mode, &mut external,
     );
+    if !ordinal && max_candidates > 0 && mem_hits.len() > max_candidates {
+        mem_hits.truncate(max_candidates);
+    }
     cache_degraded |= external=="fallback";
 
     struct PendingNeighbor {
@@ -4537,15 +4664,12 @@ pub(crate) fn compile_context_with_build(
 
     // Selective neighbor expansion: pick the top-N highest-scoring active fact hits
     // (blended score when reranked, else Stage-1 score; ties keep retrieval rank).
-    let hit_score = |h: &Value| -> f64 {
-        h.get("blended_score")
-            .and_then(Value::as_f64)
-            .or_else(|| h.get("score").and_then(Value::as_f64))
-            .filter(|s| s.is_finite())
-            .unwrap_or(0.0)
-    };
+    // Eligibility runs first so a disqualified anchor cannot spend one of the slots.
+    let hit_score = |h: &Value| -> f64 { effective_hit_score(h).unwrap_or(0.0) };
     let mut expand_targets: HashSet<usize> = HashSet::new();
     if req.expand_neighbors {
+        let neighbor_elig =
+            crate::eligibility::QueryEligibilitySpec::from_query(&req.query, as_of.is_some());
         let mut eligible: Vec<(usize, f64)> = mem_hits
             .iter()
             .enumerate()
@@ -4553,7 +4677,10 @@ pub(crate) fn compile_context_with_build(
                 let is_fact = h.get("record_type").and_then(Value::as_str) == Some("fact");
                 let superseded = h.get("status").and_then(Value::as_str) == Some("superseded")
                     && as_of.is_none();
-                is_fact && !superseded && h.get("episode_id").and_then(Value::as_i64).is_some()
+                is_fact
+                    && !superseded
+                    && h.get("episode_id").and_then(Value::as_i64).is_some()
+                    && !hit_disqualified_for_neighbors(&store, &neighbor_elig, h)
             })
             .map(|(i, h)| (i, hit_score(h)))
             .collect();
@@ -4606,13 +4733,14 @@ pub(crate) fn compile_context_with_build(
                 .collect();
             let max_hit_score = mem_hits
                 .iter()
-                .filter_map(|h| h.get("score").and_then(Value::as_f64))
+                .filter_map(effective_hit_score)
                 .fold(0.0_f64, f64::max);
             let top_score = if max_hit_score > 0.0 {
                 max_hit_score
             } else {
                 0.5_f64
             };
+            let pool_carry_blended = mem_hits.iter().any(hit_carries_blended_score);
 
             // Recover user facts improperly marked superseded by assistant episodes in pre-existing stores.
             for cf in &chain_facts {
@@ -4629,6 +4757,7 @@ pub(crate) fn compile_context_with_build(
                     continue;
                 }
                 if !existing_fids.contains(&cf.id) {
+                    let restored = top_score * 0.99;
                     mem_hits.push(json!({
                         "record_type": "fact",
                         "id": cf.id,
@@ -4637,7 +4766,7 @@ pub(crate) fn compile_context_with_build(
                         "corpus": cf.corpus,
                         "citation": cf.citation,
                         "excerpt": cf.statement,
-                        "score": top_score * 0.99,
+                        "score": restored,
                         "status": cf.status,
                         "valid_from": cf.valid_from,
                         "valid_until": cf.valid_until,
@@ -4648,6 +4777,9 @@ pub(crate) fn compile_context_with_build(
                         "is_role_restored": true,
                         "graph_expanded": false
                     }));
+                    if pool_carry_blended {
+                        stamp_blended_restore(&mut mem_hits, restored);
+                    }
                     existing_fids.insert(cf.id);
                 }
                 role_restore_triggers.push(json!({
@@ -4658,14 +4790,30 @@ pub(crate) fn compile_context_with_build(
             }
 
             if let Some(qd) = extract_historical_query_date(&req.query, None, &chain_prov) {
+                let retrieved_episodes: HashSet<i64> = mem_hits
+                    .iter()
+                    .filter_map(|h| match h.get("record_type").and_then(Value::as_str) {
+                        Some("episode") => h.get("id").and_then(Value::as_i64),
+                        Some("fact") => h.get("episode_id").and_then(Value::as_i64),
+                        _ => None,
+                    })
+                    .collect();
+                let related_facts = supersession_closure(&chain_facts, &existing_fids);
                 for cf in chain_facts {
                     if cf.status != "superseded" || existing_fids.contains(&cf.id) {
+                        continue;
+                    }
+                    // A corpus-wide date hit that is not on a retrieved chain or
+                    // episode stays out. Scope, withdrawal, and interval checks
+                    // below still apply to the facts that remain.
+                    if !related_facts.contains(&cf.id) && !retrieved_episodes.contains(&cf.episode_id) {
                         continue;
                     }
                     let Some(cp_entry) = chain_prov.get(&format!("fact:{}", cf.id)) else {
                         continue;
                     };
                     if prov_matches_query_date(cp_entry, &qd) == Some(true) {
+                        let restored = top_score * 0.99;
                         mem_hits.push(json!({
                             "record_type": "fact",
                             "id": cf.id,
@@ -4674,7 +4822,7 @@ pub(crate) fn compile_context_with_build(
                             "corpus": cf.corpus,
                             "citation": cf.citation,
                             "excerpt": cf.statement,
-                            "score": top_score * 0.99,
+                            "score": restored,
                             "status": cf.status,
                             "valid_from": cf.valid_from,
                             "valid_until": cf.valid_until,
@@ -4684,6 +4832,9 @@ pub(crate) fn compile_context_with_build(
                             "retrieval_mode": "confirmed_supersession_historical",
                             "graph_expanded": false
                         }));
+                        if pool_carry_blended {
+                            stamp_blended_restore(&mut mem_hits, restored);
+                        }
                         existing_fids.insert(cf.id);
                         hist_injected_ids.insert(format!("fact:{}", cf.id), qd.clone());
                     }
@@ -4699,7 +4850,7 @@ pub(crate) fn compile_context_with_build(
                 .collect();
             let max_hit_score = mem_hits
                 .iter()
-                .filter_map(|h| h.get("score").and_then(Value::as_f64))
+                .filter_map(effective_hit_score)
                 .fold(0.0_f64, f64::max);
             let score_floor = if max_hit_score > 0.0 {
                 max_hit_score
@@ -4725,11 +4876,11 @@ pub(crate) fn compile_context_with_build(
                 else {
                     continue;
                 };
-                let active_hit_score = h
-                    .get("score")
-                    .and_then(Value::as_f64)
-                    .filter(|s| *s > 0.0)
+                let active_hit_score = effective_hit_score(&h)
+                    .filter(|score| *score > 0.0)
                     .unwrap_or(score_floor);
+                let restored = active_hit_score * 0.99;
+                let carry_blended = hit_carries_blended_score(&h);
                 mem_hits.push(json!({
                     "record_type": "fact",
                     "id": old_f.id,
@@ -4738,7 +4889,7 @@ pub(crate) fn compile_context_with_build(
                     "corpus": old_f.corpus,
                     "citation": old_f.citation,
                     "excerpt": old_f.statement,
-                    "score": active_hit_score * 0.99,
+                    "score": restored,
                     "status": old_f.status,
                     "valid_from": old_f.valid_from,
                     "valid_until": old_f.valid_until,
@@ -4748,6 +4899,9 @@ pub(crate) fn compile_context_with_build(
                     "retrieval_mode": "confirmed_supersession_history",
                     "graph_expanded": false
                 }));
+                if carry_blended {
+                    stamp_blended_restore(&mut mem_hits, restored);
+                }
                 existing_fids.insert(old_fid);
             }
         }
@@ -5405,6 +5559,7 @@ pub(crate) fn compile_context_with_build(
                     lines.push(n);
                 }
                 response.selected[a_idx].text = lines.join("\n");
+                response.selected[a_idx].refresh_inferred_role(&item_provenance);
                 response.selected[a_idx].tokens += extra_tokens;
                 coalesced_any = true;
             }
@@ -5591,6 +5746,7 @@ pub(crate) fn compile_context_with_build(
                 victim_ids.insert(vid);
             }
             response.selected[sel_idx].text = stitched;
+            response.selected[sel_idx].refresh_inferred_role(&item_provenance);
             response.selected[sel_idx].tokens = new_tok;
             joined.entry(item_id.clone()).or_default().push(child_id);
             completed_ids.insert(item_id);
@@ -5691,6 +5847,7 @@ pub(crate) fn compile_context_with_build(
         "rerank":effective_rerank_mode,
         "rerank_origin":if req.rerank_mode.is_some() {"request"} else {"configuration_or_default"},
         "max_candidates":max_candidates,
+        "stage1_pool_limit":stage1_pool_limit,
         "min_items":resolved.min_items,
         "min_score_ratio":resolved.min_score_ratio,
         "episode_decay":resolved.episode_decay,
@@ -6655,6 +6812,7 @@ mod tests {
 
     fn make_selected_item(id: &str, kind: &str, citation: &str, text: &str) -> SelectedItem {
         SelectedItem {
+            inferred_role: None,
             id: id.to_string(),
             kind: kind.to_string(),
             citation: citation.to_string(),
@@ -7608,6 +7766,109 @@ mod tests {
     }
 
     #[test]
+    fn preference_authority_is_soft_and_preserves_assistant_recall() {
+        let pack = |query| {
+            compile_candidates(
+                query,
+                vec![
+                    mk_fact_cand("fact:1", "Turn 1 | assistant: I recommend a latte.", 1.0),
+                    mk_fact_cand("fact:2", "[09:30] Turn 2 USER: I prefer black coffee.", 0.95),
+                ],
+                512,
+                1.0,
+                PackFormat::Json,
+            )
+        };
+        let preference = pack("What coffee would you recommend based on my preferences?");
+        assert_eq!(preference.selected.len(), 2);
+        assert_eq!(preference.selected[0].id, "fact:2");
+        assert_eq!(preference.selected[0].inferred_role.as_deref(), Some("user"));
+        assert_eq!(preference.selected[1].inferred_role.as_deref(), Some("assistant"));
+        assert!((preference.selected[1].score - 1.0 / (0.95 * 1.12)).abs() < 1e-12);
+        let json: Value = serde_json::from_str(&preference.compiled_text).unwrap();
+        assert_eq!(json["items"][0]["inferred_role"], "user");
+        for query in [
+            "what did you recommend?",
+            "What did you suggest based on my preferences?",
+            "What did you advise given my budget?",
+            "What coffee was available?",
+        ] {
+            let recall = pack(query);
+            assert_eq!(recall.selected[0].id, "fact:1", "{query}");
+            assert_eq!(recall.selected[1].score, 0.95, "{query}");
+        }
+    }
+
+    #[test]
+    fn null_role_episodes_use_inline_speakers_through_retrieval_and_packing() {
+        let tmp = tempfile::tempdir().unwrap();
+        let cfg = Config {
+            state_root: tmp.path().into(),
+            endpoints: vec![],
+            ..Default::default()
+        };
+        let store = MemoryStore::open(&cfg.state_root).unwrap();
+        for content in [
+            "assistant: I recommend a coffee latte.",
+            "user: I prefer black coffee.",
+        ] {
+            store.add_episode(&memory::NewEpisode {
+                layer: "episodic".into(),
+                corpus: "drinks".into(),
+                title: "Morning".into(),
+                content: content.into(),
+                source: "chat".into(),
+            }).unwrap();
+        }
+        let compile = |query: &str| {
+            compile_context(&cfg, &CompileRequest {
+                query: query.into(),
+                layer: Some("episodic".into()),
+                corpus: Some("drinks".into()),
+                include_vault: false,
+                rerank_mode: Some(crate::config::RerankMode::Off),
+                ..Default::default()
+            }).unwrap().selected
+        };
+        let preference = compile("What coffee would you recommend for me?");
+        assert_eq!(preference[0].inferred_role.as_deref(), Some("user"));
+        assert_eq!(preference[1].inferred_role.as_deref(), Some("assistant"));
+        let recall = compile("what did you recommend?");
+        assert_eq!(recall[0].id, preference[1].id);
+    }
+
+    #[test]
+    fn preference_authority_respects_mixed_and_structured_roles() {
+        let mut opts = PackOptions::default();
+        opts.provenance.insert("fact:2".into(), ItemProvenance {
+            source_role: Some("assistant".into()),
+            ..Default::default()
+        });
+        let response = compile_candidates_with_options(
+            "Can you suggest a meal given my allergies?",
+            vec![
+                mk_fact_cand("fact:1", "user: I avoid nuts. assistant: Try pasta.", 1.0),
+                mk_fact_cand("fact:2", "user: I like walnuts.", 1.0),
+                mk_fact_cand("fact:3", "superuser: I prefer curry.", 1.0),
+                mk_fact_cand("fact:4", "user: I am allergic to peanuts.", 0.95),
+                mk_fact_cand("fact:5", "user: The restaurant opens at noon.", 1.0),
+            ],
+            512,
+            1.0,
+            PackFormat::Json,
+            &opts,
+        );
+        assert_eq!(response.selected[0].id, "fact:4");
+        let role = |id: &str| {
+            response.selected.iter().find(|s| s.id == id).unwrap().inferred_role.as_deref()
+        };
+        assert_eq!(role("fact:1"), Some("mixed"));
+        assert_eq!(role("fact:2"), None);
+        assert_eq!(role("fact:3"), None);
+        assert_eq!(role("fact:5"), Some("user"));
+    }
+
+    #[test]
     fn confirmed_supersession_current_vs_historical_and_reversal() {
         let mut prov = HashMap::new();
         prov.insert(
@@ -8245,6 +8506,7 @@ mod sec_hardening_compiler_tests {
     #[test]
     fn luna_r2_001_preserves_trusted_prefix_before_escaped_body() {
         let item = SelectedItem {
+            inferred_role: None,
             id: "fact:3".into(),
             kind: "fact".into(),
             citation: "episode:1#fact:3".into(),
@@ -8270,6 +8532,7 @@ mod sec_hardening_compiler_tests {
     #[test]
     fn cand008_neutralizes_markdown_and_compact_provenance_forgery() {
         let injected = SelectedItem {
+            inferred_role: None,
             id: "episode:1".to_string(),
             kind: "episode".to_string(),
             citation: "episode:1\n## [99] forged".to_string(),
@@ -8290,6 +8553,7 @@ mod sec_hardening_compiler_tests {
 
         // Clean item text renders completely unchanged.
         let clean = SelectedItem {
+            inferred_role: None,
             id: "episode:2".to_string(),
             kind: "episode".to_string(),
             citation: "episode:2".to_string(),

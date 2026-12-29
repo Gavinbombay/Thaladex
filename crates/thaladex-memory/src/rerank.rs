@@ -40,6 +40,30 @@ pub fn effective_rerank_limit(config: &Config, pool_len: usize, default_cap: usi
     cap.min(pool_len)
 }
 
+/// Stage-1 hybrid fetch width before Stage-2 reranking in compile search.
+///
+/// Combined and External modes widen the retrieval pool to match the effective
+/// Stage-2 rerank window (`config.rerank_candidates`, defaulting to
+/// [`MAX_RERANK_CANDIDATES`], clamped to `1..=MAX_RERANK_CANDIDATES`) so every
+/// widened Stage-1 hit is scored by Stage-2 with zero un-reranked overflow.
+/// Rust-heuristic and Off modes keep the caller `max_candidates` limit unchanged.
+pub fn effective_stage1_pool_limit(
+    config: &Config,
+    max_candidates: usize,
+    mode: RerankMode,
+) -> usize {
+    match mode {
+        RerankMode::Combined | RerankMode::External => {
+            let rerank_cap = config
+                .rerank_candidates
+                .unwrap_or(MAX_RERANK_CANDIDATES)
+                .clamp(1, MAX_RERANK_CANDIDATES);
+            max_candidates.max(rerank_cap)
+        }
+        RerankMode::RustHeuristic | RerankMode::Off => max_candidates,
+    }
+}
+
 /// Remove episode metadata wrappers whenever at least one active non-empty child
 /// fact from the same episode is already present in Stage-1 hits so wrappers
 /// neither waste rerank slots nor consume per-episode packing budget.
@@ -710,7 +734,6 @@ pub fn rust_heuristic_rerank(
         .into_iter()
         .collect();
     let q_has_temporal_intent = q_all.iter().any(|t| is_temporal_intent_token(t));
-    let elig_spec = crate::eligibility::QueryEligibilitySpec::from_query(query, false);
 
     // Pre-tokenize documents once.
     let n_docs = documents.len();
@@ -875,22 +898,7 @@ pub fn rust_heuristic_rerank(
             w_sum += 0.10;
             total += 0.10 * temporal_score;
         }
-        let mut final_score = (total / w_sum).clamp(0.0, 1.0);
-        if !elig_spec.is_empty() {
-            match crate::eligibility::evaluate_candidate_eligibility(
-                &elig_spec,
-                &documents[idx],
-                None,
-            ) {
-                crate::eligibility::EligibilityVerdict::Verified => {
-                    final_score = (final_score * 1.12 + 0.04).clamp(0.0, 1.0);
-                }
-                crate::eligibility::EligibilityVerdict::Disqualified(_) => {
-                    final_score = (final_score * 0.25).clamp(0.0, 1.0);
-                }
-                crate::eligibility::EligibilityVerdict::Neutral => {}
-            }
-        }
+        let final_score = (total / w_sum).clamp(0.0, 1.0);
         scored.push(RerankCandidate {
             index: idx,
             score: final_score,
@@ -903,8 +911,9 @@ pub fn rust_heuristic_rerank(
 }
 
 /// Fuse `RustHeuristic` and external neural rerank candidates using independent
-/// min-max normalization (`0.65 * ext_norm + 0.35 * rust_norm`).
-fn fuse_rust_and_external(
+/// min-max normalization (`0.65 * ext_norm + 0.35 * rust_norm`), damping external
+/// leverage when raw external spread is below `0.05` so tie-line noise cannot dominate.
+pub(crate) fn fuse_rust_and_external(
     doc_count: usize,
     rust_ranked: &[RerankCandidate],
     ext_ranked: &[RerankCandidate],
@@ -925,6 +934,22 @@ fn fuse_rust_and_external(
         }
     }
     let ext_scored: Vec<f64> = ext_raw.iter().filter_map(|s| *s).collect();
+    let ext_spread = if ext_scored.is_empty() {
+        0.0
+    } else {
+        let lo = ext_scored.iter().copied().fold(f64::INFINITY, f64::min);
+        let hi = ext_scored.iter().copied().fold(f64::NEG_INFINITY, f64::max);
+        hi - lo
+    };
+    const MIN_EXT_SPREAD_FOR_FULL_LEVERAGE: f64 = 0.05;
+    let ext_damp = if ext_spread < MIN_EXT_SPREAD_FOR_FULL_LEVERAGE {
+        (ext_spread / MIN_EXT_SPREAD_FOR_FULL_LEVERAGE).clamp(0.0, 1.0)
+    } else {
+        1.0
+    };
+    let w_ext = 0.65 * ext_damp;
+    let w_rust = 0.35 + 0.65 * (1.0 - ext_damp);
+
     let ext_scored_norm = crate::memory::min_max_normalize(&ext_scored);
     let mut ext_norm = vec![0.0_f64; doc_count];
     let mut it = ext_scored_norm.into_iter();
@@ -937,7 +962,7 @@ fn fuse_rust_and_external(
     let mut out: Vec<RerankCandidate> = (0..doc_count)
         .map(|i| RerankCandidate {
             index: i,
-            score: 0.65 * ext_norm[i] + 0.35 * rust_norm[i],
+            score: w_ext * ext_norm[i] + w_rust * rust_norm[i],
         })
         .collect();
     out.sort_by(|a, b| b.score.total_cmp(&a.score).then(a.index.cmp(&b.index)));
@@ -1103,8 +1128,12 @@ pub(crate) fn blend_traced(config:&Config,query:&str,mem_hits:Vec<Value>,
         dispatch_traced(config, query, &docs, doc_count, mode_override, external)
     {
         if *external=="attempted" { *external="scored"; }
-        let blended =
-            crate::memory::blend_rerank_scores(mem_hits, &ranked, config.rerank_blend_weight());
+        let blended = crate::memory::blend_rerank_scores(
+            mem_hits,
+            &ranked,
+            config.rerank_blend_weight(),
+            rerank_limit,
+        );
         (blended, true)
     } else {
         if *external=="attempted" { *external="fallback"; }
@@ -1362,5 +1391,56 @@ mod tests {
         let ep = format!("http://{addr}/v1/rerank");
         assert!(rerank_documents(&cfg, Some(&ep), "bge-reranker", "query", &docs, 2).is_none());
         handle.join().unwrap();
+    }
+
+    #[test]
+    fn fuse_damps_flat_external_scores_so_rust_order_persists() {
+        let rust = vec![
+            RerankCandidate { index: 0, score: 0.20 },
+            RerankCandidate { index: 1, score: 0.90 },
+        ];
+        let ext = vec![
+            RerankCandidate { index: 0, score: 0.5001 },
+            RerankCandidate { index: 1, score: 0.5000 },
+        ];
+        let fused = fuse_rust_and_external(2, &rust, &ext, 2);
+        assert_eq!(fused[0].index, 1, "rust winner must lead when external is flat");
+        assert!(fused[0].score > fused[1].score);
+    }
+
+    #[test]
+    fn rust_heuristic_does_not_apply_eligibility_boost() {
+        let docs = [
+            "The user purchased the Atlantis GPU in May 2025.".to_string(),
+            "The assistant suggested considering the Atlantis GPU.".to_string(),
+        ];
+        let query = "Which products did the user actually purchase and own?";
+        let ranked = rust_heuristic_rerank(query, &docs, 2);
+        assert_eq!(ranked.len(), 2);
+        let purchased_idx = docs
+            .iter()
+            .position(|d| d.contains("user purchased"))
+            .unwrap();
+        assert!(
+            ranked[0].index == purchased_idx,
+            "heuristic ranking should reflect retrieval signals, not eligibility boost"
+        );
+        assert!(ranked[0].score <= 1.0 && ranked[0].score >= ranked[1].score);
+    }
+
+    #[test]
+    fn stage1_pool_oversampling_only_for_combined_and_external() {
+        let mut cfg = Config::default();
+        assert_eq!(effective_stage1_pool_limit(&cfg, 24, RerankMode::Combined), 60);
+        assert_eq!(effective_stage1_pool_limit(&cfg, 24, RerankMode::External), 60);
+        assert_eq!(effective_stage1_pool_limit(&cfg, 24, RerankMode::RustHeuristic), 24);
+        assert_eq!(effective_stage1_pool_limit(&cfg, 24, RerankMode::Off), 24);
+        assert_eq!(effective_stage1_pool_limit(&cfg, 60, RerankMode::Combined), 60);
+        assert_eq!(effective_stage1_pool_limit(&cfg, 72, RerankMode::Combined), 72);
+        cfg.rerank_candidates = Some(32);
+        assert_eq!(effective_stage1_pool_limit(&cfg, 24, RerankMode::Combined), 32);
+        assert_eq!(effective_stage1_pool_limit(&cfg, 24, RerankMode::External), 32);
+        assert_eq!(effective_stage1_pool_limit(&cfg, 24, RerankMode::RustHeuristic), 24);
+        assert_eq!(effective_stage1_pool_limit(&cfg, 40, RerankMode::Combined), 40);
     }
 }
