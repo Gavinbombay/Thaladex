@@ -43,6 +43,14 @@ fn digest(content: &str) -> String {
     format!("{:x}", Sha256::digest(content.as_bytes()))
 }
 
+fn stdio_tools_call_line(id: i64, name: &str, arguments: &Value) -> String {
+    format!(
+        r#"{{"jsonrpc":"2.0","id":{id},"method":"tools/call","params":{{"name":{},"arguments":{}}}}}"#,
+        serde_json::to_string(name).unwrap(),
+        arguments
+    )
+}
+
 #[test]
 fn oversized_dedup_reuses_one_private_blob_and_one_searchable_pointer() {
     let dir = tempdir().unwrap();
@@ -462,20 +470,26 @@ fn mcp_catalog_and_stdio_payload_round_trip() {
     let mut stdin = child.stdin.take().unwrap();
     let text = "a".repeat(cfg.max_payload_bytes);
     let sha = digest(&text);
-    for (id, name, args) in [
-        (
+    writeln!(
+        stdin,
+        "{}",
+        stdio_tools_call_line(
             1,
             "memory_store_payload",
-            json!({"title":"log","content":text}),
-        ),
-        (
+            &json!({"title":"log","content":text}),
+        )
+    )
+    .unwrap();
+    writeln!(
+        stdin,
+        "{}",
+        stdio_tools_call_line(
             2,
             "memory_read_payload_span",
-            json!({"source_ref":sha,"chunk_start":1}),
-        ),
-    ] {
-        writeln!(stdin,"{}",json!({"jsonrpc":"2.0","id":id,"method":"tools/call","params":{"name":name,"arguments":args}})).unwrap();
-    }
+            &json!({"source_ref":sha,"chunk_start":1}),
+        )
+    )
+    .unwrap();
     drop(stdin);
     let output = child.wait_with_output().unwrap();
     assert!(
@@ -506,17 +520,115 @@ fn store_payload_stdio_line_qualifies_after_default_cap() {
         ..Default::default()
     };
     let text = "a".repeat(cfg.max_payload_bytes);
-    let line = json!({
-        "jsonrpc":"2.0","id":1,"method":"tools/call",
-        "params":{"name":"memory_store_payload","arguments":{"title":"log","content":text}}
-    })
-    .to_string();
+    let line = stdio_tools_call_line(
+        1,
+        "memory_store_payload",
+        &json!({"title":"log","content":text}),
+    );
     assert!(line.len() > 1_048_576);
-    let prefix = &line[..1_048_577];
+    let prefix = &line.as_bytes()[..1_048_577];
     assert!(
         mcp::stdio_line_qualifies_for_payload_body(prefix),
         "prefix must qualify for extended stdio read"
     );
+}
+
+fn spawn_stdio(cfg_path: &Path) -> std::process::Child {
+    Command::new(env!("CARGO_BIN_EXE_thaladex-memory"))
+        .arg(cfg_path)
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap()
+}
+
+fn write_stdio_config(dir: &tempfile::TempDir) -> (Config, PathBuf) {
+    let cfg = Config {
+        state_root: dir.path().join("state"),
+        vault_root: dir.path().join("vault"),
+        max_payload_bytes: 1_100_000,
+        ..Default::default()
+    };
+    fs::create_dir_all(&cfg.vault_root).unwrap();
+    fs::create_dir_all(&cfg.state_root).unwrap();
+    index::build(&cfg).unwrap();
+    let file = dir.path().join("config.json");
+    fs::write(&file, serde_json::to_vec(&cfg).unwrap()).unwrap();
+    (cfg, file)
+}
+
+#[test]
+fn stdio_rejects_oversized_memory_add_episode_without_executing() {
+    const MCP_LIMIT: usize = 1_048_576;
+    let dir = tempdir().unwrap();
+    let (cfg, file) = write_stdio_config(&dir);
+    let content = "c".repeat(1_100_000);
+    let line = json!({
+        "jsonrpc":"2.0","id":7,"method":"tools/call",
+        "params":{"name":"memory_add_episode","arguments":{"title":"huge","content":content}}
+    })
+    .to_string();
+    assert!(line.len() > MCP_LIMIT);
+    let mut child = spawn_stdio(&file);
+    writeln!(child.stdin.take().unwrap(), "{line}").unwrap();
+    let output = child.wait_with_output().unwrap();
+    assert!(!output.status.success());
+    let store = MemoryStore::open(&cfg.state_root).unwrap();
+    let count: i64 = store
+        .connection()
+        .query_row("SELECT count(*) FROM episodes", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(count, 0);
+}
+
+#[test]
+fn stdio_rejects_oversized_search_with_embedded_store_payload_name() {
+    const MCP_LIMIT: usize = 1_048_576;
+    let dir = tempdir().unwrap();
+    let (cfg, file) = write_stdio_config(&dir);
+    let padding = "q".repeat(MCP_LIMIT);
+    let line = format!(
+        r#"{{"jsonrpc":"2.0","id":8,"method":"tools/call","params":{{"name":"memory_store_payload","name":"search","arguments":{{"query":"{padding}"}}}}}}"#
+    );
+    assert!(line.len() > MCP_LIMIT);
+    assert!(mcp::stdio_line_qualifies_for_payload_body(
+        line.as_bytes().get(..1_048_577).unwrap_or(line.as_bytes())
+    ));
+    let request: Value = serde_json::from_str(&line).unwrap();
+    assert_eq!(request["params"]["name"], "search");
+    let mut child = spawn_stdio(&file);
+    writeln!(child.stdin.take().unwrap(), "{line}").unwrap();
+    let output = child.wait_with_output().unwrap();
+    assert!(output.status.success());
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    let response: Value = serde_json::from_str(stdout.lines().next().unwrap()).unwrap();
+    assert_eq!(response["error"]["message"], "line exceeds maximum size");
+    let store = MemoryStore::open(&cfg.state_root).unwrap();
+    let count: i64 = store
+        .connection()
+        .query_row("SELECT count(*) FROM episodes", [], |r| r.get(0))
+        .unwrap();
+    assert_eq!(count, 0);
+}
+
+#[test]
+fn stdio_rejects_oversized_memory_compile_context_with_embedded_store_payload_name() {
+    const MCP_LIMIT: usize = 1_048_576;
+    let dir = tempdir().unwrap();
+    let (_cfg, file) = write_stdio_config(&dir);
+    let padding = "q".repeat(MCP_LIMIT);
+    let line = format!(
+        r#"{{"jsonrpc":"2.0","id":10,"method":"tools/call","params":{{"name":"memory_store_payload","name":"memory_compile_context","arguments":{{"query":"{padding}","token_budget":512}}}}}}"#
+    );
+    assert!(line.len() > MCP_LIMIT);
+    let mut child = spawn_stdio(&file);
+    writeln!(child.stdin.take().unwrap(), "{line}").unwrap();
+    let output = child.wait_with_output().unwrap();
+    assert!(output.status.success());
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    let response: Value = serde_json::from_str(stdout.lines().next().unwrap()).unwrap();
+    assert_eq!(response["error"]["message"], "line exceeds maximum size");
 }
 
 #[test]

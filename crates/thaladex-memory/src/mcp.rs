@@ -17,21 +17,57 @@ pub fn tools() -> Value {
     tool_catalog(crate::config::default_max_payload_bytes())
 }
 
+pub const MCP_STDIO_DEFAULT_LIMIT: usize = 1_048_576;
+
+fn bytes_contains(haystack: &[u8], needle: &[u8]) -> bool {
+    haystack.windows(needle.len()).any(|window| window == needle)
+}
+
+fn prefix_names_memory_store_payload(buf: &[u8]) -> bool {
+    const KEY: &[u8] = b"\"name\"";
+    const VAL: &[u8] = b"\"memory_store_payload\"";
+    let mut start = 0usize;
+    while start < buf.len() {
+        let Some(rel) = buf[start..]
+            .windows(KEY.len())
+            .position(|window| window == KEY)
+        else {
+            break;
+        };
+        let mut idx = start + rel + KEY.len();
+        while idx < buf.len() && buf[idx].is_ascii_whitespace() {
+            idx += 1;
+        }
+        if idx >= buf.len() || buf[idx] != b':' {
+            start = start + rel + 1;
+            continue;
+        }
+        idx += 1;
+        while idx < buf.len() && buf[idx].is_ascii_whitespace() {
+            idx += 1;
+        }
+        if idx + VAL.len() <= buf.len() && &buf[idx..idx + VAL.len()] == VAL {
+            return true;
+        }
+        start = start + rel + 1;
+    }
+    false
+}
+
 /// True when a buffered MCP stdio line may continue past the default cap.
-pub fn stdio_line_qualifies_for_payload_body(buf: &str) -> bool {
-    let tools_call = buf.contains("\"tools/call\"") || buf.contains("tools/call");
-    if !tools_call {
-        return false;
-    }
-    if buf.contains("\"memory_store_payload\"") || buf.contains("memory_store_payload\"") {
-        return true;
-    }
-    // serde_json sorts object keys, so params.arguments (with the huge content field)
-    // often appears before params.name on store_payload calls.
-    tools_call
-        && buf.contains("\"arguments\"")
-        && buf.contains("\"content\"")
-        && !buf.contains("\"query\"")
+pub fn stdio_line_qualifies_for_payload_body(buf: &[u8]) -> bool {
+    let tools_call =
+        bytes_contains(buf, b"\"tools/call\"") || bytes_contains(buf, b"tools/call");
+    tools_call && prefix_names_memory_store_payload(buf)
+}
+
+/// After JSON parse, allow lines larger than [`MCP_STDIO_DEFAULT_LIMIT`] only for store_payload.
+pub fn oversized_stdio_line_permitted(request: &Value) -> bool {
+    request.get("method").and_then(Value::as_str) == Some("tools/call")
+        && request
+            .pointer("/params/name")
+            .and_then(Value::as_str)
+            == Some("memory_store_payload")
 }
 
 fn tool_catalog(max_payload_bytes: usize) -> Value {
@@ -62,7 +98,7 @@ fn tool_catalog(max_payload_bytes: usize) -> Value {
         json!({"name":"append_log","description":"Append timestamped text under Notes/History; never overwrite existing bytes","inputSchema":{"type":"object","properties":{"path":{"type":"string"},"text":{"type":"string"}},"required":["path","text"],"additionalProperties":false}}),
         json!({
             "name": "memory_expand_span",
-            "description": "Read an inclusive source chunk range, up to 32 chunks and 65536 content characters. Supply layer and corpus for shared references. Stops at a withdrawal. Full verbatim chunks and gaps are in structuredContent.",
+            "description": "Expands a source_ref chunk range or blob:sha256: cold blob (up to 32 chunks and 65536 chars, stops on withdrawal; verbatim chunks in structuredContent).",
             "inputSchema": {
                 "type": "object",
                 "properties": {
@@ -1379,21 +1415,46 @@ mod stdio_limit_tests {
     fn only_store_payload_tool_calls_qualify_for_extended_stdio_reads() {
         assert!(stdio_line_qualifies_for_payload_body(
             r#"{"method":"tools/call","params":{"name":"memory_store_payload","arguments":{"title":"t","content":"abc"}}}"#
+                .as_bytes(),
         ));
         assert!(stdio_line_qualifies_for_payload_body(
             r#"{"params":{"name":"memory_store_payload"},"method":"tools/call"}"#
+                .as_bytes(),
         ));
         assert!(!stdio_line_qualifies_for_payload_body(
             r#"{"method":"tools/call","params":{"name":"search","arguments":{"query":"x"}}}"#
+                .as_bytes(),
         ));
         assert!(stdio_line_qualifies_for_payload_body(
             r#"{"method":"tools/call","params":{"arguments":{"content":"aaa","title":"t"},"name":"memory_store_payload"}}"#
-        ));
-        assert!(stdio_line_qualifies_for_payload_body(
-            r#"{"id":1,"jsonrpc":"2.0","method":"tools/call","params":{"arguments":{"content":"aaa"}}}"#
+            .as_bytes(),
         ));
         assert!(!stdio_line_qualifies_for_payload_body(
-            r#"{"method":"tools/call","params":{"name":"memory_store_payload"#,
+            r#"{"id":1,"jsonrpc":"2.0","method":"tools/call","params":{"arguments":{"content":"aaa"}}}"#
+                .as_bytes(),
         ));
+        assert!(!stdio_line_qualifies_for_payload_body(
+            r#"{"method":"tools/call","params":{"name":"memory_add_episode","arguments":{"title":"t","content":"aaa"}}}"#
+                .as_bytes(),
+        ));
+        assert!(!stdio_line_qualifies_for_payload_body(
+            r#"{"method":"tools/call","params":{"name":"memory_store_payload"#.as_bytes(),
+        ));
+    }
+
+    #[test]
+    fn oversized_stdio_line_permitted_only_for_store_payload_tools_call() {
+        use super::oversized_stdio_line_permitted;
+        use serde_json::json;
+
+        assert!(oversized_stdio_line_permitted(&json!({
+            "method":"tools/call","params":{"name":"memory_store_payload","arguments":{}}
+        })));
+        assert!(!oversized_stdio_line_permitted(&json!({
+            "method":"tools/call","params":{"name":"search","arguments":{"query":"\"name\": \"memory_store_payload\""}}
+        })));
+        assert!(!oversized_stdio_line_permitted(&json!({
+            "method":"tools/call","params":{"name":"memory_add_episode","arguments":{"title":"t","content":"x"}}
+        })));
     }
 }

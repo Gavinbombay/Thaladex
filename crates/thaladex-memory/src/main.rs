@@ -9,7 +9,7 @@ use thaladex_memory::{config::Config, demo, index, mcp};
 
 const USAGE: &str = "usage: thaladex-memory <init [DIR] [--force] | demo [--port PORT] [--seed-only] | CONFIG [index|serve|serve-http|serve-proxy|verify-ledger]>";
 
-const MCP_LIMIT: usize = 1_048_576;
+const MCP_LIMIT: usize = mcp::MCP_STDIO_DEFAULT_LIMIT;
 
 fn discard_until_newline(input: &mut impl Read) -> Result<()> {
     let mut buf = [0u8; 65_536];
@@ -34,7 +34,7 @@ fn read_stdio_json_line(input: &mut impl BufRead, payload_limit: usize) -> Resul
     if line.ends_with('\n') {
         return Ok(Some(line));
     }
-    if !mcp::stdio_line_qualifies_for_payload_body(&line) {
+    if !mcp::stdio_line_qualifies_for_payload_body(line.as_bytes()) {
         discard_until_newline(input.by_ref())?;
         bail!("MCP message exceeds configured limit");
     }
@@ -142,8 +142,20 @@ fn main() -> Result<()> {
             let _ = thaladex_memory::memory::MemoryStore::close_and_checkpoint_pool(&config.state_root);
             break;
         };
+        let line_len = line.len();
         let response = match serde_json::from_str::<serde_json::Value>(&line) {
-            Ok(request) => mcp::dispatch(&active, &request),
+            Ok(request) => {
+                if line_len > MCP_LIMIT && !mcp::oversized_stdio_line_permitted(&request) {
+                    let id = request.get("id").cloned().unwrap_or(serde_json::Value::Null);
+                    Some(serde_json::json!({
+                        "jsonrpc":"2.0",
+                        "id":id,
+                        "error":{"code":-32600,"message":"line exceeds maximum size"}
+                    }))
+                } else {
+                    mcp::dispatch(&active, &request)
+                }
+            }
             Err(_) => Some(
                 serde_json::json!({"jsonrpc":"2.0","id":null,"error":{"code":-32700,"message":"Parse error"}}),
             ),
@@ -171,7 +183,7 @@ mod stdio_read_tests {
         let mut input = Cursor::new(line.as_bytes());
         let out = read_stdio_json_line(&mut input, limit).unwrap().unwrap();
         assert_eq!(out.len(), line.len());
-        assert!(mcp::stdio_line_qualifies_for_payload_body(&out));
+        assert!(mcp::stdio_line_qualifies_for_payload_body(out.as_bytes()));
     }
 
     #[test]
